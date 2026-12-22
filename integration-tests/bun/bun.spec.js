@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
 const path = require('node:path')
 
-const { BUN } = require('../helpers/bun')
+const { BUN_RUNTIME } = require('../helpers/bun')
 const { FakeAgent, useSandbox, sandboxCwd } = require('../helpers')
 
 /**
@@ -18,7 +18,7 @@ function runBun (filename, env = {}) {
   const cwd = sandboxCwd()
 
   return new Promise((resolve, reject) => {
-    const proc = spawn(BUN, [path.join(cwd, filename)], {
+    const proc = spawn(BUN_RUNTIME, [path.join(cwd, filename)], {
       cwd,
       stdio: 'pipe',
       env: {

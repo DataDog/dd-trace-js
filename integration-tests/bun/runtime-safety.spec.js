@@ -7,7 +7,7 @@ const { once } = require('node:events')
 const path = require('node:path')
 const { promisify } = require('node:util')
 
-const { BUN } = require('../helpers/bun')
+const { BUN_RUNTIME } = require('../helpers/bun')
 const { FakeAgent, sandboxCwd, useSandbox } = require('../helpers')
 
 const execFileAsync = promisify(execFile)
@@ -29,7 +29,7 @@ describe('Bun runtime safety', function () {
   /** @param {Record<string, string>} env */
   async function runBun (env) {
     const cwd = sandboxCwd()
-    const result = await execFileAsync(BUN, [path.join(cwd, 'bun/runtime-safety/app.js')], {
+    const result = await execFileAsync(BUN_RUNTIME, [path.join(cwd, 'bun/runtime-safety/app.js')], {
       cwd,
       timeout: 15_000,
       env: {
@@ -104,7 +104,8 @@ describe('Bun runtime safety', function () {
           DD_PROFILING_ENABLED: 'true',
           DD_PROFILING_UPLOAD_PERIOD: '1',
           DD_PROFILING_TIMELINE_ENABLED: 'true',
-          DD_TRACE_DEBUG: 'true',
+          // Startup logs include the heap diagnostic; debug logs dump entire profiles to stdout.
+          DD_TRACE_DEBUG: 'false',
           ...env,
         }),
         profileReceived,
