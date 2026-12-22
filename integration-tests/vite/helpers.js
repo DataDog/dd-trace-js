@@ -43,10 +43,11 @@ function supportsNode (names) {
  * @param {string} command
  * @param {keyof formats} format
  * @param {Record<string, string>} [env]
+ * @param {string[]} [args]
  */
-function build (cwd, command, format, env) {
+function build (cwd, command, format, env, args = ['build']) {
   const file = path.join(sandboxCwd(), 'node_modules', '.bin', command)
-  execFileSync(file, ['build'], {
+  execFileSync(file, args, {
     cwd,
     env: { ...process.env, ...env, NODE_OPTIONS: '', VITE_OUTPUT_FORMAT: format },
     killSignal: 'SIGKILL',
