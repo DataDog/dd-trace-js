@@ -255,7 +255,8 @@ describe('rewriter Runtime SCA targets', () => {
 
   it('keeps the original code and publishes every vulnerable function when none of them is found', () => {
     const failures = record('dd-trace:sca:rewrite:failed')
-    const rewriter = createRewriter([advisory(['missing'])])
+    // The class query of `Derived.missing` matches the class itself, though no method is instrumented.
+    const rewriter = createRewriter([advisory(['missing', 'Derived.missing'])])
 
     const rewritten = rewriter.rewrite(source, filename, 'commonjs')
     const { arrow } = load(rewritten)
@@ -266,7 +267,7 @@ describe('rewriter Runtime SCA targets', () => {
       moduleName: 'test-sca',
       version: '1.2.3',
       filePath: 'index.js',
-      channelNames: ['index.js:missing'],
+      channelNames: ['index.js:missing', 'index.js:Derived.missing'],
     }])
   })
 
@@ -535,6 +536,38 @@ describe('rewriter Runtime SCA targets', () => {
 
       const moduleNames = new Set(getScaInstrumentations().map(({ module }) => module.name))
       assert.deepStrictEqual([...moduleNames], ['test-sca'])
+    })
+
+    it('loads no targets when the bundled CVE data has no records', () => {
+      const warnings = []
+      const { getScaInstrumentations, getScaRewriteTarget } = loadTargets({
+        './cve-data.json': { advisories: [], '@noCallThru': true },
+        [LOG]: { warn: (...args) => warnings.push(args), debug () {} },
+      })
+
+      // The ES module loader hook looks up every dependency it loads.
+      assert.strictEqual(getScaRewriteTarget('file:///app/node_modules/any/index.mjs'), undefined)
+      assert.deepStrictEqual(getScaInstrumentations(), [])
+      assert.deepStrictEqual(warnings, [['Runtime SCA found no CVE data records in %s', 'bundled CVE data']])
+    })
+
+    it('converts every target of the bundled CVE data without skipping any', () => {
+      const messages = []
+      const { getScaInstrumentations } = loadTargets({
+        [LOG]: { warn: (...args) => messages.push(args), debug: (...args) => messages.push(args) },
+      })
+      const { targets: records } = require('../../../src/helpers/rewriter/sca/cve-data.json')
+      const expected = new Set(records.flatMap(({ dependency_name: name, targets }) =>
+        targets.map(target => `${name}:${target.slice(name.length + 1)}`)
+      ))
+
+      const converted = new Set(
+        getScaInstrumentations().map(({ module, channelName }) => `${module.name}:${channelName}`)
+      )
+
+      // A skipped record or target, including one in a file that the APM rewrite owns, logs why.
+      assert.deepStrictEqual(messages, [])
+      assert.deepStrictEqual(converted, expected)
     })
   })
 

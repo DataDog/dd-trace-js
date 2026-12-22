@@ -55,6 +55,8 @@ function rewrite (content, filename, format, target) {
     instrumentedEntries.clear()
     log.error('Error rewriting %s for Runtime SCA', filename, error)
   }
+  // A class query also matches the class itself, so the transformer regenerates the file even when no method matched.
+  if (instrumentedEntries.size === 0) rewritten = { code: source }
 
   let { code, map } = rewritten
   const failedChannels = new Set()

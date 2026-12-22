@@ -78,15 +78,13 @@ function getScaInstrumentations () {
  */
 function loadCveData () {
   const file = require('../../../../../dd-trace/src/config/helper').getEnvironmentVariable('_DD_APPSEC_SCA_CVE_FILE')
-  if (file === undefined) return require('./cve-data.json').targets
-
   try {
-    const { targets } = JSON.parse(readFileSync(file, 'utf8'))
+    const { targets } = file === undefined ? require('./cve-data.json') : JSON.parse(readFileSync(file, 'utf8'))
     if (Array.isArray(targets)) return targets
 
-    getLog().warn('Runtime SCA found no CVE data records in %s', file)
+    getLog().warn('Runtime SCA found no CVE data records in %s', file ?? 'bundled CVE data')
   } catch (error) {
-    getLog().warn('Runtime SCA could not load the CVE data from %s: %s', file, error.message)
+    getLog().warn('Runtime SCA could not load the CVE data from %s: %s', file ?? 'bundled CVE data', error.message)
   }
 
   return []
