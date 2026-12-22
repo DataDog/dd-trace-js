@@ -9,7 +9,7 @@ const {
   MAX_METRIC_KEY_LENGTH,
 } = require('./encode/tags-processors')
 const id = require('./id')
-const { isError } = require('./util')
+const { getErrorType, isError } = require('./util')
 const { registerExtraService } = require('./service-naming/extra-services')
 const { TRACING_FIELD_NAME } = require('./process-tags')
 
@@ -368,7 +368,8 @@ function extractError (formattedSpan, error) {
     const meta = formattedSpan.meta
     const message = error.message || error.code
     if (message != null) writeErrorMeta(meta, ERROR_MESSAGE, message)
-    if (error.name != null) writeErrorMeta(meta, ERROR_TYPE, error.name)
+    const type = getErrorType(error)
+    if (type != null) writeErrorMeta(meta, ERROR_TYPE, type)
     if (error.stack != null) writeErrorMeta(meta, ERROR_STACK, error.stack)
   }
 }

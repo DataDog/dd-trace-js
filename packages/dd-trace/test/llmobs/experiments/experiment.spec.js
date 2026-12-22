@@ -1066,6 +1066,26 @@ describe('LLMObs Experiments — dataset + experiment run', () => {
     assert.equal(result.runs[0].hasError, true)
   })
 
+  it('reports the error class name of a failed task', async () => {
+    const { client: c } = clientWithMockBackend()
+    class PaymentError extends Error {}
+
+    const result = await new Experiment(c, {
+      name: 'exp-demo',
+      dataset: new Dataset(c, 'demo').addRecord('bad', 'good'),
+      task: input => {
+        if (input === 'bad') throw new PaymentError('boom')
+        return input
+      },
+      summaryEvaluators: {
+        passRate: (inputs, outputs) => outputs.filter(Boolean).length / inputs.length,
+      },
+    }).run()
+
+    assert.equal(result.runs[0].hasError, true)
+    assert.equal(result.runs[0].rows[0].errorType, 'PaymentError')
+  })
+
   it('marks an empty summary evaluator error as a run error', async () => {
     const { client: c, requests } = clientWithMockBackend()
     const result = await new Experiment(c, {

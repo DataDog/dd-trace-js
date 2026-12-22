@@ -1398,9 +1398,10 @@ for (const version of versions) {
             assert.strictEqual(quarantined.meta[TEST_STATUS], 'fail')
             assert.strictEqual(quarantined.meta[TEST_FINAL_STATUS], 'skip')
             assert.strictEqual(quarantined.meta[TEST_MANAGEMENT_IS_QUARANTINED], 'true')
-            for (const attempts of [allPassed, allFailed, mixed]) {
-              assert.strictEqual(attempts.length, 3)
-            }
+            assert.strictEqual(allPassed.length, 3)
+            assert.strictEqual(allFailed.length, 1)
+            assert.strictEqual(mixed.length, 2)
+            assert.deepStrictEqual(mixed.map(test => test.meta[TEST_STATUS]), ['pass', 'fail'])
             for (const test of [...allPassed, ...allFailed, ...mixed]) {
               assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
             }

@@ -334,6 +334,19 @@ describe('Tracer', () => {
       }
     })
 
+    it('should tag the class name of an error subclass without its own name', () => {
+      class FooError extends Error {}
+      let tags
+
+      assert.throws(() => {
+        tracer.trace('name', {}, span => {
+          tags = span.context().getTags()
+          throw new FooError('boom')
+        })
+      }, FooError)
+      assert.strictEqual(tags[ERROR_TYPE], 'FooError')
+    })
+
     describe('with a callback taking a callback', () => {
       for (const rejected of [false, true]) {
         it(`should preserve ${rejected ? 'rejected' : 'fulfilled'} thenables with explicit completion`, async () => {

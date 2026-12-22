@@ -1010,10 +1010,13 @@ export default function initializeBrowserSupport () {
       }
       // We copy the tests array and add retries to it, then assign it back to suite.tests
       // to avoid modifying the array while iterating over it
-      const testsWithRetries = []
+      const runner = this
+      const originalTests = [...suite.tests]
+      const executionEntries = []
+      let hasAttemptToFixWithRetries = false
 
-      for (let testIndex = 0; testIndex < suite.tests.length; testIndex++) {
-        const test = suite.tests[testIndex]
+      for (let testIndex = 0; testIndex < originalTests.length; testIndex++) {
+        const test = originalTests[testIndex]
         const testName = test.fullTitle()
         const { isAttemptToFix } = getTestProperties(testName)
         const isSkipped = test.isPending()
@@ -1031,50 +1034,199 @@ export default function initializeBrowserSupport () {
           test._ddIsNew = true
         }
 
-        // Add the original test first
-        testsWithRetries.push(test)
-
         if (!isTestIsolationEnabled || annotations.noAutoRetry) {
+          executionEntries.push({ test })
           continue
         }
 
         // Then add retries right after it
-        let retriedTests = []
         let retryMessage = ''
         if (isAtemptToFix) {
           const attemptToFixState = { hasFailed: false, failedError: undefined }
           test._ddIsAttemptToFix = true
           test._ddAttemptToFixState = attemptToFixState
           disableFrameworkRetries(test)
-          retryMessage = 'because it is an attempt to fix'
-          retriedTests = getRetriedTests(test, testManagementAttemptToFixRetries, ['_ddIsAttemptToFix'])
-          for (const retriedTest of retriedTests) {
-            retriedTest._ddAttemptToFixState = attemptToFixState
+          if (testManagementAttemptToFixRetries > 0) {
+            hasAttemptToFixWithRetries = true
+            retryMessage = 'because it is an attempt to fix'
           }
+          executionEntries.push({
+            test,
+            isAttemptToFix: true,
+            attemptToFixState,
+            maxRetries: testManagementAttemptToFixRetries,
+          })
         } else if (isModified && isEarlyFlakeDetectionEnabled) {
           disableFrameworkRetries(test)
           retryMessage = 'to detect flakes because it is modified'
-          retriedTests = getRetriedTests(test, earlyFlakeDetectionSchedulingRetryCount, [
+          const retriedTests = getRetriedTests(test, earlyFlakeDetectionSchedulingRetryCount, [
             '_ddIsModified',
             '_ddIsEfdRetry',
             isKnownTestsEnabled && isNewTest(test) && '_ddIsNew',
           ])
+          executionEntries.push({ test, retriedTests })
         } else if (isNew && isEarlyFlakeDetectionEnabled) {
           disableFrameworkRetries(test)
           retryMessage = 'to detect flakes because it is new'
-          retriedTests = getRetriedTests(test, earlyFlakeDetectionSchedulingRetryCount, ['_ddIsNew', '_ddIsEfdRetry'])
+          const retriedTests = getRetriedTests(
+            test,
+            earlyFlakeDetectionSchedulingRetryCount,
+            ['_ddIsNew', '_ddIsEfdRetry']
+          )
+          executionEntries.push({ test, retriedTests })
+        } else {
+          executionEntries.push({ test })
         }
-
-        testsWithRetries.push(...retriedTests)
 
         if (retryMessage) {
           retryReasonsByTestName.set(testName, retryMessage)
         }
       }
 
-      suite.tests = testsWithRetries
+      const suiteTests = []
+      for (const entry of executionEntries) {
+        suiteTests.push(entry.test)
+        if (entry.retriedTests) {
+          suiteTests.push(...entry.retriedTests)
+        }
+      }
+      suite.tests = suiteTests
 
-      return oldRunTests.apply(this, [suite, fn])
+      if (!hasAttemptToFixWithRetries) {
+        return oldRunTests.apply(runner, [suite, fn])
+      }
+
+      // Preserve complete suite membership on suite.tests so Cypress's afterEach/eachTest
+      // last-sibling check stays accurate while executing one batch or attempt at a time.
+      const runBatch = (batch, onDone) => {
+        const currentTests = suite.tests
+        let consumed = false
+        Object.defineProperty(currentTests, 'slice', {
+          configurable: true,
+          writable: true,
+          value (...sliceArgs) {
+            delete currentTests.slice
+            consumed = true
+            if (sliceArgs.length === 0) {
+              return [...batch]
+            }
+            return Array.prototype.slice.apply(currentTests, sliceArgs)
+          },
+        })
+        try {
+          return oldRunTests.call(runner, suite, onDone)
+        } finally {
+          if (!consumed) {
+            delete currentTests.slice
+          }
+        }
+      }
+
+      const removeFromSuiteTests = (testToRemove) => {
+        const index = suiteTests.indexOf(testToRemove)
+        if (index !== -1) {
+          suiteTests.splice(index, 1)
+        }
+      }
+
+      const insertAfterInSuiteTests = (anchorTest, testToInsert) => {
+        const index = suiteTests.indexOf(anchorTest)
+        if (index === -1) {
+          suiteTests.push(testToInsert)
+        } else {
+          suiteTests.splice(index + 1, 0, testToInsert)
+        }
+      }
+
+      // Schedule each Attempt to Fix retry only after the previous execution passes so
+      // retries stop immediately on the first failure without running extra clones.
+      let entryIndex = 0
+
+      const finishSuite = (errSuite) => {
+        return fn(errSuite)
+      }
+
+      const runNextEntry = (errSuite) => {
+        if (errSuite) {
+          return finishSuite(errSuite)
+        }
+        if ((runner.failures && suite._bail) || runner._abort || entryIndex >= executionEntries.length) {
+          return finishSuite()
+        }
+
+        const entry = executionEntries[entryIndex++]
+        if (!entry.isAttemptToFix || entry.maxRetries <= 0) {
+          const batch = entry.retriedTests ? [entry.test, ...entry.retriedTests] : [entry.test]
+          return runBatch(batch, runNextEntry)
+        }
+
+        let retriesRun = 0
+        const runAttempt = (attemptTest) => {
+          let pendingNextClone
+          if (retriesRun < entry.maxRetries) {
+            pendingNextClone = getRetriedTests(entry.test, 1, ['_ddIsAttemptToFix'])[0]
+            pendingNextClone._ddAttemptToFixState = entry.attemptToFixState
+            insertAfterInSuiteTests(attemptTest, pendingNextClone)
+          }
+
+          const cancelPendingClone = () => {
+            if (pendingNextClone) {
+              removeFromSuiteTests(pendingNextClone)
+            }
+          }
+
+          const onAttemptFail = (runnable) => {
+            if (runnable === attemptTest || (runnable && runnable.type === 'hook' && runner.test === attemptTest)) {
+              cancelPendingClone()
+            }
+          }
+
+          const onAttemptPending = (pendingTest) => {
+            if (pendingTest === attemptTest) {
+              cancelPendingClone()
+            }
+          }
+
+          const cleanupListeners = () => {
+            if (typeof runner.removeListener === 'function') {
+              runner.removeListener('fail', onAttemptFail)
+              runner.removeListener('pending', onAttemptPending)
+            }
+          }
+
+          if (pendingNextClone && typeof runner.on === 'function') {
+            runner.on('fail', onAttemptFail)
+            runner.on('pending', onAttemptPending)
+          }
+
+          return runBatch([attemptTest], (attemptErrSuite) => {
+            cleanupListeners()
+            if (attemptErrSuite) {
+              cancelPendingClone()
+              return finishSuite(attemptErrSuite)
+            }
+            if ((runner.failures && suite._bail) || runner._abort) {
+              cancelPendingClone()
+              return finishSuite()
+            }
+            if (
+              attemptTest.state === 'passed' &&
+              !entry.attemptToFixState.hasFailed &&
+              pendingNextClone &&
+              retriesRun < entry.maxRetries
+            ) {
+              retriesRun++
+              return runAttempt(pendingNextClone)
+            }
+            cancelPendingClone()
+            return runNextEntry()
+          })
+        }
+
+        return runAttempt(entry.test)
+      }
+
+      return runNextEntry()
     }
 
     /**
