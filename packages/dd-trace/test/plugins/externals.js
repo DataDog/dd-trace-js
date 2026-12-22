@@ -441,6 +441,10 @@ module.exports = {
   ],
   koa: [
     {
+      name: 'express',
+      versions: ['^5'],
+    },
+    {
       name: 'koa-route',
       versions: ['>=3.2'],
     },
