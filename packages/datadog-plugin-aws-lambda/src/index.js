@@ -46,19 +46,22 @@ class AwsLambdaPlugin extends TracingPlugin {
    * @param {object} context Invocation channel context.
    */
   prepare (context) {
+    const overrides = context.shimConfig ? context.shimConfig.userConfig : context.config
     const config = {
-      traceExtractor: context.config?.traceExtractor ?? this.config.traceExtractor,
-      decodeAuthorizerContext: context.config?.decodeAuthorizerContext ?? this.config.decodeAuthorizerContext,
+      traceExtractor: getHandlerConfig(context, 'traceExtractor', this.config.traceExtractor),
+      decodeAuthorizerContext: getHandlerConfig(context,
+        'decodeAuthorizerContext', this.config.decodeAuthorizerContext),
       // The shim falls back only for undefined; an explicit null stays disabled.
-      dataStreamsEnabled: context.config?.dataStreamsEnabled === undefined
+      dataStreamsEnabled: overrides?.dataStreamsEnabled === undefined
         ? this.config.dataStreamsEnabled
-        : context.config.dataStreamsEnabled,
+        : overrides.dataStreamsEnabled,
     }
     const extractor = new TraceContextExtractor(this.tracer, config)
     const apply = extracted => {
       context.stepFunctionContext = extracted.stepFunctionContext
-      const merge = context.config?.mergeXrayTraces ??
-        context.config?.mergeDatadogXrayTraces ?? this.config.mergeXrayTraces
+      const merge = context.shimConfig
+        ? context.config.mergeDatadogXrayTraces
+        : context.config?.mergeXrayTraces ?? context.config?.mergeDatadogXrayTraces ?? this.config.mergeXrayTraces
       if (extracted.source === 'event' || merge) {
         context.parent = extracted.spanContext
         context.parentSource = extracted.source
@@ -114,7 +117,7 @@ class AwsLambdaPlugin extends TracingPlugin {
   bindStart (context) {
     const functionName = context.context?.functionName ||
       getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME')
-    if (context.config?.createInferredSpan ?? this.config.createInferredSpan) {
+    if (getHandlerConfig(context, 'createInferredSpan', this.config.createInferredSpan)) {
       const inferrer = new SpanInferrer(this.tracer, {
         service: getEnvironmentVariable('DD_SERVICE'),
         serviceMapping: this._tracerConfig.tracing.DD_SERVICE_MAPPING,
@@ -127,14 +130,15 @@ class AwsLambdaPlugin extends TracingPlugin {
         // The source listener gates inferred authorizer decoding with encodeAuthorizerContext.
         context.inferredSpan = this.tracer.scope().activate(null, () =>
           inferrer.createInferredSpan(context.event, context.context, context.parent,
-            context.config?.encodeAuthorizerContext ?? this.config.encodeAuthorizerContext))
+            getHandlerConfig(context, 'encodeAuthorizerContext', this.config.encodeAuthorizerContext)))
       } catch (error) {
         log.debug('Unable to create Lambda inferred span: %s', error)
       }
     }
     let meta = {}
     try {
-      meta = getInvocationTags(context.context, context.stepFunctionContext, context.config?.datadogLambdaVersion)
+      meta = getInvocationTags(context.context, context.stepFunctionContext,
+        context.shimConfig?.datadogLambdaVersion ?? context.config?.datadogLambdaVersion)
       if (context.context) {
         meta.cold_start = String(didFunctionColdStart())
         if (isProactiveInitialization()) meta.proactive_initialization = true
@@ -154,8 +158,8 @@ class AwsLambdaPlugin extends TracingPlugin {
     if (context.parent && (context.parentSource === 'event' || context.parentSource === 'xray')) {
       meta['_dd.parent_source'] = context.parentSource
     }
-    const injectLogs = context.config?.injectLogContext ?? context.config?.logInjection ??
-      this.config.injectLogContext ?? this.config.logInjection
+    const injectLogs = getHandlerConfig(context, 'injectLogContext',
+      context.config?.logInjection ?? this.config.injectLogContext ?? this.config.logInjection)
     context.lambdaLogContext = injectLogs ? { active: true } : undefined
     // Reactivating a span restores its creation store, so include the shared marker before creating it.
     const span = legacyStorage.run({
@@ -178,9 +182,10 @@ class AwsLambdaPlugin extends TracingPlugin {
         log.debug('Unable to patch Lambda console: %s', error)
       }
     }
-    const appsecEnabled = context.config?.appsecEnabled === undefined
+    const overrides = context.shimConfig ? context.shimConfig.userConfig : context.config
+    const appsecEnabled = overrides?.appsecEnabled === undefined
       ? this.config.appsecEnabled
-      : context.config.appsecEnabled
+      : overrides.appsecEnabled
     // Core AppSec owns activation; explicit Lambda overrides retain their legacy precedence.
     if (appsecEnabled === undefined ? appsecStartChannel.hasSubscribers : appsecEnabled) {
       context.appsecEnabled = true
@@ -269,7 +274,7 @@ class AwsLambdaPlugin extends TracingPlugin {
     } catch (error) {
       log.debug('Unable to finish Lambda inferred span: %s', error)
     }
-    if ((context.config?.encodeAuthorizerContext ?? this.config.encodeAuthorizerContext) &&
+    if ((getHandlerConfig(context, 'encodeAuthorizerContext', this.config.encodeAuthorizerContext)) &&
         context.result?.principalId && context.result?.policyDocument) {
       try {
         const span = inferred?.span || context.lambdaSpan
@@ -284,8 +289,9 @@ class AwsLambdaPlugin extends TracingPlugin {
   /** @param {object} context Invocation channel context. */
   #endInvocation (context) {
     try {
-      if (context.config?.captureLambdaPayload ?? this.config.captureLambdaPayload) {
-        const depth = context.config?.captureLambdaPayloadMaxDepth ?? this.config.captureLambdaPayloadMaxDepth
+      if (getHandlerConfig(context, 'captureLambdaPayload', this.config.captureLambdaPayload)) {
+        const depth = getHandlerConfig(context,
+          'captureLambdaPayloadMaxDepth', this.config.captureLambdaPayloadMaxDepth)
         tagObject(context.lambdaSpan, 'function.request', context.event, 0, depth)
         tagObject(context.lambdaSpan, 'function.response', context.result, 0, depth)
       }
@@ -361,6 +367,17 @@ class AwsLambdaPlugin extends TracingPlugin {
     if (config === false || config.enabled === false) unpatchConsole(console)
     return super.configure(config)
   }
+}
+
+/**
+ * A shim-bound config has already applied source undefined-only defaults; retain explicit null values.
+ * @param {{ config?: Record<string, unknown>, shimConfig?: object }} context Invocation context.
+ * @param {string} name Legacy option name.
+ * @param {unknown} fallback Core plugin value used by native facade calls.
+ */
+function getHandlerConfig (context, name, fallback) {
+  const value = context.config?.[name]
+  return context.shimConfig ? value : value ?? fallback
 }
 
 /** Reads only active invocation state; it cannot retain an event or leak IDs into the next invocation. */

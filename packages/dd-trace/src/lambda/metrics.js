@@ -34,20 +34,22 @@ function getMetricsState () {
 /**
  * Metrics are independent of APM/plugin initialization, including when DD_TRACE_ENABLED=false.
  * @param {Partial<import('../../../datadog-plugin-aws-lambda/src/metrics/listener').MetricsConfig>} [config] Overrides.
+ * @param {import('./facade').ShimConfig} [shimConfig] Metadata for an already-resolved shim config.
  * @returns {import('../../../datadog-instrumentations/src/aws-lambda').InvocationLifecycle} Private lifecycle.
  */
-function createMetricsLifecycle (config) {
-  const finalConfig = getMetricsConfig(config)
+function createMetricsLifecycle (config, shimConfig) {
+  const finalConfig = shimConfig ? config : getMetricsConfig(config)
   const tracer = require('../../../..')
   // Serverless tracers create this client lazily. The source's first flush loads it after cold-start
   // conversion, so the next warm invocation would get a stale require span; load it during init instead.
   void tracer.dogstatsd
   const listener = new MetricsListener(new KMSService(), finalConfig, tracer)
-  const shimVersion = finalConfig.datadogLambdaVersion
+  const shimVersion = shimConfig?.datadogLambdaVersion ?? finalConfig.datadogLambdaVersion
 
   return {
     /** @param {object} context Invocation context before trace extraction. */
     initialize (context) {
+      context.shimConfig = shimConfig
       context.metricsStartTime = new Date()
       prepareForInvocation(context, context.metricsStartTime.getTime())
       getMetricsState().currentListener = listener

@@ -12,7 +12,7 @@ const { storage } = require('../../../datadog-core')
 const { DsmPathwayCodec } = require('../../src/datastreams/pathway')
 const { getDataStreamsContext, setDataStreamsContext } = require('../../src/datastreams/context')
 const agent = require('../plugins/agent')
-const { assertExactlyOneLambdaSpan } = require('./helpers')
+const { assertExactlyOneLambdaSpan, wrapWithShimConfig } = require('./helpers')
 
 const originalEnv = process.env
 const context = {
@@ -154,56 +154,64 @@ describe('Lambda DSM invocation pathways', () => {
     }
   }
 
-  for (const [name, enabled, env, wrapper, plugin, expected] of [
-    ['core option without env', true, undefined, undefined, undefined, true],
-    ['core false over env true', false, 'true', undefined, undefined, false],
-    ['core true over env false', true, 'false', undefined, undefined, true],
-    ['wrapper false', true, undefined, false, undefined, false],
-    ['wrapper null', true, undefined, null, undefined, false],
-    ['plugin false', true, undefined, undefined, false, false],
-    ['wrapper true over plugin false', true, undefined, true, false, true],
-    ['core disabled with wrapper true', false, undefined, true, undefined, false],
-  ]) {
-    it(`resolves activation: ${name}`, async () => {
-      if (env !== undefined) process.env.DD_DATA_STREAMS_ENABLED = env
-      await initialize(enabled, plugin === undefined ? {} : { dataStreamsEnabled: plugin })
-      const wrapped = facade.wrap(() => 42, {
-        injectLogContext: false,
-        ...(wrapper === undefined ? {} : { dataStreamsEnabled: wrapper }),
+  for (const useShim of [false, true]) {
+    for (const [name, enabled, env, wrapper, plugin, expected] of [
+      ['core option without env', true, undefined, undefined, undefined, true],
+      ['core false over env true', false, 'true', undefined, undefined, false],
+      ['core true over env false', true, 'false', undefined, undefined, true],
+      ['wrapper false', true, undefined, false, undefined, false],
+      ['wrapper null', true, undefined, null, undefined, false],
+      ['plugin false', true, undefined, undefined, false, false],
+      ['wrapper true over plugin false', true, undefined, true, false, true],
+      ['core disabled with wrapper true', false, undefined, true, undefined, false],
+    ]) {
+      it(`resolves activation: ${name}, shim=${useShim}`, async () => {
+        if (env !== undefined) process.env.DD_DATA_STREAMS_ENABLED = env
+        await initialize(enabled, plugin === undefined ? {} : { dataStreamsEnabled: plugin })
+        const wrap = useShim ? (handler, config) => wrapWithShimConfig(facade, handler, config) : facade.wrap
+        const wrapped = wrap(() => 42, {
+          injectLogContext: false,
+          ...(wrapper === undefined ? {} : { dataStreamsEnabled: wrapper }),
+        })
+        assert.strictEqual(await wrapped(fixture.event('sqs'), { ...context }), 42)
+        assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(checkpoints.callCount, expected ? 1 : 0)
+        if (wrapper !== true || enabled) assert.strictEqual(consume.callCount, expected ? 1 : 0)
       })
-      assert.strictEqual(await wrapped(fixture.event('sqs'), { ...context }), 42)
-      assertExactlyOneLambdaSpan(traces)
-      assert.strictEqual(checkpoints.callCount, expected ? 1 : 0)
-      if (wrapper !== true || enabled) assert.strictEqual(consume.callCount, expected ? 1 : 0)
-    })
+    }
   }
 
-  it('follows core disable/re-enable across warm calls without duplicate checkpoints or stale parents', async () => {
-    await initialize()
-    const wrapped = facade.wrap(() => tracer.trace('customer', () => 42), { injectLogContext: false })
-    for (const [index, enabled] of [true, false, true, false, true].entries()) {
-      const config = tracer._tracer._config
-      config.dataStreams.DD_DATA_STREAMS_ENABLED = enabled
-      tracer._tracer.configure(config)
-      tracer._pluginManager.configure(config)
-      consume.resetHistory()
-      checkpoints.resetHistory()
-      traces.length = 0
-      const input = fixture.event('sqs', [{
-        ...carrier(firstHash),
-        'x-datadog-trace-id': String(8000 + index),
-        'x-datadog-parent-id': String(9000 + index),
-      }])
-      assert.strictEqual(await wrapped(input, { ...context }), 42)
-      const invocation = assertExactlyOneLambdaSpan(traces)
-      assert.strictEqual(invocation.trace_id.toString(10), String(8000 + index))
-      assert.strictEqual(invocation.parent_id.toString(10), String(9000 + index))
-      assert.strictEqual(traces.flat().find(span => span.name === 'customer').parent_id.toString(10),
-        invocation.span_id.toString(10))
-      assert.strictEqual(consume.callCount, enabled ? 1 : 0)
-      assert.strictEqual(checkpoints.callCount, enabled ? 1 : 0)
-    }
-  })
+  for (const useShim of [false, true]) {
+    it(`follows core disable/re-enable without duplicate checkpoints or stale parents, shim=${useShim}`, async () => {
+      await initialize()
+      const wrap = useShim ? (handler, config) => wrapWithShimConfig(facade, handler, config) : facade.wrap
+      const wrapped = wrap(() => tracer.trace('customer', () => 42), {
+        injectLogContext: false, createInferredSpan: false,
+      })
+      for (const [index, enabled] of [true, false, true, false, true].entries()) {
+        const config = tracer._tracer._config
+        config.dataStreams.DD_DATA_STREAMS_ENABLED = enabled
+        tracer._tracer.configure(config)
+        tracer._pluginManager.configure(config)
+        consume.resetHistory()
+        checkpoints.resetHistory()
+        traces.length = 0
+        const input = fixture.event('sqs', [{
+          ...carrier(firstHash),
+          'x-datadog-trace-id': String(8000 + index),
+          'x-datadog-parent-id': String(9000 + index),
+        }])
+        assert.strictEqual(await wrapped(input, { ...context }), 42)
+        const invocation = assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(invocation.trace_id.toString(10), String(8000 + index))
+        assert.strictEqual(invocation.parent_id.toString(10), String(9000 + index))
+        assert.strictEqual(traces.flat().find(span => span.name === 'customer').parent_id.toString(10),
+          invocation.span_id.toString(10))
+        assert.strictEqual(consume.callCount, enabled ? 1 : 0)
+        assert.strictEqual(checkpoints.callCount, enabled ? 1 : 0)
+      }
+    })
+  }
 
   for (const mode of ['sync', 'promise', 'callback', 'throw', 'reject']) {
     it(`checkpoints exactly once before a ${mode} handler outcome`, async () => {
