@@ -79,6 +79,8 @@ for (const builtin of builtinModules) {
   builtins.add(`node:${builtin}`)
 }
 
+const BUILTIN_PATTERN = new RegExp(`^(?:node:.+|${[...builtinModules].join('|')})$`)
+
 // eslint-disable-next-line eslint-rules/eslint-process-env
 const DD_IAST_ENABLED = process.env.DD_IAST_ENABLED?.toLowerCase() === 'true' || process.env.DD_IAST_ENABLED === '1'
 const DD_BUNDLER_INJECT_GIT_METADATA = getValueFromEnvSources('DD_BUNDLER_INJECT_GIT_METADATA') !== false
@@ -94,6 +96,11 @@ function isESMBuild (build) {
 }
 
 module.exports.setup = function (build) {
+  const workersBuild = isWorkersBuild(build.initialOptions.conditions)
+  // As Wrangler does. Integrations tell some objects apart by the name of their class, and esbuild renames classes with
+  // the same name as another, even without minifying.
+  if (workersBuild) build.initialOptions.keepNames ??= true
+
   if (build.initialOptions.minify && !build.initialOptions.keepNames) {
     throw new Error(
       'Using --minify without --keep-names will break some dd-trace behavior. Refusing to bundle.'
@@ -111,6 +118,9 @@ module.exports.setup = function (build) {
   const externalPaths = getExternalPaths(externalModules, build.initialOptions.absWorkingDir)
   const allPackagesExternal = build.initialOptions.packages === 'external'
   const aliases = Object.keys(build.initialOptions.alias || {})
+  // A plugin result bypasses the aliases.
+  const isAliased = (/** @type {string} */ specifier) =>
+    aliases.some(alias => specifier === alias || specifier.startsWith(`${alias}/`))
   build.initialOptions.banner ??= {}
   build.initialOptions.banner.js ??= ''
   if (DD_IAST_ENABLED) {
@@ -120,7 +130,6 @@ module.exports.setup = function (build) {
 ${build.initialOptions.banner.js}`
   }
 
-  const workersBuild = isWorkersBuild(build.initialOptions.conditions)
   if (workersBuild) configureWorkersBuild(build)
 
   const esmBuild = isESMBuild(build)
@@ -226,7 +235,7 @@ ${build.initialOptions.banner.js}`
       !allPackagesExternal &&
       !isExternalSpecifier(args.path, externalModules) &&
       !isExternalPath(fullPathToModule, externalPaths) &&
-      !aliases.some(alias => args.path === alias || args.path.startsWith(`${alias}/`))
+      !isAliased(args.path)
     ) {
       // A plugin result bypasses esbuild's own resolution, so keep the metadata that lets it drop unused imports.
       return hasNoSideEffects(extracted.pkgJson)
@@ -319,6 +328,14 @@ ${build.initialOptions.banner.js}`
       }
     }
   })
+
+  if (workersBuild) {
+    // The ones left by the handler above, which wraps those the tracer instruments. The `external` option would also
+    // match npm packages imported with a trailing slash, like `punycode/`.
+    build.onResolve({ filter: BUILTIN_PATTERN }, ({ path }) => {
+      if (!isAliased(path)) return { path, external: true, sideEffects: false }
+    })
+  }
 
   build.onLoad({ filter: /.*/ }, async args => {
     if (args.pluginData?.pkgOfInterest) {

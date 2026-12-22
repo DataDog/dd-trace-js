@@ -475,13 +475,40 @@ describe('datadog-esbuild plugin', () => {
           return setup(initialOptions).resolve(createResolveArgs(specifier, path.resolve('/app', importer)))
         }
 
+        const native = { external: true, path: specifier, sideEffects: false }
+
         assert.deepStrictEqual(resolve('node_modules/undici/lib/core/diagnostics.js'), { path: dcModule })
         assert.deepStrictEqual(resolve('node_modules/@langchain/core/dist/index.js'), { path: dcModule })
-        assert.strictEqual(resolve('src/index.js'), undefined)
-        assert.strictEqual(resolve('node_modules/left-pad/index.js'), undefined)
+        assert.deepStrictEqual(resolve('src/index.js'), native)
+        assert.deepStrictEqual(resolve('node_modules/left-pad/index.js'), native)
         assert.strictEqual(resolve('node_modules/undici/lib/core/diagnostics.js', {}), undefined)
       })
     }
+
+    it('leaves Node.js built-ins out of the bundle without setting a platform', () => {
+      const resolve = (specifier, options) => {
+        return setup({ conditions: ['workerd'], ...options }).resolve(createResolveArgs(specifier))
+      }
+
+      for (const specifier of ['fs/promises', 'node:sqlite', 'punycode']) {
+        assert.deepStrictEqual(resolve(specifier), { external: true, path: specifier, sideEffects: false })
+      }
+      // Libraries import the npm package of the same name like this.
+      assert.strictEqual(resolve('punycode/')?.external, undefined)
+      assert.strictEqual(resolve('node:repl', { alias: { 'node:repl': './src/empty.js' } }), undefined)
+      assert.strictEqual(resolve('node:sqlite', { conditions: ['node'] }), undefined)
+    })
+
+    it('keeps the names of classes by default', () => {
+      const getKeepNames = initialOptions => {
+        setup(initialOptions)
+        return initialOptions.keepNames
+      }
+
+      assert.strictEqual(getKeepNames({ conditions: ['workerd'], minify: true }), true)
+      assert.strictEqual(getKeepNames({ conditions: ['workerd'], keepNames: false }), false)
+      assert.strictEqual(getKeepNames({ conditions: ['node'] }), undefined)
+    })
 
     it('replaces the parts of dependencies that cannot run while modules load', () => {
       const checks = { path: path.join(path.dirname(dcModule), 'checks.js') }

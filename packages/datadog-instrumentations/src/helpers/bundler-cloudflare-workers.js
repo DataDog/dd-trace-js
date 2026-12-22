@@ -4,7 +4,7 @@
 // timers nor messages on native diagnostics channels while modules load.
 
 // The tracer uses channels of its own, so the libraries it instruments have to publish on those for it to receive their
-// messages. Other packages, and the application, keep the native channels, whose messages reach Tail Workers.
+// messages. Other packages, and the application, import the native channels, whose messages reach Tail Workers.
 const DIAGNOSTICS_CHANNEL_PATTERN = /^(?:node:)?diagnostics_channel$/
 
 // Native addons, and packages loading files at runtime. The tracer requires these optional dependencies lazily, and the

@@ -2,6 +2,8 @@ import tracer from 'dd-trace'
 import { setTimeout } from 'node:timers/promises'
 
 import { withDatadog } from 'dd-trace/cloudflare'
+import { createOpenAI } from '@ai-sdk/openai'
+import { generateText } from 'ai'
 import { Hono } from 'hono'
 import OpenAI from 'openai'
 
@@ -28,6 +30,12 @@ app.get('/chat', async context => {
     model: 'gpt-4o',
   })
   return context.text(choices[0].message.content)
+})
+
+app.get('/generate', async context => {
+  const openai = createOpenAI({ apiKey: 'test', baseURL: context.env.UPSTREAM_URL })
+  const { text } = await generateText({ model: openai.chat('gpt-4o'), prompt: 'Hi' })
+  return context.text(text)
 })
 
 app.get('/error', () => {

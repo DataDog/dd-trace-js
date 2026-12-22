@@ -698,7 +698,6 @@ await build({
   entryPoints: ['src/index.js'],
   format: 'esm',
   outfile: 'dist/index.js',
-  platform: 'node',
   plugins: [datadog],
 })
 ```
@@ -710,6 +709,8 @@ await build({
   handlers and Durable Objects are not.
 * Only tracing is supported, not logs, metrics, profiling, App and API Protection or LLM Observability.
 * The development server (`vite dev`) only traces requests, `fetch` calls and custom spans.
+* Vite 6 and 7 rename classes with the same name as another one in the bundle, and some integrations depend on those
+  names. For example, `mysql2` queries are not traced when `pg` is bundled too.
 
 <h2 id="manual-instrumentation">Manual Instrumentation</h2>
 

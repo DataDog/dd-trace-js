@@ -109,17 +109,25 @@ describe('datadogVite', () => {
 
     it('give the packages the tracer instruments its own channels', () => {
       const { resolveId } = datadogVite().applyToEnvironment(environment)[1]
+      const resolved = { id: dcModule }
+      const context = { resolve: sinon.stub().returns(resolved) }
+      const resolve = (...args) => resolveId.handler.apply(context, args)
+      const instrumented = '/app/node_modules/undici/lib/core/diagnostics.js'
 
       assert.equal(resolveId.order, 'pre')
       for (const specifier of ['diagnostics_channel', 'node:diagnostics_channel']) {
         assert.equal(resolveId.filter.id.test(specifier), true)
-        assert.equal(resolveId.handler(specifier, '/app/node_modules/undici/lib/core/diagnostics.js'), dcModule)
-        assert.equal(resolveId.handler(specifier, '/app/node_modules/left-pad/index.js'), undefined)
-        assert.equal(resolveId.handler(specifier, '/app/src/index.js'), undefined)
-        assert.equal(resolveId.handler(specifier, undefined), undefined)
+        assert.equal(resolve(specifier, instrumented, { isEntry: false }), resolved)
+        // Rollup only finds the default export of a CommonJS module when the plugin for those resolves it.
+        sinon.assert.calledOnceWithExactly(context.resolve, dcModule, instrumented, { isEntry: false, skipSelf: true })
+        context.resolve.resetHistory()
+        assert.equal(resolve(specifier, '/app/node_modules/left-pad/index.js'), undefined)
+        assert.equal(resolve(specifier, '/app/src/index.js'), undefined)
+        assert.equal(resolve(specifier, undefined), undefined)
       }
       // Hooks of older Vite versions get every module.
-      assert.equal(resolveId.handler('node:fs', '/app/node_modules/undici/index.js'), undefined)
+      assert.equal(resolve('node:fs', '/app/node_modules/undici/index.js'), undefined)
+      sinon.assert.notCalled(context.resolve)
     })
 
     it('replace the parts of dependencies that cannot run while modules load', () => {

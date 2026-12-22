@@ -1,8 +1,8 @@
 import type { TracerOptions } from '..'
 
 /**
- * Traces the requests of a Cloudflare Worker and the supported libraries that handle them. Wrap the default export of the
- * Worker, and import this module before any other, so that the hooks are in place when the other modules load:
+ * Traces the requests of a Cloudflare Worker and the supported libraries that handle them. Wrap the default export of
+ * the Worker, and import this module before any other, so that the hooks are in place when the other modules load:
  *
  * ```js
  * import { withDatadog } from 'dd-trace/cloudflare'

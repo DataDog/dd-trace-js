@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict')
 
-const { channel } = require('dc-polyfill')
+const dc = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
@@ -12,10 +12,13 @@ require('../../dd-trace/test/setup/core')
 const { storage } = require('../../datadog-core')
 const requests = require('../src/helpers/fetch-requests')
 
+const { channel } = dc
 const legacyStorage = storage('legacy')
 
 describe('cloudflare-workers', () => {
   const executionContext = {}
+  // Node.js 18 doesn't have the function.
+  const getBuiltinModule = Object.getOwnPropertyDescriptor(process, 'getBuiltinModule')
   const channels = {
     start: channel('apm:http:server:request:start'),
     exit: channel('apm:http:server:request:exit'),
@@ -31,6 +34,11 @@ describe('cloudflare-workers', () => {
   beforeEach(() => {
     events = []
     warn = sinon.stub()
+    Object.defineProperty(process, 'getBuiltinModule', {
+      configurable: true,
+      value: name => `native ${name}`,
+      writable: true,
+    })
     ;({ wrapWorker } = proxyquire('../src/cloudflare-workers', { '../../dd-trace/src/log/writer': { warn } }))
 
     // The HTTP plugin keeps the span in the store between the start and the exit of a request.
@@ -51,15 +59,30 @@ describe('cloudflare-workers', () => {
 
   afterEach(() => {
     for (const [name, subscriber] of Object.entries(subscribers)) channels[name].unsubscribe(subscriber)
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    delete process.getBuiltinModule
+    if (getBuiltinModule) Object.defineProperty(process, 'getBuiltinModule', getBuiltinModule)
   })
 
   /**
    * @param {Function} fetch
    * @param {Request} [request]
    */
-  function dispatch (fetch, request = new Request('https://example.com/users/1?q=2', { headers: { 'x-test': 'yes' } })) {
+  function dispatch (
+    fetch,
+    request = new Request('https://example.com/users/1?q=2', { headers: { 'x-test': 'yes' } })
+  ) {
     return wrapWorker({ fetch }, () => {}).fetch(request, {}, executionContext)
   }
+
+  it('gives libraries that load diagnostics channels at runtime those of the tracer', () => {
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    const { getBuiltinModule } = process
+
+    assert.strictEqual(getBuiltinModule('diagnostics_channel'), dc)
+    assert.strictEqual(getBuiltinModule('node:diagnostics_channel'), dc)
+    assert.strictEqual(getBuiltinModule('node:fs'), 'native node:fs')
+  })
 
   it('returns the same handler, calling the original with everything it gets', async () => {
     const response = new Response('ok')

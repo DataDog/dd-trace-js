@@ -234,11 +234,16 @@ const workersPlugin = {
     order: 'pre',
     filter: { id: DIAGNOSTICS_CHANNEL_PATTERN },
     /**
+     * @this {ResolveContext}
      * @param {string} source
      * @param {string} [importer]
+     * @param {ResolveOptions} [options]
      */
-    handler (source, importer) {
-      if (importer && DIAGNOSTICS_CHANNEL_PATTERN.test(source) && isInstrumentable(importer)) return DC_MODULE
+    handler (source, importer, options) {
+      if (importer && DIAGNOSTICS_CHANNEL_PATTERN.test(source) && isInstrumentable(importer)) {
+        // The other plugins have to resolve it too: Rollup leaves the exports of CommonJS modules to one of them.
+        return this.resolve(DC_MODULE, importer, { ...options, skipSelf: true })
+      }
     },
   },
 

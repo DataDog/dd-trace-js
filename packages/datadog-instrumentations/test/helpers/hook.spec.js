@@ -187,7 +187,13 @@ describe('Hook', () => {
   })
 
   describe('on Cloudflare Workers', () => {
-    beforeEach(() => {
+    beforeEach(function () {
+      // eslint-disable-next-line n/no-unsupported-features/node-builtins
+      if (typeof process.getBuiltinModule !== 'function') {
+        // Workers have it, unlike Node.js 18.
+        this.skip()
+      }
+
       Hook = proxyquire('../../src/helpers/hook', {
         '../../../datadog-core/src/cloudflare-workers': { IS_CLOUDFLARE_WORKERS: true },
         '../../../dd-trace/src/iitm': iitm,

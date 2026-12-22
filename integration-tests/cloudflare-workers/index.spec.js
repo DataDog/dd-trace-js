@@ -36,7 +36,7 @@ describe('Cloudflare Workers', function () {
   this.timeout(30_000)
 
   useSandbox(
-    ['@cloudflare/vite-plugin', 'esbuild', 'express', 'hono', 'openai', 'vite'],
+    ['@ai-sdk/openai', '@cloudflare/vite-plugin', 'ai', 'esbuild', 'express', 'hono', 'openai', 'vite'],
     false,
     [path.join(__dirname, 'app')]
   )
@@ -145,6 +145,26 @@ describe('Cloudflare Workers', function () {
           'openai.request.model': 'gpt-4o',
           'openai.response.model': 'gpt-4o',
           'resource.name': 'createChatCompletion',
+        })
+      })
+
+      // The AI SDK gets diagnostics channels from `process.getBuiltinModule()`, which bundler plugins can't replace.
+      it('traces libraries that publish on channels of their own', async () => {
+        worker = await startWorker(ESBUILD_HONO, compatibilityDate)
+        const traces = receiveTraces(1)
+
+        const response = await fetch(`${worker.url}/generate`)
+
+        assert.strictEqual(await response.text(), 'Hello')
+        const [spans] = await traces
+        assert.deepStrictEqual(toTrees(spans), [
+          ['hono.request', ['hono.middleware', ['hono.middleware',
+            ['generateText', ['step', ['languageModelCall', ['http.request']]]],
+          ]]],
+        ])
+        assertObjectContains(findSpan(spans, 'generateText').attributes, {
+          'ai.request.model': 'gpt-4o',
+          'ai.request.model_provider': 'openai',
         })
       })
 
@@ -268,12 +288,16 @@ describe('Cloudflare Workers', function () {
   async function startWorker (bundle, compatibilityDate, environment) {
     const bindings = Object.entries({ ...getEnvironment(), ...environment })
     const filename = path.join(appDirectory, `${bundle}.capnp`)
+    // Vite can split a bundle into several files.
+    const assets = path.join(path.dirname(filename), 'assets')
+    const chunks = fs.existsSync(assets) ? fs.readdirSync(assets).map(name => `assets/${name}`) : []
+    const modules = [['worker', path.basename(bundle)], ...chunks.map(name => [name, name])]
     fs.writeFileSync(filename, `
       using Workerd = import "/workerd/workerd.capnp";
       const config :Workerd.Config = (
         services = [
           (name = "main", worker = (
-            modules = [(name = "worker", esModule = embed "${path.basename(bundle)}")],
+            modules = [${modules.map(([name, file]) => `(name = "${name}", esModule = embed "${file}")`).join(', ')}],
             bindings = [${bindings.map(([name, value]) => `(name = "${name}", text = "${value}")`).join(', ')}],
             compatibilityDate = "${compatibilityDate}",
             compatibilityFlags = ["nodejs_compat"],

@@ -7,6 +7,5 @@ await build({
   entryPoints: ['hono.mjs', 'express.mjs'],
   format: 'esm',
   outdir: 'dist',
-  platform: 'node',
   plugins: [datadog],
 })

@@ -106,7 +106,12 @@ describe('storage', () => {
     nativeStorage._propagate({}, undefined, 'PROMISE')
   })
 
-  it('should do without the methods Cloudflare Workers leave out of AsyncLocalStorage', () => {
+  it('should do without the methods Cloudflare Workers leave out of AsyncLocalStorage', function () {
+    if (process.versions.bun) {
+      // Bun ignores the stubs of proxyquire.
+      this.skip()
+    }
+
     class WorkersAsyncLocalStorage extends AsyncLocalStorage {
       disable () {
         throw new Error('asyncLocalStorage.disable() is not implemented')

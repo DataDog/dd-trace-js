@@ -2,10 +2,13 @@
 
 // Only loaded on Cloudflare Workers.
 
+const dc = require('dc-polyfill')
+
 const { storage } = require('../../datadog-core')
 const { runInOwnContext } = require('../../datadog-core/src/cloudflare-workers/storage')
 const shimmer = require('../../datadog-shimmer')
 const { warn } = require('../../dd-trace/src/log/writer')
+const { DIAGNOSTICS_CHANNEL_PATTERN } = require('./helpers/bundler-cloudflare-workers')
 const requests = require('./helpers/fetch-requests')
 const ResponseAdapter = require('./helpers/fetch-response-adapter')
 const { channel } = require('./helpers/instrument')
@@ -17,6 +20,12 @@ const errorChannel = channel('apm:fetch-server:request:error')
 const load = channel('dd-trace:instrumentation:load')
 
 const legacyStorage = storage('legacy')
+
+// Libraries that don't only run on Node.js get their channels at runtime, where bundler plugins can't replace them with
+// those of the tracer.
+shimmer.wrap(process, 'getBuiltinModule', getBuiltinModule => function (name) {
+  return DIAGNOSTICS_CHANNEL_PATTERN.test(name) ? dc : getBuiltinModule.apply(this, arguments)
+})
 
 /**
  * Instruments the `fetch` handler of a Worker as an HTTP server. The handler of `httpServerHandler()`, which runs a
