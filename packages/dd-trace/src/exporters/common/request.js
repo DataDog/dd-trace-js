@@ -25,9 +25,20 @@ const {
 
 const legacyStorage = storage('legacy')
 
-const maxActiveBufferSize = 1024 * 1024 * 64
-
 let activeBufferSize = 0
+
+/** @type {typeof import('../../config') | undefined} */
+let getConfig
+
+/**
+ * Required lazily: the config module loads this module.
+ *
+ * @returns {{ DD_TRACE_AGENT_TIMEOUT_MS: number, DD_TRACE_AGENT_MAX_BUFFER_BYTES: number }}
+ */
+function getExporterConfig () {
+  getConfig ??= require('../../config')
+  return getConfig().exporter
+}
 
 /**
  * @typedef {Omit<import('node:http').RequestOptions, 'agent'> & {
@@ -127,7 +138,7 @@ function request (data, options, callback) {
   }
 
   // The timeout should be kept low to avoid excessive queueing.
-  const timeout = options.timeout || 2000
+  const timeout = options.timeout || getExporterConfig().DD_TRACE_AGENT_TIMEOUT_MS
   const dataArray = Array.isArray(data) ? data : [data]
   const contentLength = byteLength(dataArray)
   let connectionOptions
@@ -212,7 +223,7 @@ function request (data, options, callback) {
   // outside AsyncContextFrame, so a synchronous re-entry would lose the store.
   /** @param {number} attemptIndex */
   const attempt = attemptIndex => {
-    if (activeBufferSize + contentLength > maxActiveBufferSize) {
+    if (activeBufferSize + contentLength > getExporterConfig().DD_TRACE_AGENT_MAX_BUFFER_BYTES) {
       const error = new log.NoTransmitError('Maximum active request buffer size reached: payload is discarded.')
       error.code = 'ERR_DD_REQUEST_BUFFER_FULL'
       log.debug(error.message)
@@ -317,7 +328,7 @@ function byteLength (data) {
 
 Object.defineProperty(request, 'writable', {
   get () {
-    return activeBufferSize < maxActiveBufferSize
+    return activeBufferSize < getExporterConfig().DD_TRACE_AGENT_MAX_BUFFER_BYTES
   },
 })
 
