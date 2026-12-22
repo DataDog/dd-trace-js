@@ -392,7 +392,10 @@ function handleUnwrappedAPIPromise (apiProm, state) {
           if (!tracing) return streamBody
 
           const wrapIterator = wrapStreamIterator(response, options, ctx)
-          if (streamBody.iterator) {
+          // OpenAI chat streams can install an async iterator that bypasses the underlying iterator.
+          if (Object.hasOwn(streamBody, Symbol.asyncIterator)) {
+            shimmer.wrap(streamBody, Symbol.asyncIterator, wrapIterator)
+          } else if (streamBody.iterator) {
             shimmer.wrap(streamBody, 'iterator', wrapIterator)
           } else {
             shimmer.wrap(streamBody.response.body, Symbol.asyncIterator, wrapIterator)
