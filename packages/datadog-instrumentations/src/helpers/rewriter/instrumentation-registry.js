@@ -39,6 +39,10 @@ const registry = [
     activate: { setup: () => require('../../elevenlabs') },
     instrumentations: require('./instrumentations/elevenlabs'),
   },
+  {
+    activate: true,
+    instrumentations: require('./instrumentations/dataloader'),
+  },
   { instrumentations: require('./instrumentations/graphql') },
   { instrumentations: require('./instrumentations/graphql-jit') },
   { instrumentations: require('./instrumentations/jest') },
