@@ -223,7 +223,15 @@ function request (data, options, callback) {
   // outside AsyncContextFrame, so a synchronous re-entry would lose the store.
   /** @param {number} attemptIndex */
   const attempt = attemptIndex => {
-    if (activeBufferSize + contentLength > getExporterConfig().DD_TRACE_AGENT_MAX_BUFFER_BYTES) {
+    const maxBufferBytes = getExporterConfig().DD_TRACE_AGENT_MAX_BUFFER_BYTES
+    if (contentLength > maxBufferBytes) {
+      // Unlike a full buffer, this can never clear, so callers that wait for capacity must not retry it.
+      const error = new log.NoTransmitError('Payload exceeds the maximum request buffer size: payload is discarded.')
+      error.code = 'ERR_DD_REQUEST_TOO_LARGE'
+      log.debug(error.message)
+      return callback(error, undefined, undefined, undefined, true)
+    }
+    if (activeBufferSize + contentLength > maxBufferBytes) {
       const error = new log.NoTransmitError('Maximum active request buffer size reached: payload is discarded.')
       error.code = 'ERR_DD_REQUEST_BUFFER_FULL'
       log.debug(error.message)

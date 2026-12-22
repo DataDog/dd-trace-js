@@ -658,6 +658,19 @@ describe('Test Optimization exporter request', () => {
     sinon.assert.calledOnceWithExactly(done, null, 'ok', 200, {})
   })
 
+  it('fails without retrying when the payload is larger than the transport can ever buffer', () => {
+    const done = sinon.spy()
+    request('payload', {}, done)
+    const error = Object.assign(new Error('payload too large'), { code: 'ERR_DD_REQUEST_TOO_LARGE' })
+
+    pendingRequests[0].callback(error)
+    clock.tick(60_000)
+
+    assert.strictEqual(pendingRequests.length, 1)
+    sinon.assert.calledOnce(done)
+    assert.strictEqual(done.firstCall.args[0].code, 'ERR_DD_REQUEST_TOO_LARGE')
+  })
+
   it('reports backpressure when transport capacity remains unavailable at the deadline', () => {
     const done = sinon.spy()
     request('payload', { deadline: Date.now() + 49 }, done)

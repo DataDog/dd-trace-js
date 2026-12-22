@@ -1265,6 +1265,21 @@ describe('request', function () {
 
       assert.strictEqual(configuredRequest.writable, true)
     })
+
+    // Callers that wait for capacity on ERR_DD_REQUEST_BUFFER_FULL would otherwise wait forever.
+    it('rejects a payload larger than the whole buffer cap as too large rather than full', () => {
+      config.exporter.DD_TRACE_AGENT_MAX_BUFFER_BYTES = 1024
+      const callback = sinon.spy()
+
+      configuredRequest(Buffer.alloc(1025), { method: 'PUT' }, callback)
+
+      assert.strictEqual(pending.length, 0)
+      sinon.assert.calledOnce(callback)
+      const [error, , , , dropped] = callback.firstCall.args
+      assert.strictEqual(error.code, 'ERR_DD_REQUEST_TOO_LARGE')
+      assert.strictEqual(dropped, true)
+      assert.strictEqual(configuredRequest.writable, true)
+    })
   })
 
   describe('stripping the Datadog API key from a non-TLS connection', () => {
