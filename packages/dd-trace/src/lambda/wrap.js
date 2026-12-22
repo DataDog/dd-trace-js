@@ -38,7 +38,9 @@ function wrapLambdaHandler (handler, config) {
   // Normalize the original so a hook-first call has the same completion boundary as facade-first.
   // forceWrap(raw) replaces its wrapper; explicitly force-wrapping a span wrapper still nests it.
   const originals = globalThis[Symbol.for('dd-trace')]?.lambda?.originals
-  return wrapHandler(originals?.get(handler) || handler, config, monitor)
+  const wrapped = wrapHandler(originals?.get(handler) || handler, config, monitor)
+  require('./cold-start').initialize()
+  return wrapped
 }
 
 module.exports = { withTimeoutMonitor, wrapLambdaHandler }
