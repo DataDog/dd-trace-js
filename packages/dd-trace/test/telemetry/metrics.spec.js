@@ -191,6 +191,23 @@ describe('metrics', () => {
       })
     })
 
+    it('sends the heartbeat interval in seconds for gauges without changing rates or counts', () => {
+      const manager = new metrics.NamespaceManager()
+      const ns = manager.namespace('test')
+      ns.gauge('transport').mark(1)
+      ns.rate('rate', 10).track(20)
+      ns.count('requests').inc()
+
+      manager.send({ telemetry: { DD_TELEMETRY_HEARTBEAT_INTERVAL: 1250 } }, {}, {})
+
+      const { series } = sendData.firstCall.args[4]
+      assert.deepStrictEqual(series.map(({ type, interval }) => [type, interval]), [
+        ['gauge', 1.25],
+        ['rate', 10],
+        ['count', undefined],
+      ])
+    })
+
     it('should send sketches', () => {
       const manager = new metrics.NamespaceManager()
 

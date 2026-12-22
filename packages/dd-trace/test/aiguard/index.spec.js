@@ -252,6 +252,10 @@ describe('AIGuard SDK', () => {
       }
 
       assertTelemetry('requests', { action, error: false, block: shouldBlock, ...sdkTags })
+      const transport = aiguardMetrics.metrics.toJSON()?.series.find(s => s.metric === 'transport')
+      assert.equal(transport?.type, 'gauge')
+      assert.deepEqual(transport.tags, ['transport:direct'])
+      assert.deepEqual(transport.points.map(point => point[1]), [1])
       assertRequest(messages)
       await assertAIGuardSpan({
         'ai_guard.target': target,
@@ -1170,6 +1174,25 @@ describe('AIGuard SDK', () => {
     )
   })
 
+  it('omits messages from the kept span when the Agent has no proxy route', async () => {
+    const keyless = new AIGuard(tracer, {
+      ...config,
+      DD_API_KEY: undefined,
+      DD_APP_KEY: undefined,
+      agent: { DD_TRACE_AGENT_URL: new URL(`http://127.0.0.1:${agent.port}`) },
+    })
+    await rejects(keyless.evaluate([{ role: 'user', content: 'private prompt' }]), /does not advertise/)
+
+    sinon.assert.notCalled(request)
+    assertTelemetry('requests', { error: true, ...sdkTags })
+    assertTelemetry('error', { type: ERROR_TYPE_CLIENT, ...sdkTags })
+    await agent.assertFirstTraceSpan(span => {
+      assert.strictEqual(span.metrics._sampling_priority_v1, USER_KEEP)
+      assert.strictEqual(span.meta['error.type'], 'AIGuardClientError')
+      assert.deepStrictEqual(msgpack.decode(span.meta_struct.ai_guard), {})
+    }, { rejectFirst: true })
+  })
+
   it('test evaluate with API error', async () => {
     const errors = [{ status: 400, title: 'Internal server error' }]
     mockRequest({
@@ -1189,10 +1212,10 @@ describe('AIGuard SDK', () => {
     await assertAIGuardSpan({
       'ai_guard.target': 'tool',
       'error.type': 'AIGuardClientError',
-    }, { messages: toolCall })
+    }, {})
   })
 
-  it('reports the message snapshot when a failed request settles after caller mutation', async () => {
+  it('sends the original snapshot but reports no messages when the request fails after caller mutation', async () => {
     const messages = [{ role: 'user', content: 'Original message' }]
     const originalMessages = [{ role: 'user', content: 'Original message' }]
     const callerMutation = { role: 'system', content: 'Caller mutation' }
@@ -1211,7 +1234,7 @@ describe('AIGuard SDK', () => {
     assert.deepStrictEqual(messages, [callerMutation, ...originalMessages])
     await assertAIGuardSpan(
       { 'ai_guard.target': 'prompt', 'error.type': 'AIGuardClientError' },
-      { messages: originalMessages }
+      {}
     )
   })
 
@@ -1232,7 +1255,7 @@ describe('AIGuard SDK', () => {
     await assertAIGuardSpan({
       'ai_guard.target': 'tool',
       'error.type': 'AIGuardClientError',
-    }, { messages: toolCall })
+    }, {})
   })
 
   it('does not mask a client error when structured content contains nullish parts', async () => {
@@ -1249,7 +1272,7 @@ describe('AIGuard SDK', () => {
     assertRequest(messages)
     await assertAIGuardSpan(
       { 'ai_guard.target': 'prompt', 'error.type': 'AIGuardClientError' },
-      { messages: [{ role: 'user', content: [{ type: 'input_text', text: 'Are you sure?' }] }] }
+      {}
     )
   })
 
@@ -1267,7 +1290,7 @@ describe('AIGuard SDK', () => {
     await assertAIGuardSpan({
       'ai_guard.target': 'tool',
       'error.type': 'AIGuardClientError',
-    }, { messages: toolCall })
+    }, {})
   })
 
   it('test evaluate with with missing action or response', async () => {
@@ -1284,7 +1307,7 @@ describe('AIGuard SDK', () => {
     await assertAIGuardSpan({
       'ai_guard.target': 'tool',
       'error.type': 'AIGuardClientError',
-    }, { messages: toolCall })
+    }, {})
   })
 
   it('test noop implementation', async () => {
@@ -1784,7 +1807,7 @@ describe('AIGuard SDK', () => {
 
       await assertAIGuardSpan(
         { 'ai_guard.target': 'tool', 'error.type': 'AIGuardClientError' },
-        { messages: mcpToolCall }
+        {}
       )
     })
 
@@ -1795,7 +1818,7 @@ describe('AIGuard SDK', () => {
 
       await assertAIGuardSpan(
         { 'ai_guard.target': 'tool', 'error.type': 'AIGuardClientError' },
-        { messages: mcpToolCall, mcp_servers: mcpServers }
+        { mcp_servers: mcpServers }
       )
     })
 

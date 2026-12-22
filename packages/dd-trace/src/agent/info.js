@@ -40,12 +40,19 @@ function fetchAgentInfo (url, callback, options = {}, makeRequest = request) {
       return callback(err)
     }
 
+    let info
     try {
-      cachedData = JSON.parse(res)
+      info = JSON.parse(res)
     } catch (e) {
       return callback(e)
     }
 
+    // A non-document response cannot establish that the Agent lacks a capability.
+    if (info === null || typeof info !== 'object' || Array.isArray(info)) {
+      return callback(new TypeError('Expected an object from Agent /info'))
+    }
+
+    cachedData = info
     cachedUrl = urlKey
     cachedTimestamp = Date.now()
 

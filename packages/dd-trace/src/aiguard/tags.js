@@ -22,6 +22,8 @@ module.exports = {
   TELEMETRY_REQUESTS: 'requests',
   TELEMETRY_TRUNCATED: 'truncated',
   TELEMETRY_ERROR: 'error',
+  TELEMETRY_TRANSPORT: 'transport',
+  TELEMETRY_AGENT_REQUESTS: 'agent.requests',
 
   SOURCE_SDK: 'sdk',
   SOURCE_AUTO: 'auto',
