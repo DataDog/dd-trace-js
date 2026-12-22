@@ -2,7 +2,10 @@
 
 const assert = require('node:assert')
 const { createRequire } = require('node:module')
+
+const { tracingChannel } = require('dc-polyfill')
 const semifies = require('semifies')
+
 const { withVersions } = require('../../../setup/mocha')
 const {
   useLlmObs,
@@ -38,6 +41,54 @@ describe('Plugin', () => {
       pathToClaudeCodeExecutable = createRequire(sdkModule.getPath()).resolve(
         `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}/claude`
       )
+    })
+
+    it('exports parallel tool calls without mixing in subagent replies', async () => {
+      const channel = tracingChannel('orchestrion:@anthropic-ai/claude-agent-sdk:query')
+      const chunks = [
+        { type: 'system', subtype: 'init', session_id: 'session' },
+        assistant('main-1', { type: 'text', text: 'Delegating' }),
+        assistant('main-1', { type: 'tool_use', id: 'agent-a', name: 'Agent', input: { prompt: 'Reply A' } }),
+        assistant('sub-1', { type: 'text', text: 'A' }, 'agent-a'),
+        toolResult('agent-a', 'A'),
+        assistant('main-1', { type: 'tool_use', id: 'agent-b', name: 'Agent', input: { prompt: 'Reply B' } }),
+        assistant('sub-2', { type: 'text', text: 'B' }, 'agent-b'),
+        toolResult('agent-b', 'B'),
+        assistant('main-2', { type: 'text', text: 'Done' }),
+        assistant('main-3', { type: 'text', text: 'Goodbye' }),
+        { type: 'result', result: 'Goodbye' },
+      ]
+      const stream = {
+        async * [Symbol.asyncIterator] () {
+          yield * chunks
+        },
+      }
+      const ctx = { arguments: [{ prompt: 'Delegate twice', options: {} }] }
+      const result = channel.traceSync(() => stream, ctx)
+      for await (const chunk of result) assert.ok(chunk.type)
+
+      const { llmobsSpans } = await getEvents()
+      const llmSpans = llmobsSpans.filter(span => span.meta['span.kind'] === 'llm')
+      const delegated = llmSpans.find(span => span.meta.output.messages[0].content === 'Delegating')
+      const done = llmSpans.find(span => span.meta.output.messages[0].content === 'Goodbye')
+      const [toolCallMessage] = delegated.meta.output.messages
+      assert.deepStrictEqual(toolCallMessage.tool_calls.map(call => call.tool_id), ['agent-a', 'agent-b'])
+      assert.deepStrictEqual(done.meta.input.messages.find(message => message.tool_calls), toolCallMessage)
+      function assistant (id, block, parentToolUseId = null) {
+        return {
+          type: 'assistant',
+          parent_tool_use_id: parentToolUseId,
+          message: { id, model: 'claude-sonnet-4-6', content: [block] },
+        }
+      }
+
+      function toolResult (toolUseId, content) {
+        return {
+          type: 'user',
+          parent_tool_use_id: null,
+          message: { content: [{ type: 'tool_result', tool_use_id: toolUseId, content }] },
+        }
+      }
     })
 
     it('instruments a full agentic call with subagents', async function () {
