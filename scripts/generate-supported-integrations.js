@@ -33,6 +33,7 @@ const NODE_RANGE_FLAG = '--node-range'
 const FETCH_TIMEOUT_MS = 10_000
 const FETCH_CONCURRENCY = 10
 const TEST_COMMAND = /\bnpm run test:(?:plugins:ci|instrumentations(?::ci)?|integration:plugins(?::coverage)?)(?:\s|$)/
+const COUCHBASE_TEST_COMMAND = /\bnode scripts\/c8-ci\.js test:plugins:couchbase(?:\s|$)/
 
 const FRAMEWORK_PACKAGES = {
   jest: '@jest/core',
@@ -395,7 +396,7 @@ function readTestRuns () {
       const localAction = /^\.\/\.github\/actions\/(?:node|plugins|instrumentations)\//.test(step.uses ?? '')
       const tracerVersion = step.run?.match(/^npm pkg set version=(\d+)\.\d+\.\d+$/)?.[1]
       const framework = (step.run ?? '').match(FRAMEWORK_COMMAND)?.[1]
-      const test = framework || TEST_COMMAND.test(step.run ?? '')
+      const test = framework || TEST_COMMAND.test(step.run ?? '') || COUCHBASE_TEST_COMMAND.test(step.run ?? '')
       if ((!nodeAction && !localAction && !tracerVersion && !test) || !testStepEnabled(step.if, context)) continue
       const env = { ...inheritedEnv, ...step.env }
       if (tracerVersion) {

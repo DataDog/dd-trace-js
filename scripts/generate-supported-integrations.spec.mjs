@@ -304,7 +304,7 @@ describe('generate supported integrations', () => {
       nodeVersions,
       plugins: new Map([['couchbase', 'couchbase']]),
       instrumentations: testInstrumentations(nodeVersions, { couchbase: [{ versions: ['>=4.2.0'] }] }),
-      getPackageVersions: () => Promise.resolve(['4.2.0', '4.7.2', '4.8.0']),
+      getPackageVersions: () => Promise.resolve(['4.2.0', '4.7.2', '4.8.0', '4.8.1']),
     })
 
     assert.deepStrictEqual(rows, [{
@@ -314,7 +314,7 @@ describe('generate supported integrations', () => {
       versions: [{
         testedRuntimes: { node: ['26.14.0', '24.24.0'] },
         supportedRange: '>=4.2.0',
-        tested: ['4.8.0'],
+        tested: ['4.8.0', '4.8.1'],
       }, {
         testedRuntimes: { node: ['18.20.8'] },
         supportedRange: '>=4.2.0',
