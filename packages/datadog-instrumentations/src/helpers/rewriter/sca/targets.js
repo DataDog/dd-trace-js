@@ -167,7 +167,8 @@ function getQueries (qualifiedName) {
       { functionQuery: { functionName: objectName } },
       {
         astQuery: `:matches(VariableDeclarator[id.name="${objectName}"], ` +
-          `AssignmentExpression[left.name="${objectName}"]) > :matches(FunctionExpression, ArrowFunctionExpression)`,
+          `AssignmentExpression[left.name="${objectName}"]) > :matches(FunctionExpression, ArrowFunctionExpression), ` +
+          `FunctionExpression[id.name="${objectName}"]`,
       },
     ]
   }

@@ -222,6 +222,19 @@ describe('rewriter Runtime SCA targets', () => {
     }])
   })
 
+  it('matches a named function expression by its own name', () => {
+    const failures = record('dd-trace:sca:rewrite:failed')
+    const rewriter = createRewriter([advisory(['vulnerable'])])
+    const code = 'module.exports = function vulnerable (value) {\n  return value\n}\n'
+    const vulnerable = load(rewriter.rewrite(code, filename, 'commonjs'))
+    const entries = record(entryChannel('vulnerable'))
+
+    assert.strictEqual(vulnerable(1), 1)
+
+    assert.strictEqual(entries.length, 1)
+    assert.deepStrictEqual(failures, [])
+  })
+
   it('leaves targets untouched when Runtime SCA is disabled', () => {
     process.env.DD_APPSEC_SCA_ENABLED = 'false'
     const rewriter = createRewriter([advisory(['declared'])])
