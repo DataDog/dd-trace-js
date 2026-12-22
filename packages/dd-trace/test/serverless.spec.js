@@ -17,15 +17,20 @@ const {
   enableGCPPubSubPushSubscription,
   getIsAzureContainerApp,
 } = require('../src/serverless')
+const workers = require('../src/serverless/cloudflare-workers')
 const { registerVercelTelemetryRetention } = require('../src/serverless/vercel')
 const { flushServerlessTelemetry } = require('../src/flush')
+const log = require('../src/log')
 const TelemetryDeliveryTracker = require('../src/serverless/telemetry-delivery-tracker')
 const agent = require('./plugins/agent')
 const { getConfigFresh } = require('./helpers/config')
 
-function getServerlessFresh () {
+/**
+ * @param {object} [stubs]
+ */
+function getServerlessFresh (stubs = {}) {
   const loadServerless = proxyquire.noPreserveCache()
-  return loadServerless('../src/serverless', {})
+  return loadServerless('../src/serverless', stubs)
 }
 
 function getServerlessModulesFresh () {
@@ -111,6 +116,81 @@ describe('TelemetryDeliveryTracker', () => {
     complete()
 
     assert.strictEqual(done, 1)
+  })
+})
+
+describe('Cloudflare Workers', () => {
+  const stubs = { '../../datadog-core/src/cloudflare-workers': { IS_CLOUDFLARE_WORKERS: true } }
+
+  let warn
+
+  beforeEach(() => {
+    warn = sinon.stub(log, 'warn')
+  })
+
+  afterEach(() => {
+    warn.restore()
+    workers.setWaitUntil(undefined)
+  })
+
+  it('are a serverless environment that tracks every delivery', () => {
+    const serverless = getServerlessFresh({ ...stubs, './serverless/cloudflare-workers': workers })
+
+    assert.strictEqual(serverless.IS_SERVERLESS, true)
+    assert.ok(serverless.createServerlessDeliveryTracker() instanceof workers.WorkersDeliveryTracker)
+  })
+
+  it('keep each request alive until its own delivery completes', async () => {
+    const waitUntil = sinon.stub()
+    const complete = []
+    const settled = []
+    const done = sinon.stub()
+    workers.setWaitUntil(waitUntil)
+    const tracker = new workers.WorkersDeliveryTracker()
+
+    tracker.track(callback => complete.push(callback), done)
+    tracker.track(callback => complete.push(callback))
+
+    sinon.assert.calledTwice(waitUntil)
+    for (const [index, { args: [delivery] }] of waitUntil.getCalls().entries()) {
+      delivery.then(() => settled.push(index))
+    }
+    complete[1]()
+    await waitUntil.secondCall.args[0]
+    assert.deepStrictEqual(settled, [1])
+    sinon.assert.notCalled(done)
+
+    complete[0]()
+    await waitUntil.firstCall.args[0]
+    assert.deepStrictEqual(settled, [1, 0])
+    sinon.assert.calledOnce(done)
+  })
+
+  it('never wait for the deliveries of other requests', () => {
+    const done = sinon.stub()
+    const tracker = new workers.WorkersDeliveryTracker()
+    tracker.track(() => {})
+
+    tracker.waitForIdle(done)
+
+    sinon.assert.calledOnce(done)
+  })
+
+  it('still deliver when the request cannot be kept alive', () => {
+    const error = new Error('no request')
+    const deliver = sinon.stub().callsArg(0)
+    const done = sinon.stub()
+    const tracker = new workers.WorkersDeliveryTracker()
+
+    // Without an entry point that provides `waitUntil()`.
+    tracker.track(deliver, done)
+    sinon.assert.calledOnce(done)
+    sinon.assert.notCalled(warn)
+
+    workers.setWaitUntil(() => { throw error })
+    tracker.track(deliver, done)
+    sinon.assert.calledTwice(done)
+    sinon.assert.calledOnceWithExactly(warn, 'Unable to keep the request alive for its telemetry:', error)
   })
 })
 

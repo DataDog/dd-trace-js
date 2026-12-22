@@ -1,6 +1,7 @@
 'use strict'
 
 const { storage } = require('../../datadog-core')
+const { IS_CLOUDFLARE_WORKERS } = require('../../datadog-core/src/cloudflare-workers')
 
 const legacyStorage = storage('legacy')
 
@@ -18,10 +19,14 @@ class Scope {
     const oldStore = legacyStorage.getStore()
     const newStore = span ? legacyStorage.getStore(span._store) : oldStore
 
-    legacyStorage.enterWith({ ...newStore, span })
+    const store = { ...newStore, span }
+
+    // What the callback awaits has to keep the span. `enterWith()` is enough for that on Node.js, and cheaper than the
+    // `run()` that Cloudflare Workers need.
+    if (!IS_CLOUDFLARE_WORKERS) legacyStorage.enterWith(store)
 
     try {
-      return callback()
+      return IS_CLOUDFLARE_WORKERS ? legacyStorage.run(store, callback) : callback()
     } catch (e) {
       if (span && typeof span.setTag === 'function') {
         span.setTag('error', e)

@@ -354,6 +354,21 @@ jobs:
           node-floor: active-lts
 
 
+  cloudflare-workers:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/node/active-lts
+      - uses: ./.github/actions/install
+      # The tracer runs in workerd, bundled with the application, so coverage is not collected.
+      - run: npm run test:integration:cloudflare-workers
+      - uses: ./.github/actions/upload-junit-artifacts
+        if: "!cancelled()"
+        with:
+          id: ${{ github.job }}
+
   google-cloud-pubsub:
     runs-on: ubuntu-latest
     permissions:

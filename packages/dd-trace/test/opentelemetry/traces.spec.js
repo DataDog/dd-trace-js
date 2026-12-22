@@ -227,6 +227,19 @@ describe('OpenTelemetry Traces', () => {
       return attrs
     }
 
+    it('loads the protobuf definitions only to encode protobuf', () => {
+      const loadTypes = sinon.spy(getProtobufTypes)
+      const OtlpTraceTransformer = proxyquire('../../src/opentelemetry/trace/otlp_transformer', {
+        '../otlp/protobuf_loader': { getProtobufTypes: loadTypes },
+      })
+
+      new OtlpTraceTransformer({}, 'http/json').transformSpans([createMockSpan()])
+      sinon.assert.notCalled(loadTypes)
+
+      new OtlpTraceTransformer({}, 'http/protobuf').transformSpans([createMockSpan()])
+      sinon.assert.calledOnce(loadTypes)
+    })
+
     it('transforms a basic span to OTLP JSON format', () => {
       const transformer = new OtlpTraceTransformer({ 'service.name': 'test-service' }, 'http/json')
       const span = createMockSpan()

@@ -3,10 +3,19 @@
 const assert = require('node:assert/strict')
 
 const { describe, it } = require('mocha')
+const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 const { storage } = require('../../../datadog-core')
-const { addHook, AsyncResource, channel, createErrorPublisher, getHooks } = require('../../src/helpers/instrument')
+const { WorkersStorage } = require('../../../datadog-core/src/cloudflare-workers/storage')
+const {
+  addHook,
+  AsyncResource,
+  channel,
+  createErrorPublisher,
+  getHooks,
+  keepEnteredStore,
+} = require('../../src/helpers/instrument')
 const instrumentations = require('../../src/helpers/instrumentations')
 const rewriterInstrumentations = require('../../src/helpers/rewriter/instrumentations')
 
@@ -127,6 +136,34 @@ describe('helpers/instrument', () => {
       assert.deepStrictEqual(getHooks(['mercurius', 'mercurius']), mercurius)
       assert.strictEqual(getHooks('nope-not-a-module').size, 0)
       assert.strictEqual(getHooks([]).size, 0)
+    })
+  })
+
+  describe('keepEnteredStore', () => {
+    it('leaves functions alone on Node.js', () => {
+      const fn = () => {}
+
+      assert.strictEqual(keepEnteredStore(fn), fn)
+    })
+
+    it('keeps the entered store for asynchronous code after it is restored on Cloudflare Workers', async () => {
+      const storage = new WorkersStorage()
+      const { keepEnteredStore } = proxyquire('../../src/helpers/instrument', {
+        '../../../datadog-core/src/cloudflare-workers': { IS_CLOUDFLARE_WORKERS: true },
+      })
+      const middleware = keepEnteredStore(async () => {
+        await Promise.resolve()
+        return storage.getStore()
+      })
+
+      await storage.run('request', async () => {
+        storage.enterWith('middleware')
+        const result = middleware()
+        storage.enterWith('request')
+
+        assert.strictEqual(await result, 'middleware')
+        assert.strictEqual(storage.getStore(), 'request')
+      })
     })
   })
 

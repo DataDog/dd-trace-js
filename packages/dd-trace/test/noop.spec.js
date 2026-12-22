@@ -4,8 +4,11 @@ const assert = require('node:assert/strict')
 const { spawnSync } = require('node:child_process')
 
 const { describe, it, beforeEach } = require('mocha')
+const proxyquire = require('proxyquire')
+const sinon = require('sinon')
 
 require('./setup/core')
+const id = require('../src/id')
 const Span = require('../src/noop/span')
 
 describe('NoopTracer', () => {
@@ -97,6 +100,21 @@ describe('NoopTracer', () => {
       assert.match(span.context().toTraceId(), /^\d+$/)
       assert.strictEqual(typeof span.context().toSpanId, 'function')
       assert.match(span.context().toSpanId(), /^\d+$/)
+    })
+
+    it('should generate no ID before a context is used', () => {
+      const generateId = sinon.spy(id)
+      const Span = proxyquire('../src/noop/span', { '../id': generateId })
+      const parent = tracer.startSpan().context()
+      const span = new Span(tracer, parent)
+      sinon.assert.notCalled(generateId)
+
+      const context = span.context()
+
+      sinon.assert.calledOnce(generateId)
+      assert.strictEqual(context.toTraceId(), parent.toTraceId())
+      assert.strictEqual(context._parentId, parent._spanId)
+      assert.strictEqual(span.context(), context)
     })
   })
 })

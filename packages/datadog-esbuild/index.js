@@ -5,6 +5,14 @@ const path = require('node:path')
 const { fileURLToPath } = require('node:url')
 
 const instrumentations = require('../datadog-instrumentations/src/helpers/instrumentations')
+const {
+  DIAGNOSTICS_CHANNEL_PATTERN,
+  MODULE_URL,
+  REPLACED_MODULE_PATTERN,
+  UNSUPPORTED_DEPENDENCY_PATTERN,
+  isWorkersBuild,
+  replaceModule,
+} = require('../datadog-instrumentations/src/helpers/bundler-cloudflare-workers')
 const { createEsmResolver, createEsmWrapper } = require('../datadog-instrumentations/src/helpers/bundler-esm-exports')
 const { getGitMetadataBanner, isESMFile } = require('../datadog-instrumentations/src/helpers/bundler-utils')
 const extractPackageAndModulePath = require('../datadog-instrumentations/src/helpers/extract-package-and-module-path')
@@ -112,7 +120,11 @@ module.exports.setup = function (build) {
 ${build.initialOptions.banner.js}`
   }
 
+  const workersBuild = isWorkersBuild(build.initialOptions.conditions)
+  if (workersBuild) configureWorkersBuild(build)
+
   const esmBuild = isESMBuild(build)
+  const moduleUrl = workersBuild ? MODULE_URL : 'import.meta.url'
   if (
     esmBuild &&
     !build.initialOptions.banner.js.includes('import { createRequire as $dd_createRequire } from \'module\'')
@@ -120,8 +132,8 @@ ${build.initialOptions.banner.js}`
     build.initialOptions.banner.js = `import { createRequire as $dd_createRequire } from 'module';
 import { fileURLToPath as $dd_fileURLToPath } from 'url';
 import { dirname as $dd_dirname } from 'path';
-globalThis.require ??= $dd_createRequire(import.meta.url);
-globalThis.__filename ??= $dd_fileURLToPath(import.meta.url);
+globalThis.require ??= $dd_createRequire(${moduleUrl});
+globalThis.__filename ??= $dd_fileURLToPath(${moduleUrl});
 globalThis.__dirname ??= $dd_dirname(globalThis.__filename);
 ${build.initialOptions.banner.js}`
   }
@@ -439,6 +451,22 @@ ${fileCode}
       }
     }
   })
+}
+
+/**
+ * @param {import('esbuild').PluginBuild} build
+ */
+function configureWorkersBuild (build) {
+  // Modules of the runtime.
+  build.onResolve({ filter: /^cloudflare:/ }, ({ path }) => ({ path, external: true }))
+  build.onResolve({ filter: UNSUPPORTED_DEPENDENCY_PATTERN }, ({ path }) => ({ path, external: true }))
+  build.onResolve({ filter: DIAGNOSTICS_CHANNEL_PATTERN }, ({ importer }) => {
+    const { pkg } = extractPackageAndModulePath(importer)
+    if (Object.hasOwn(instrumentations, pkg) || isRewriteTargetName(pkg)) return { path: DC_MODULE }
+  })
+  build.onLoad({ filter: REPLACED_MODULE_PATTERN }, ({ path }) => ({
+    contents: replaceModule(path, fs.readFileSync(path, 'utf8')),
+  }))
 }
 
 function hasNoSideEffects (pkgJsonPath) {

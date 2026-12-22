@@ -78,6 +78,7 @@ describe('Config', () => {
   const getConfig = (options, overrides = {}) => {
     const {
       ddMajor = DD_MAJOR,
+      isCloudflareWorkers = false,
     } = overrides
 
     log = proxyquire('../../src/log', {})
@@ -113,6 +114,7 @@ describe('Config', () => {
       './helper': configHelper,
       '../pkg': pkg,
       '../../../../version': { DD_MAJOR: ddMajor },
+      '../../../datadog-core/src/cloudflare-workers': { IS_CLOUDFLARE_WORKERS: isCloudflareWorkers },
     })
     return createConfig(options)
   }
@@ -1383,6 +1385,113 @@ describe('Config', () => {
     const config = getConfig()
 
     assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, 'https://collector:4318/base/v1/traces')
+  })
+
+  describe('on Cloudflare Workers', () => {
+    const missingKeyDiagnostic =
+      'DATADOG TRACER DIAGNOSTIC - DD_API_KEY is not set, so Datadog rejects the traces of this Worker.'
+    const getWorkersConfig = options => getConfig(options, { isCloudflareWorkers: true })
+
+    for (const [site, origin] of [
+      [undefined, 'https://otlp.datadoghq.com'],
+      ['datadoghq.eu', 'https://otlp.datadoghq.eu'],
+      ['us5.datadoghq.com', 'https://otlp.us5.datadoghq.com'],
+    ]) {
+      it(`should send traces to the OTLP intake of ${site ?? 'the default site'} by default`, () => {
+        process.env.DD_API_KEY = 'test-api-key'
+        if (site) process.env.DD_SITE = site
+
+        assertObjectContains(getWorkersConfig(), {
+          OTEL_TRACES_EXPORTER: 'otlp',
+          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `${origin}/v1/traces`,
+          OTEL_EXPORTER_OTLP_TRACES_HEADERS: { 'dd-api-key': 'test-api-key', compute_stats: 'true' },
+          OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: 'http/json',
+          stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false },
+        })
+        sinon.assert.notCalled(log.warn)
+        sinon.assert.notCalled(logWriter.warn)
+        assertConfigUpdateContains(updateConfig.lastCall.args[0], [
+          { name: 'OTEL_TRACES_EXPORTER', value: 'otlp', origin: 'calculated' },
+        ])
+      })
+    }
+
+    it('should not send the API key to a configured OTLP endpoint', () => {
+      process.env.DD_API_KEY = 'test-api-key'
+      process.env.OTEL_EXPORTER_OTLP_ENDPOINT = 'https://collector:4318'
+
+      let config = getWorkersConfig()
+      assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, 'https://collector:4318/v1/traces')
+      assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_HEADERS, undefined)
+
+      delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT
+      process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = 'https://collector:4318/custom'
+
+      config = getWorkersConfig()
+      assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, 'https://collector:4318/custom')
+      assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_HEADERS, undefined)
+    })
+
+    it('should keep configured OTLP headers', () => {
+      process.env.DD_API_KEY = 'test-api-key'
+      process.env.OTEL_EXPORTER_OTLP_TRACES_HEADERS = 'compute_stats=false,custom=value'
+
+      assert.deepStrictEqual(getWorkersConfig().OTEL_EXPORTER_OTLP_TRACES_HEADERS, {
+        compute_stats: 'false',
+        custom: 'value',
+        'dd-api-key': 'test-api-key',
+      })
+    })
+
+    it('should keep a configured exporter', () => {
+      process.env.OTEL_TRACES_EXPORTER = 'none'
+
+      assert.strictEqual(getWorkersConfig().OTEL_TRACES_EXPORTER, 'none')
+    })
+
+    it('should only write startup logs when configured', () => {
+      assert.strictEqual(getWorkersConfig().logging.DD_TRACE_STARTUP_LOGS, false)
+      assert.strictEqual(getWorkersConfig({ startupLogs: true }).logging.DD_TRACE_STARTUP_LOGS, true)
+
+      process.env.DD_TRACE_STARTUP_LOGS = 'true'
+
+      assert.strictEqual(getWorkersConfig().logging.DD_TRACE_STARTUP_LOGS, true)
+    })
+
+    for (const [name, protocol] of [
+      ['OTEL_EXPORTER_OTLP_PROTOCOL', 'grpc'],
+      ['OTEL_EXPORTER_OTLP_TRACES_PROTOCOL', 'http/protobuf'],
+    ]) {
+      it(`should replace the unsupported protocol ${protocol} of ${name}`, () => {
+        process.env.DD_API_KEY = 'test-api-key'
+        process.env[name] = protocol
+
+        assert.strictEqual(getWorkersConfig().OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, 'http/json')
+        sinon.assert.calledOnceWithExactly(log.warn,
+          'Cloudflare Workers require the OTLP protocol http/json - overriding choice of %s', protocol)
+      })
+    }
+
+    it('should report a missing API key', () => {
+      getWorkersConfig()
+
+      sinon.assert.calledOnceWithExactly(logWriter.warn, missingKeyDiagnostic)
+    })
+
+    for (const [name, value] of [
+      ['DD_API_KEY', 'test-api-key'],
+      ['DD_TRACE_ENABLED', 'false'],
+      ['OTEL_EXPORTER_OTLP_ENDPOINT', 'https://collector:4318'],
+      ['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT', 'https://collector:4318/v1/traces'],
+    ]) {
+      it(`should not report a missing API key with ${name}=${value}`, () => {
+        process.env[name] = value
+
+        getWorkersConfig()
+
+        sinon.assert.notCalled(logWriter.warn)
+      })
+    }
   })
 
   it('should normalize site from environment and programmatic configuration', () => {

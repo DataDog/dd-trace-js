@@ -3,10 +3,12 @@
 const assert = require('node:assert/strict')
 
 const { describe, it, beforeEach } = require('mocha')
+const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 const { Span } = require('opentracing')
 require('./setup/core')
+const { WorkersStorage } = require('../../datadog-core/src/cloudflare-workers/storage')
 const Scope = require('../src/scope')
 
 describe('Scope', () => {
@@ -45,6 +47,22 @@ describe('Scope', () => {
       assert.strictEqual(scope.active(), null)
 
       scope.activate(span, () => {
+        assert.strictEqual(scope.active(), span)
+      })
+
+      assert.strictEqual(scope.active(), null)
+    })
+
+    it('should activate the span on Cloudflare Workers', async () => {
+      const storage = new WorkersStorage()
+      const Scope = proxyquire('../src/scope', {
+        '../../datadog-core': { storage: () => storage },
+        '../../datadog-core/src/cloudflare-workers': { IS_CLOUDFLARE_WORKERS: true },
+      })
+      const scope = new Scope()
+
+      await scope.activate(span, async () => {
+        await Promise.resolve()
         assert.strictEqual(scope.active(), span)
       })
 

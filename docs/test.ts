@@ -40,6 +40,7 @@ import type {
   RulesConfigurationFetchOptions,
 } from '../openfeature/rules-based';
 import * as openFeatureRules from '../openfeature/rules-based';
+import type { withDatadog } from '../cloudflare';
 
 async function testOpenFeatureConfigurationHelpers() {
   const options: RulesConfigurationFetchOptions = {
@@ -67,6 +68,15 @@ async function testOpenFeatureConfigurationHelpers() {
   await fetchRulesConfiguration({ apiKey: 'api-key', clientToken: 'client-token', env: 'production' });
   // @ts-expect-error Only supported distribution channels are accepted.
   await fetchRulesConfiguration({ distributionChannel: 'browser', clientToken: 'client-token', env: 'production' });
+}
+
+function testCloudflareWorkers(trace: typeof withDatadog) {
+  const worker = { fetch: async (request: Request) => new Response(request.url) };
+  let traced: typeof worker = trace(worker);
+  traced = trace(worker, { service: 'worker' });
+
+  // @ts-expect-error Only the options of `tracer.init()` are accepted.
+  trace(worker, { unknown: true });
 }
 
 opentracing.initGlobalTracer(tracer);

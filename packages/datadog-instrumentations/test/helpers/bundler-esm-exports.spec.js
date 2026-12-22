@@ -4,6 +4,7 @@ const assert = require('node:assert/strict')
 const childProcess = require('node:child_process')
 const { EventEmitter } = require('node:events')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const { PassThrough } = require('node:stream')
 const { pathToFileURL } = require('node:url')
@@ -12,6 +13,7 @@ const iitm = require('import-in-the-middle')
 const sinon = require('sinon')
 
 const { createEsmResolver, createEsmWrapper } = require('../../src/helpers/bundler-esm-exports')
+const { BUNDLED_VERSIONS } = require('../../src/helpers/shared-utils')
 const transformTypeScript = require('./bundler-esm-exports/transform-typescript')
 
 const FIXTURES = path.join(__dirname, 'bundler-esm-exports')
@@ -85,6 +87,35 @@ describe('bundler ESM wrappers', () => {
       }
     })
   }
+
+  it('embeds the version of the package a module belongs to', async () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dd-trace-esm-exports-')))
+    const packages = [['fixture', '1.2.3'], ['@scope/fixture', '4.5.6-beta.1']]
+
+    try {
+      for (const [name, version] of packages) {
+        const packageDirectory = path.join(directory, 'node_modules', name)
+        const modulePath = path.join(packageDirectory, 'dist', 'index.mjs')
+        fs.mkdirSync(path.dirname(modulePath), { recursive: true })
+        fs.writeFileSync(path.join(packageDirectory, 'package.json'), JSON.stringify({ name, version }))
+        fs.writeFileSync(modulePath, 'export const value = true\n')
+
+        await importWrapper(await createWrapper(modulePath))
+
+        assert.strictEqual(globalThis[BUNDLED_VERSIONS][pathToFileURL(packageDirectory).href], version)
+      }
+    } finally {
+      delete globalThis[BUNDLED_VERSIONS]
+      fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  it('embeds no version for modules outside of packages', async () => {
+    await importWrapper(await createWrapper(path.join(FIXTURES, 'export-method.mjs')))
+    await importWrapper(await createWrapper('node:dns/promises', { internal: true }))
+
+    assert.strictEqual(globalThis[BUNDLED_VERSIONS], undefined)
+  })
 
   it('imports the module defining a name re-exported through several star exports', async () => {
     const definingPath = path.join(FIXTURES, 'export-method.mjs')

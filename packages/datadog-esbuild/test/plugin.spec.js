@@ -427,6 +427,81 @@ describe('datadog-esbuild plugin', () => {
     })
   })
 
+  describe('builds for Cloudflare Workers', () => {
+    const dcModule = require.resolve('dc-polyfill').replaceAll('\\', '/')
+
+    /**
+     * Runs the callbacks of the plugin as esbuild does, which takes the first result.
+     *
+     * @param {object} initialOptions
+     */
+    function setup (initialOptions) {
+      const callbacks = { onLoad: [], onResolve: [] }
+      ddPlugin.setup({
+        initialOptions,
+        onEnd () {},
+        onLoad: ({ filter }, callback) => callbacks.onLoad.push([filter, callback]),
+        onResolve: ({ filter }, callback) => callbacks.onResolve.push([filter, callback]),
+      })
+      /** @param {'onLoad' | 'onResolve'} name */
+      const run = name => (/** @type {{ path: string }} */ args) => {
+        for (const [filter, callback] of callbacks[name]) {
+          const result = filter.test(args.path) && callback(args)
+          if (result) return result
+        }
+      }
+      return { load: run('onLoad'), resolve: run('onResolve') }
+    }
+
+    /**
+     * @param {string} specifier
+     * @param {string} [importer]
+     */
+    function createResolveArgs (specifier, importer = path.resolve('/app/src/index.js')) {
+      return { importer, kind: 'import-statement', namespace: 'file', path: specifier, resolveDir: process.cwd() }
+    }
+
+    for (const specifier of ['cloudflare:workers', '@datadog/pprof', '@datadog/libdatadog/load.js', 'oxc-parser']) {
+      it(`leaves ${specifier} out of the bundle`, () => {
+        assert.deepStrictEqual(setup({ conditions: ['workerd'] }).resolve(createResolveArgs(specifier)),
+          { external: true, path: specifier })
+        assert.strictEqual(setup({}).resolve(createResolveArgs(specifier))?.external, undefined)
+      })
+    }
+
+    for (const specifier of ['diagnostics_channel', 'node:diagnostics_channel']) {
+      it(`gives the packages the tracer instruments its own channels for ${specifier}`, () => {
+        const resolve = (importer, initialOptions = { conditions: ['workerd'], external: ['node:*'] }) => {
+          return setup(initialOptions).resolve(createResolveArgs(specifier, path.resolve('/app', importer)))
+        }
+
+        assert.deepStrictEqual(resolve('node_modules/undici/lib/core/diagnostics.js'), { path: dcModule })
+        assert.deepStrictEqual(resolve('node_modules/@langchain/core/dist/index.js'), { path: dcModule })
+        assert.strictEqual(resolve('src/index.js'), undefined)
+        assert.strictEqual(resolve('node_modules/left-pad/index.js'), undefined)
+        assert.strictEqual(resolve('node_modules/undici/lib/core/diagnostics.js', {}), undefined)
+      })
+    }
+
+    it('replaces the parts of dependencies that cannot run while modules load', () => {
+      const checks = { path: path.join(path.dirname(dcModule), 'checks.js') }
+      const register = { path: require.resolve('import-in-the-middle/lib/register.js') }
+      const { load } = setup({ conditions: ['workerd'] })
+
+      assert.match(load(checks).contents, /^module\.exports = new Proxy/)
+      assert.match(load(register).contents, /RETRY_DELAYS = \[\]/)
+    })
+
+    it('does without import.meta.url in the banner of ES modules', () => {
+      const initialOptions = { conditions: ['workerd'], format: 'esm' }
+
+      setup(initialOptions)
+
+      assert.match(initialOptions.banner.js, /createRequire\('file:\/\/\/worker\.js'\)/)
+      assert.doesNotMatch(initialOptions.banner.js, /import\.meta/)
+    })
+  })
+
   describe('git metadata injection', () => {
     const original = process.env.DD_BUNDLER_INJECT_GIT_METADATA
     const pluginPath = require.resolve('../index')

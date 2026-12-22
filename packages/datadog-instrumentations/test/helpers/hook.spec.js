@@ -2,11 +2,16 @@
 
 const assert = require('node:assert/strict')
 const { execFile } = require('node:child_process')
+const http = require('node:http')
+const path = require('node:path')
 const timers = require('node:timers')
+const { pathToFileURL } = require('node:url')
 const { promisify } = require('node:util')
 
 const proxyquire = require('proxyquire').noCallThru()
 const sinon = require('sinon')
+
+const { BUNDLED_VERSIONS } = require('../../src/helpers/shared-utils')
 
 const execFileAsync = promisify(execFile)
 
@@ -159,6 +164,56 @@ describe('Hook', () => {
 
     sinon.assert.notCalled(requirePackageJson)
     assert.strictEqual(clock.countTimers(), 0)
+  })
+
+  it('uses the versions bundler plugins embed over package files', () => {
+    const bundled = path.resolve('/app/node_modules/bundled-package')
+    const external = path.resolve('/app/node_modules/external-package')
+    const onrequire = sinon.stub().returnsArg(0)
+    globalThis[BUNDLED_VERSIONS] = { [pathToFileURL(bundled).href]: '3.0.0' }
+
+    try {
+      Hook(['bundled-package', 'external-package'], onrequire)
+      const hook = iitm.args[0][2]
+      hook({}, 'bundled-package', bundled)
+      hook({}, 'external-package', external)
+    } finally {
+      delete globalThis[BUNDLED_VERSIONS]
+    }
+
+    assert.deepStrictEqual(onrequire.getCalls().map(call => call.args[3]), ['3.0.0', '1.0.0'])
+    sinon.assert.calledOnce(requirePackageJson)
+    assert.strictEqual(requirePackageJson.firstCall.args[0], external)
+  })
+
+  describe('on Cloudflare Workers', () => {
+    beforeEach(() => {
+      Hook = proxyquire('../../src/helpers/hook', {
+        '../../../datadog-core/src/cloudflare-workers': { IS_CLOUDFLARE_WORKERS: true },
+        '../../../dd-trace/src/iitm': iitm,
+        '../../../dd-trace/src/require-package-json': requirePackageJson,
+        '../../../dd-trace/src/ritm': ritm,
+      })
+    })
+
+    it('hooks builtins right away instead of require()', () => {
+      const onrequire = sinon.stub().returnsArg(0)
+
+      Hook(['http', 'test-package'], onrequire)
+
+      sinon.assert.notCalled(ritm)
+      sinon.assert.calledOnce(iitm)
+      sinon.assert.calledOnceWithExactly(onrequire, http, 'http', undefined, process.version, undefined)
+    })
+
+    it('leaves out builtins the runtime lacks', () => {
+      const onrequire = sinon.stub()
+      sinon.stub(process, 'getBuiltinModule').returns(undefined)
+
+      Hook(['http'], onrequire)
+
+      sinon.assert.notCalled(onrequire)
+    })
   })
 
   it('does not read ESM exports from a CommonJS hook result', () => {

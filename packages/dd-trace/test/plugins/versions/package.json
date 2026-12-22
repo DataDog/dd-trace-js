@@ -32,6 +32,7 @@
     "@azure/service-bus": "7.10.0",
     "@babel/core": "8.1.9",
     "@babel/preset-typescript": "8.1.8",
+    "@cloudflare/vite-plugin": "2.2.0",
     "@confluentinc/kafka-javascript": "1.11.1",
     "@cucumber/cucumber": "13.3.0",
     "@datadog/openfeature-node-server": "2.10.1",

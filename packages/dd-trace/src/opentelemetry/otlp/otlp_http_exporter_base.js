@@ -142,6 +142,8 @@ class OtlpHttpExporterBase {
               complete({ code: 0 })
             } else {
               const error = new Error(`HTTP ${res.statusCode}: ${data}`)
+              // Without an agent in between, nothing else points to a wrong API key or endpoint.
+              log.error('Error sending OTLP %s:', this.signalType, error)
               complete({ code: 1, error })
             }
           })

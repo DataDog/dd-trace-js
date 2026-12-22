@@ -4,12 +4,21 @@ const id = require('../id')
 const NoopSpanContext = require('./span_context')
 
 class NoopSpan {
+  #context
+  #parent
+
   constructor (tracer, parent) {
     this._noopTracer = tracer
-    this._noopContext = this._createContext(parent)
+    this.#parent = parent
   }
 
-  context () { return this._noopContext }
+  // Created on first use. The no-op tracer creates its span while dd-trace loads, when Cloudflare Workers don't allow
+  // generating the random ID of a context yet.
+  context () {
+    this.#context ??= this._createContext(this.#parent)
+    return this.#context
+  }
+
   tracer () { return this._noopTracer }
   setOperationName (name) { return this }
   setBaggageItem (key, value) { return this }

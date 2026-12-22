@@ -1,6 +1,9 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { once } = require('node:events')
+const http = require('node:http')
+
 const { describe, it, afterEach, beforeEach } = require('mocha')
 const sinon = require('sinon')
 
@@ -83,6 +86,39 @@ describe('OtlpHttpExporterBase', () => {
     assert.ok(exporter.options.agent)
     assert.strictEqual(exporter.options.agent.proxy.hostname, '127.0.0.1')
     assert.strictEqual(exporter.options.agent.proxy.port, '9999')
+  })
+
+  describe('sendPayload', () => {
+    let server
+
+    beforeEach(async () => {
+      server = http.createServer((req, res) => {
+        res.statusCode = Number(req.url.slice(1))
+        req.resume().on('end', () => res.end('answer'))
+      }).listen(0, '127.0.0.1')
+      await once(server, 'listening')
+    })
+
+    afterEach(() => server.close())
+
+    for (const [status, expected] of [[200, undefined], [299, undefined], [300, 'HTTP 300: answer'],
+      [403, 'HTTP 403: answer']]) {
+      it(`${expected ? 'logs and reports' : 'accepts'} the status code ${status}`, async () => {
+        const error = sinon.stub(log, 'error')
+        const url = `http://127.0.0.1:${server.address().port}/${status}`
+        const exporter = new OtlpHttpExporterBase(url, undefined, 1000, 'http/json', 'traces')
+
+        const result = await new Promise(resolve => exporter.sendPayload('{}', resolve))
+
+        assert.strictEqual(result.error?.message, expected)
+        assert.strictEqual(result.code, expected ? 1 : 0)
+        if (expected) {
+          sinon.assert.calledOnceWithExactly(error, 'Error sending OTLP %s:', 'traces', result.error)
+        } else {
+          sinon.assert.notCalled(error)
+        }
+      })
+    }
   })
 
   describe('setUrl', () => {
