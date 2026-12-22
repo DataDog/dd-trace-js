@@ -329,6 +329,8 @@
 /integration-tests/opentelemetry-traces.spec.js @DataDog/apm-sdk-capabilities
 /integration-tests/opentelemetry.spec.js @DataDog/apm-sdk-capabilities
 /integration-tests/remote_config/ @DataDog/apm-sdk-capabilities
+/integration-tests/remote-config-settings/ @DataDog/apm-sdk-capabilities
+/integration-tests/remote-config-settings.spec.js @DataDog/apm-sdk-capabilities
 /integration-tests/remote_config.spec.js @DataDog/apm-sdk-capabilities
 /integration-tests/telemetry-forwarder.sh @DataDog/apm-sdk-capabilities
 /integration-tests/telemetry.spec.js @DataDog/apm-sdk-capabilities
