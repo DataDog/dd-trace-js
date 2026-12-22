@@ -296,13 +296,14 @@ function getChatCompletionsOutputMessages (body) {
 }
 
 /**
- * Builds the evaluation of the input of a `chat.completions.create` call.
+ * Builds the evaluation of chat-style messages: the input of a `chat.completions.create` call, or the
+ * conversation of an Anthropic call, which AI Guard normalizes to the same shape.
  *
- * @param {Array<object>} messages The input messages, see getChatCompletionsInputMessages.
+ * @param {Array<object>} messages Normalized chat-style messages.
  * @param {McpToolLink} [link] The listed MCP tools that the function tools of the request link to.
  * @returns {Evaluation}
  */
-function getChatCompletionsInputEvaluation (messages, link) {
+function getChatEvaluation (messages, link) {
   if (!link) return { messages }
 
   const servers = new EvaluationServers(undefined, link)
@@ -725,7 +726,7 @@ function openAIResponseFileContentPart (part) {
 
 module.exports = {
   normalizeOpenAIChatMessages,
-  getChatCompletionsInputEvaluation,
+  getChatEvaluation,
   getChatCompletionsInputMessages,
   getChatCompletionsOutputEvaluations,
   getChatCompletionsOutputMessages,
