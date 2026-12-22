@@ -5,7 +5,7 @@ const { channel } = require('dc-polyfill')
 const log = require('../../log')
 const {
   captureResponsesRequest,
-  getChatCompletionsInputEvaluation,
+  getChatEvaluation,
   getChatCompletionsInputMessages,
   getChatCompletionsOutputEvaluations,
   getResponsesInputEvaluation,
@@ -128,7 +128,7 @@ function onChatCompletions (ctx) {
   if (!inputMessages) return
 
   const link = getMcpLink(request, getChatCompletionsFunction)
-  const input = getChatCompletionsInputEvaluation(inputMessages, link)
+  const input = getChatEvaluation(inputMessages, link)
 
   let inputEvaluation
   ctx.beforeResult = () => {
