@@ -3142,10 +3142,40 @@ declare namespace tracer {
     interface jest extends Integration {}
 
     /**
+     * The Koa context of a request, as passed to the `koa` request hook. Only
+     * the commonly used members are declared; anything else Koa or the
+     * application's middleware adds is available as `unknown`.
+     */
+    interface KoaContext {
+      req: IncomingMessage;
+      res: ServerResponse;
+      request: { [key: string]: unknown };
+      response: { [key: string]: unknown };
+      app: { [key: string]: unknown };
+      state: { [key: string]: unknown };
+      method: string;
+      url: string;
+      path: string;
+      status: number;
+      [key: string]: unknown;
+    }
+
+    /**
      * This plugin automatically instruments the
      * [koa](https://koajs.com/) module.
      */
-    interface koa extends HttpServer {}
+    interface koa extends HttpServer {
+      /**
+       * Hooks to run before spans are finished.
+       */
+      hooks?: {
+        /**
+         * Hook to execute just before the request span finishes. The fourth
+         * argument is the Koa context of the request.
+         */
+        request?: (span?: Span, req?: IncomingMessage, res?: ServerResponse, ctx?: KoaContext) => any;
+      };
+    }
 
     /**
      * This plugin automatically instruments the
