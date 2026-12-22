@@ -106,8 +106,9 @@ describe('Plugin', () => {
   describe('mariadb CommonJS bundle', () => {
     if (semver.lt(process.version, '20.0.0')) return
 
-    withVersions('mariadb', 'mariadb', '>=3.5.3', version => {
+    withVersions('mariadb', 'mariadb', '>=3.5.3', (version, _moduleName, resolvedVersion) => {
       const versionModule = `../../../versions/mariadb@${version}`
+      const copiesCallbackOptions = semver.gte(resolvedVersion, '3.5.6')
       let importFilePath
       let temporaryDirectory
 
@@ -443,7 +444,7 @@ describe('Plugin', () => {
                 assert.strictEqual(Number(rows[0][name]), 42)
                 assert.strictEqual(reads, 2)
                 assert.strictEqual(command.sql, sql)
-                assert.strictEqual(command.metaAsArray, true)
+                assert.strictEqual(command.metaAsArray, copiesCallbackOptions ? undefined : true)
                 assert.match(logged[0].argument.toString(), /^\/\*dddb='db',dddbs='serviced',/)
               })
             })
@@ -498,9 +499,10 @@ describe('Plugin', () => {
               connection.query(logQuery, [`%${marker}_callback_object%`], callback)
             })
 
-            assert.strictEqual(Number(rows[`${marker}_callback_object`]), 45)
+            const row = copiesCallbackOptions ? rows[0] : rows
+            assert.strictEqual(Number(row[`${marker}_callback_object`]), 45)
             assert.strictEqual(command.sql, sql)
-            assert.strictEqual(command.metaAsArray, true)
+            assert.strictEqual(command.metaAsArray, !copiesCallbackOptions)
             assert.strictEqual(Object.getOwnPropertyDescriptor(command, 'metaAsArray').enumerable, false)
             assert.match(logged[0].argument.toString(), /^\/\*dddb='db',dddbs='serviced',/)
           })
@@ -557,7 +559,7 @@ describe('Plugin', () => {
 
             assert.strictEqual(Number(rows[0][`${marker}_callback_execute`]), 47)
             assert.strictEqual(command.sql, sql)
-            assert.strictEqual(command.metaAsArray, true)
+            assert.strictEqual(command.metaAsArray, copiesCallbackOptions ? undefined : true)
             assert.match(logged[0].argument.toString(), /^\/\*dddb='db',dddbs='serviced',/)
           })
         })
@@ -572,7 +574,7 @@ describe('Plugin', () => {
             })
 
             assert.strictEqual(command.sql, sql)
-            assert.strictEqual(command.metaAsArray, true)
+            assert.strictEqual(command.metaAsArray, copiesCallbackOptions ? undefined : true)
             assert.match(logged[0].argument.toString(), /^\/\*dddb='db',dddbs='serviced',/)
           })
         })
@@ -601,11 +603,20 @@ describe('Plugin', () => {
           })
         })
 
-        it('preserves native errors for frozen callback options', async () => {
+        it('preserves the driver behavior for frozen callback options', async () => {
           await withCallbackLog(async connection => {
-            const command = Object.freeze({ sql: `SELECT 48 AS ${marker}_frozen` })
-            assert.throws(() => connection.query(command, () => {}), TypeError)
-            assert.throws(() => connection.execute(command, () => {}), TypeError)
+            for (const method of ['query', 'execute']) {
+              const name = `${marker}_frozen_${method}`
+              const command = Object.freeze({ sql: `SELECT 48 AS ${name}` })
+              if (copiesCallbackOptions) {
+                const [rows] = await callbackResult(callback => connection[method](command, callback))
+                const [logged] = await callbackResult(callback => connection.query(logQuery, [`%${name}%`], callback))
+                assert.strictEqual(Number(rows[0][name]), 48)
+                assert.match(logged[0].argument.toString(), /^\/\*dddb='db',dddbs='serviced',/)
+              } else {
+                assert.throws(() => connection[method](command, () => {}), TypeError)
+              }
+            }
           })
         })
 
@@ -628,7 +639,7 @@ describe('Plugin', () => {
             const executeCommand = { sql: '' }
             const execute = callbackResult(callback => connection.execute(executeCommand, [1], callback))
             await assert.rejects(execute, { errno: 45049 })
-            assert.strictEqual(executeCommand.metaAsArray, true)
+            assert.strictEqual(executeCommand.metaAsArray, copiesCallbackOptions ? undefined : true)
 
             const batchCommand = { sql: '' }
             const batch = callbackResult(callback => connection.batch(batchCommand, [[1]], callback))
