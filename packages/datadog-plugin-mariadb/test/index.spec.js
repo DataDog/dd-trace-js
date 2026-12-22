@@ -76,7 +76,7 @@ function assertSingleQueryTrace (sql, run, expectedSpan) {
 
 describe('Plugin', () => {
   describe('mariadb', () => {
-    withVersions('mariadb', 'mariadb', range, version => {
+    withVersions('mariadb', 'mariadb', range, (version, _, resolvedVersion) => {
       let tracer
 
       describe('without configuration - callbacks', () => {
@@ -1294,18 +1294,23 @@ describe('Plugin', () => {
           })
 
           it('should preserve native callback errors for invalid SQL', async () => {
-            // Depending on the driver release, the native TypeError is either thrown synchronously or
-            // passed to the callback. Either way the tracer must not alter it.
             for (const sql of [undefined, null, 0, false, NaN]) {
               await withCallbackConnection(async callbackConnection => {
-                const error = await new Promise(resolve => {
-                  try {
-                    callbackConnection.query(sql, resolve)
-                  } catch (err) {
-                    resolve(err)
-                  }
-                })
-                assert.ok(error instanceof TypeError, `expected a TypeError for ${String(sql)}, got ${error}`)
+                const error = sql === undefined || sql === null
+                  ? TypeError
+                  : { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' }
+                // MariaDB 3.2.7 catches command-start errors and delivers them through the callback.
+                if (sql !== null && semver.satisfies(resolvedVersion, '>=3.2.7 <3.3.0')) {
+                  let returned = false
+                  const query = promisify((sql, callback) => {
+                    callbackConnection.query(sql, callback)
+                    returned = true
+                  })
+                  await assert.rejects(query(sql), error)
+                  assert.strictEqual(returned, true, 'query must report the error through its callback')
+                } else {
+                  assert.throws(() => callbackConnection.query(sql, () => {}), error)
+                }
               })
             }
             await withCallbackConnection(async callbackConnection => {

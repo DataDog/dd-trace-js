@@ -154,6 +154,7 @@
   "nodeMaxMajor": 27,
   "files": [
     "/package.json",
+    "bun/**/*",
     "ci/**/*",
     "cypress/**/*",
     "esbuild.js",
