@@ -73,6 +73,7 @@
     "test:plugins": "node --expose-gc ./node_modules/mocha/bin/mocha.js --fail-zero \"packages/datadog-plugin-@(${PLUGINS})/test/**/${SPEC:-*}*.spec.js\"",
     "test:plugins:ci": "npm run services && node scripts/c8-ci.js test:plugins",
     "test:plugins:ci:flaky": "npm run services && node scripts/c8-ci.js test:plugins --bail --retries 2",
+    "test:plugins:couchbase": "node scripts/test-couchbase-plugins.js",
     "test:plugins:upstream": "node ./packages/dd-trace/test/plugins/suite.js",
     "test:profiler": "node scripts/mocha-parallel-files.js --expose-gc --timeout 30000 -- \"packages/dd-trace/test/profiling/**/*.spec.js\"",
     "test:profiler:ci": "node scripts/c8-ci.js test:profiler",

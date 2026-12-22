@@ -389,7 +389,10 @@ jobs:
         with:
           version: ${{ matrix.node-version }}
       - uses: ./.github/actions/install
-      - run: npm run test:plugins:ci
+      - if: matrix.range == '>=4.8.0'
+        run: npm run services && node scripts/c8-ci.js test:plugins:couchbase
+      - if: matrix.range != '>=4.8.0'
+        run: npm run test:plugins:ci
       - name: Collect Couchbase startup diagnostics
         if: failure()
         env:
