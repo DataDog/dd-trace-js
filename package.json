@@ -154,6 +154,7 @@
   "nodeMaxMajor": 27,
   "files": [
     "/package.json",
+    "bun/**/*",
     "ci/**/*",
     "cypress/**/*",
     "esbuild.js",
@@ -199,8 +200,8 @@
     "opentracing": ">=0.14.7"
   },
   "optionalDependencies": {
-    "@datadog/libdatadog": "^0.21.0",
-    "@datadog/libdatadog-extras": "^0.21.0",
+    "@datadog/libdatadog": "^0.23.0",
+    "@datadog/libdatadog-extras": "^0.23.0",
     "@datadog/native-appsec": "12.0.2",
     "@datadog/native-iast-taint-tracking": "4.2.2",
     "@datadog/native-metrics": "4.0.0",
@@ -208,7 +209,7 @@
     "@datadog/wasm-js-rewriter": "5.0.4",
     "@opentelemetry/api": ">=1.4.1 <1.11.0",
     "@opentelemetry/api-logs": "<1.0.0",
-    "oxc-parser": "^0.160.0"
+    "oxc-parser": "^0.163.0"
   },
   "devDependencies": {
     "@actions/core": "^3.0.1",

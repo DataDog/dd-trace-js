@@ -696,6 +696,39 @@ describe('span processor', () => {
       assertObjectContains(payload.tags, ['error_type:Error'])
     })
 
+    it('uses the class name of an error subclass without its own name', () => {
+      class FooError extends Error {}
+
+      span = {
+        context () {
+          return {
+            _tags: {
+              error: new FooError('error message'),
+            },
+            getTags () { return this._tags },
+            getTag (key) { return this._tags[key] },
+            setTag (key, value) { this._tags[key] = value },
+            toTraceId () { return '123' },
+            toSpanId () { return '456' },
+          }
+        },
+      }
+
+      LLMObsTagger.tagMap.set(span, {
+        '_ml_obs.meta.span.kind': 'llm',
+      })
+
+      processor.process(span)
+      const payload = writer.append.getCall(0).firstArg
+
+      assert.strictEqual(payload.meta['error.message'], 'error message')
+      assert.strictEqual(payload.meta['error.type'], 'FooError')
+      assert.ok(payload.meta['error.stack'])
+      assert.strictEqual(payload.status, 'error')
+
+      assertObjectContains(payload.tags, ['error_type:FooError'])
+    })
+
     it('uses the span name from the tag if provided', () => {
       span = {
         _name: 'test',
