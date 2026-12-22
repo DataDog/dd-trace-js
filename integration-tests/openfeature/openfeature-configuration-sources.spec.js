@@ -51,6 +51,7 @@ const CONFIGURATION = {
         key: 'configuration-source-allocation',
         rules: [],
         splits: [{ variationKey: 'selected', shards: [] }],
+        doLog: true,
       }],
     },
   },
