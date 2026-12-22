@@ -130,23 +130,27 @@ describe('Cloudflare Workers', function () {
         })
       })
 
-      it('traces libraries with their own instrumentation', async () => {
-        worker = await startWorker(ESBUILD_HONO, compatibilityDate)
-        const traces = receiveTraces(1)
+      // Vite moves these to a file of their own. Workers evaluate it when a request imports it, but still forbid
+      // everything that is forbidden while a Worker starts, such as timers.
+      for (const [bundler, bundle] of [['esbuild', ESBUILD_HONO], ['Vite', VITE_HONO]]) {
+        it(`traces libraries imported on demand in a Worker built with ${bundler}`, async () => {
+          worker = await startWorker(bundle, compatibilityDate, { DD_API_KEY: 'test' })
+          const traces = receiveTraces(1)
 
-        const response = await fetch(`${worker.url}/chat`)
+          const response = await fetch(`${worker.url}/chat`)
 
-        assert.strictEqual(await response.text(), 'Hello')
-        const [spans] = await traces
-        assert.deepStrictEqual(toTrees(spans), [
-          ['hono.request', ['hono.middleware', ['hono.middleware', ['openai.request', ['http.request']]]]],
-        ])
-        assertObjectContains(findSpan(spans, 'openai.request').attributes, {
-          'openai.request.model': 'gpt-4o',
-          'openai.response.model': 'gpt-4o',
-          'resource.name': 'createChatCompletion',
+          assert.strictEqual(await response.text(), 'Hello')
+          const [spans] = await traces
+          assert.deepStrictEqual(toTrees(spans), [
+            ['hono.request', ['hono.middleware', ['hono.middleware', ['openai.request', ['http.request']]]]],
+          ])
+          assertObjectContains(findSpan(spans, 'openai.request').attributes, {
+            'openai.request.model': 'gpt-4o',
+            'openai.response.model': 'gpt-4o',
+            'resource.name': 'createChatCompletion',
+          })
         })
-      })
+      }
 
       // The AI SDK gets diagnostics channels from `process.getBuiltinModule()`, which bundler plugins can't replace.
       it('traces libraries that publish on channels of their own', async () => {
@@ -292,6 +296,8 @@ describe('Cloudflare Workers', function () {
     const assets = path.join(path.dirname(filename), 'assets')
     const chunks = fs.existsSync(assets) ? fs.readdirSync(assets).map(name => `assets/${name}`) : []
     const modules = [['worker', path.basename(bundle)], ...chunks.map(name => [name, name])]
+    // On by default since then.
+    const flags = compatibilityDate < '2026-08-04' ? '"nodejs_compat"' : ''
     fs.writeFileSync(filename, `
       using Workerd = import "/workerd/workerd.capnp";
       const config :Workerd.Config = (
@@ -300,7 +306,7 @@ describe('Cloudflare Workers', function () {
             modules = [${modules.map(([name, file]) => `(name = "${name}", esModule = embed "${file}")`).join(', ')}],
             bindings = [${bindings.map(([name, value]) => `(name = "${name}", text = "${value}")`).join(', ')}],
             compatibilityDate = "${compatibilityDate}",
-            compatibilityFlags = ["nodejs_compat"],
+            compatibilityFlags = [${flags}],
           )),
           (name = "internet", network = (allow = ["private"])),
         ],

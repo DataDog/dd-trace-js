@@ -1,15 +1,20 @@
 'use strict'
 
+const assert = require('node:assert/strict')
+
 const sinon = require('sinon')
 const proxyquire = require('proxyquire')
 
-const services = require('../src/services')
+const { NoopExternalLogger } = require('../../dd-trace/src/external-logger/src')
+const NoopDogStatsDClient = require('../../dd-trace/src/noop/dogstatsd')
 const { getConfigFresh } = require('../../dd-trace/test/helpers/config')
+const services = require('../src/services')
 
 describe('Plugin', () => {
   describe('openai services', () => {
     afterEach(() => {
       services.shutdown()
+      sinon.restore()
     })
 
     it('should initialize DogStatsDClient and ExternalLogger with explicit config values', () => {
@@ -60,6 +65,19 @@ describe('Plugin', () => {
       sinon.assert.notCalled(NoopExternalLogger)
 
       proxiedServices.shutdown()
+    })
+
+    it('should neither send anything nor start timers on Cloudflare Workers', () => {
+      const clock = sinon.useFakeTimers()
+      const workersServices = proxyquire('../src/services', {
+        '../../datadog-core/src/cloudflare-workers': { IS_CLOUDFLARE_WORKERS: true },
+      })
+
+      const { logger, metrics } = workersServices.init({ ...getConfigFresh(), DD_API_KEY: 'api-key' })
+
+      assert.ok(logger instanceof NoopExternalLogger)
+      assert.ok(metrics instanceof NoopDogStatsDClient)
+      assert.strictEqual(clock.countTimers(), 0)
     })
 
     describe('when unconfigured', () => {

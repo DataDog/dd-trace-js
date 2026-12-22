@@ -695,6 +695,7 @@ import { build } from 'esbuild'
 await build({
   bundle: true,
   conditions: ['workerd', 'worker', 'browser'],
+  define: { 'process.env.NODE_ENV': '"production"' },
   entryPoints: ['src/index.js'],
   format: 'esm',
   outfile: 'dist/index.js',
@@ -704,13 +705,15 @@ await build({
 
 <h3 id="cloudflare-workers-limitations">Limitations</h3>
 
-* The Worker needs the `nodejs_compat` compatibility flag and a compatibility date of 2026-03-17 or later.
+* The Worker needs a compatibility date of 2026-03-17 or later. Before 2026-08-04, it also needs the `nodejs_compat`
+  compatibility flag.
 * Only `fetch` handlers are traced, including those of `httpServerHandler()`. Queue, scheduled and `WorkerEntrypoint`
   handlers and Durable Objects are not.
 * Only tracing is supported, not logs, metrics, profiling, App and API Protection or LLM Observability.
 * The development server (`vite dev`) only traces requests, `fetch` calls and custom spans.
 * Vite 6 and 7 rename classes with the same name as another one in the bundle, and some integrations depend on those
-  names. For example, `mysql2` queries are not traced when `pg` is bundled too.
+  names. For example, `mysql2` queries are not traced when `pg` is bundled too. Set `esbuild: { keepNames: true }` in
+  the Vite configuration to keep them.
 
 <h2 id="manual-instrumentation">Manual Instrumentation</h2>
 

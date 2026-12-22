@@ -1449,6 +1449,15 @@ describe('Config', () => {
       assert.strictEqual(getWorkersConfig().OTEL_TRACES_EXPORTER, 'none')
     })
 
+    it('should not collect metrics', () => {
+      process.env.DD_RUNTIME_METRICS_ENABLED = 'true'
+
+      const config = getWorkersConfig()
+
+      assert.strictEqual(config.dogstatsd, undefined)
+      assert.strictEqual(config.runtimeMetrics.DD_RUNTIME_METRICS_ENABLED, false)
+    })
+
     it('should only write startup logs when configured', () => {
       assert.strictEqual(getWorkersConfig().logging.DD_TRACE_STARTUP_LOGS, false)
       assert.strictEqual(getWorkersConfig({ startupLogs: true }).logging.DD_TRACE_STARTUP_LOGS, true)

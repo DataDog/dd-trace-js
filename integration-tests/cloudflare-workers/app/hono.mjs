@@ -5,7 +5,6 @@ import { withDatadog } from 'dd-trace/cloudflare'
 import { createOpenAI } from '@ai-sdk/openai'
 import { generateText } from 'ai'
 import { Hono } from 'hono'
-import OpenAI from 'openai'
 
 const app = new Hono()
 
@@ -24,6 +23,7 @@ app.get('/users/:id', async context => {
 })
 
 app.get('/chat', async context => {
+  const { default: OpenAI } = await import('openai')
   const openai = new OpenAI({ apiKey: 'test', baseURL: context.env.UPSTREAM_URL })
   const { choices } = await openai.chat.completions.create({
     messages: [{ content: 'Hi', role: 'user' }],

@@ -13,8 +13,8 @@ import type { TracerOptions } from '..'
  * export default withDatadog(app)
  * ```
  *
- * The Worker has to be bundled with `dd-trace/esbuild` or `dd-trace/vite`, and needs the `nodejs_compat` compatibility
- * flag. Traces are sent straight to Datadog, which takes the `DD_API_KEY` secret.
+ * The Worker has to be bundled with `dd-trace/esbuild` or `dd-trace/vite`. Before the compatibility date 2026-08-04, it
+ * also needs the `nodejs_compat` flag. Traces are sent straight to Datadog, which takes the `DD_API_KEY` secret.
  *
  * @param handler The default export of the Worker. Its `fetch` handler is replaced.
  * @param options The options of `tracer.init()`. The tracer starts with the first request.

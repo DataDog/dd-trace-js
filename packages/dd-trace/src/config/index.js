@@ -791,6 +791,9 @@ class Config extends ConfigBase {
       if (!trackedConfigOrigins.has('OTEL_TRACES_EXPORTER')) {
         setAndTrack(this, 'OTEL_TRACES_EXPORTER', 'otlp')
       }
+      // There is no such intake for DogStatsD, so its metrics would only pile up.
+      set(this, 'dogstatsd', undefined)
+      setAndTrack(this, 'runtimeMetrics.DD_RUNTIME_METRICS_ENABLED', false)
       // Encoding protobuf takes code generation, which Workers don't allow.
       if (this.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL !== 'http/json') {
         if (trackedConfigOrigins.has('OTEL_EXPORTER_OTLP_TRACES_PROTOCOL')) {
