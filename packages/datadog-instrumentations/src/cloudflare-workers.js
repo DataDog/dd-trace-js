@@ -21,11 +21,15 @@ const load = channel('dd-trace:instrumentation:load')
 
 const legacyStorage = storage('legacy')
 
-// Libraries that don't only run on Node.js get their channels at runtime, where bundler plugins can't replace them with
-// those of the tracer.
-shimmer.wrap(process, 'getBuiltinModule', getBuiltinModule => function (name) {
-  return DIAGNOSTICS_CHANNEL_PATTERN.test(name) ? dc : getBuiltinModule.apply(this, arguments)
-})
+/**
+ * Gives libraries the diagnostics channels of the tracer when they get theirs at runtime, as those that don't only run
+ * on Node.js do. Bundler plugins can only replace the ones that are imported.
+ */
+function wrapGetBuiltinModule () {
+  shimmer.wrap(process, 'getBuiltinModule', getBuiltinModule => function (name) {
+    return DIAGNOSTICS_CHANNEL_PATTERN.test(name) ? dc : getBuiltinModule.apply(this, arguments)
+  })
+}
 
 /**
  * Instruments the `fetch` handler of a Worker as an HTTP server. The handler of `httpServerHandler()`, which runs a
@@ -104,4 +108,4 @@ function wrapWorker (handler, onRequest) {
   })
 }
 
-module.exports = { wrapWorker }
+module.exports = { wrapGetBuiltinModule, wrapWorker }

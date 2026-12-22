@@ -7,6 +7,7 @@ import instrumentation from '../packages/datadog-instrumentations/src/cloudflare
 import serverless from '../packages/dd-trace/src/serverless/cloudflare-workers.js'
 
 serverless.setWaitUntil(waitUntil)
+instrumentation.wrapGetBuiltinModule()
 
 /**
  * Traces the requests of a Worker, and starts the tracer with the first one: Workers can't generate random values,

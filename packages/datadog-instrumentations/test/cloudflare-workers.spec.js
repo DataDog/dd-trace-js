@@ -17,8 +17,6 @@ const legacyStorage = storage('legacy')
 
 describe('cloudflare-workers', () => {
   const executionContext = {}
-  // Node.js 18 doesn't have the function.
-  const getBuiltinModule = Object.getOwnPropertyDescriptor(process, 'getBuiltinModule')
   const channels = {
     start: channel('apm:http:server:request:start'),
     exit: channel('apm:http:server:request:exit'),
@@ -29,17 +27,15 @@ describe('cloudflare-workers', () => {
   let events
   let subscribers
   let warn
+  let wrapGetBuiltinModule
   let wrapWorker
 
   beforeEach(() => {
     events = []
     warn = sinon.stub()
-    Object.defineProperty(process, 'getBuiltinModule', {
-      configurable: true,
-      value: name => `native ${name}`,
-      writable: true,
-    })
-    ;({ wrapWorker } = proxyquire('../src/cloudflare-workers', { '../../dd-trace/src/log/writer': { warn } }))
+    ;({ wrapGetBuiltinModule, wrapWorker } = proxyquire('../src/cloudflare-workers', {
+      '../../dd-trace/src/log/writer': { warn },
+    }))
 
     // The HTTP plugin keeps the span in the store between the start and the exit of a request.
     subscribers = {
@@ -59,9 +55,6 @@ describe('cloudflare-workers', () => {
 
   afterEach(() => {
     for (const [name, subscriber] of Object.entries(subscribers)) channels[name].unsubscribe(subscriber)
-    // eslint-disable-next-line n/no-unsupported-features/node-builtins
-    delete process.getBuiltinModule
-    if (getBuiltinModule) Object.defineProperty(process, 'getBuiltinModule', getBuiltinModule)
   })
 
   /**
@@ -74,15 +67,6 @@ describe('cloudflare-workers', () => {
   ) {
     return wrapWorker({ fetch }, () => {}).fetch(request, {}, executionContext)
   }
-
-  it('gives libraries that load diagnostics channels at runtime those of the tracer', () => {
-    // eslint-disable-next-line n/no-unsupported-features/node-builtins
-    const { getBuiltinModule } = process
-
-    assert.strictEqual(getBuiltinModule('diagnostics_channel'), dc)
-    assert.strictEqual(getBuiltinModule('node:diagnostics_channel'), dc)
-    assert.strictEqual(getBuiltinModule('node:fs'), 'native node:fs')
-  })
 
   it('returns the same handler, calling the original with everything it gets', async () => {
     const response = new Response('ok')
@@ -213,4 +197,33 @@ describe('cloudflare-workers', () => {
         'DATADOG TRACER DIAGNOSTIC - withDatadog() only traces objects with a fetch() handler.')
     })
   }
+
+  describe('wrapGetBuiltinModule()', () => {
+    // Node.js 18 doesn't have the function.
+    const original = Object.getOwnPropertyDescriptor(process, 'getBuiltinModule')
+
+    beforeEach(() => {
+      Object.defineProperty(process, 'getBuiltinModule', {
+        configurable: true,
+        value: name => `native ${name}`,
+        writable: true,
+      })
+    })
+
+    afterEach(() => {
+      // eslint-disable-next-line n/no-unsupported-features/node-builtins
+      delete process.getBuiltinModule
+      if (original) Object.defineProperty(process, 'getBuiltinModule', original)
+    })
+
+    it('only replaces diagnostics channels, with those of the tracer', () => {
+      wrapGetBuiltinModule()
+
+      // eslint-disable-next-line n/no-unsupported-features/node-builtins
+      const { getBuiltinModule } = process
+      assert.strictEqual(getBuiltinModule('diagnostics_channel'), dc)
+      assert.strictEqual(getBuiltinModule('node:diagnostics_channel'), dc)
+      assert.strictEqual(getBuiltinModule('node:fs'), 'native node:fs')
+    })
+  })
 })
