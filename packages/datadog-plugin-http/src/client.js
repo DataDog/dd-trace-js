@@ -41,7 +41,11 @@ class HttpClientPlugin extends ClientPlugin {
     const base = `${protocol}//${host}`
     // A URL object (e.g. from the fetch integration) carries the query in
     // `options.search`, not `options.path`; keep it so url.full retains the query.
-    const pathname = options.path || `${options.pathname || ''}${options.search || ''}`
+    // Node accepts a non-string `options.path`, such as an array from a repeated query parameter, and sends
+    // `String(path)`. Match it so the string-only helpers below see what goes on the wire.
+    const pathname = options.path
+      ? String(options.path)
+      : `${options.pathname || ''}${options.search || ''}`
     const path = pathname ? stripQueryAndFragment(pathname) : '/'
     const uri = `${base}${path}`
 
