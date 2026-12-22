@@ -8,6 +8,11 @@ const { getEnvironmentVariable } = require('../../dd-trace/src/config/helper')
 const TracingPlugin = require('../../dd-trace/src/plugins/tracing')
 const log = require('../../dd-trace/src/log')
 const { setDataStreamsContext } = require('../../dd-trace/src/datastreams/context')
+const {
+  getTraceTree, clearTraceTree, didFunctionColdStart, isProactiveInitialization,
+  isManagedInstancesMode, isProvisionedConcurrency,
+} = require('../../dd-trace/src/lambda/cold-start')
+const ColdStartTracer = require('./cold-start-tracer')
 const TraceContextExtractor = require('./context/extractor')
 const { injectAuthorizerSpan } = require('./context/http')
 const SpanInferrer = require('./span-inferrer')
@@ -128,6 +133,10 @@ class AwsLambdaPlugin extends TracingPlugin {
     let meta = {}
     try {
       meta = getInvocationTags(context.context, context.stepFunctionContext, context.config?.datadogLambdaVersion)
+      if (context.context) {
+        meta.cold_start = String(didFunctionColdStart())
+        if (isProactiveInitialization()) meta.proactive_initialization = true
+      }
       const eventSource = parseEventSource(context.event)
       context.triggerTags = extractTriggerTags(context.event, context.context, eventSource)
       Object.assign(meta, context.triggerTags)
@@ -261,6 +270,26 @@ class AwsLambdaPlugin extends TracingPlugin {
       }
     } catch (error) {
       log.debug('Unable to capture Lambda payload: %s', error)
+    }
+    const coldStartNodes = getTraceTree()
+    if (coldStartNodes.length > 0) {
+      if (this.config.coldStartTracing && !isManagedInstancesMode() && !isProvisionedConcurrency()) {
+        const isColdStart = didFunctionColdStart() || isProactiveInitialization()
+        const minDuration = context.config?.minColdStartTraceDuration
+        const converter = new ColdStartTracer(this.tracer, {
+          parentSpan: isColdStart ? context.inferredSpan?.span || context.lambdaSpan : context.lambdaSpan,
+          lambdaFunctionName: context.context?.functionName,
+          currentSpanStartTime: context.lambdaSpan._startTime,
+          minDuration: minDuration === undefined ? this.config.minColdStartTraceDurationMs : minDuration,
+          // The shim's skip-lib default is selected by the min-duration option's undefined guard.
+          ignoreLibs: minDuration === undefined
+            ? this.config.coldStartTraceSkipLib
+            : context.config.coldStartTraceSkipLib === undefined ? '' : context.config.coldStartTraceSkipLib,
+          isColdStart,
+        })
+        converter.trace(coldStartNodes)
+      }
+      clearTraceTree()
     }
     try {
       let status
