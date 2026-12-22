@@ -70,11 +70,4 @@ describe('Lambda facade', () => {
   it('returns no trace headers outside an active invocation', () => {
     assert.deepStrictEqual(lambda.getTraceHeaders(), {})
   })
-
-  it('fails loudly on init-failure reporting until that port lands', () => {
-    assert.throws(
-      () => lambda.reportInitFailure({ error: new Error('x'), functionName: 'f', startTime: 0 }),
-      /not implemented yet/
-    )
-  })
 })
