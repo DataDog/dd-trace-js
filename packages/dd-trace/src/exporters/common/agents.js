@@ -3,13 +3,11 @@
 const http = require('http')
 const https = require('https')
 const { storage } = require('../../../../datadog-core')
+const { settings } = require('./settings')
 
 const legacyStorage = storage('legacy')
 
 const keepAlive = true
-
-/** @type {typeof import('../../config') | undefined} */
-let getConfig
 
 /**
  * Destroys the socket with a retriable ETIMEDOUT unless it connects within the configured timeout.
@@ -20,9 +18,7 @@ let getConfig
  * @param {import('net').Socket} socket
  */
 function limitConnectTime (socket) {
-  // Required lazily: the config module loads request.js, which loads this module.
-  getConfig ??= require('../../config')
-  const timeoutMs = getConfig().exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS
+  const timeoutMs = settings.connectTimeoutMs
   if (!timeoutMs) return
 
   const timer = setTimeout(() => {

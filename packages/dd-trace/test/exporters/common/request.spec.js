@@ -1193,17 +1193,12 @@ describe('request', function () {
   })
 
   describe('with exporter settings', () => {
-    let config
+    const { settings } = require('../../../src/exporters/common/settings')
+    const initialSettings = { ...settings }
     let pending
     let configuredRequest
 
     beforeEach(() => {
-      config = {
-        exporter: {
-          DD_TRACE_AGENT_TIMEOUT_MS: 2000,
-          DD_TRACE_AGENT_MAX_BUFFER_BYTES: 64 * 1024 * 1024,
-        },
-      }
       pending = []
 
       /**
@@ -1229,16 +1224,16 @@ describe('request', function () {
           ...require('../../../src/exporters/common/retry'),
           ...retryStubs,
         },
-        '../../config': () => config,
       })
     })
 
     afterEach(() => {
       for (const request of pending) request.emit('close')
+      Object.assign(settings, initialSettings)
     })
 
     it('uses the configured timeout for requests that do not set one', () => {
-      config.exporter.DD_TRACE_AGENT_TIMEOUT_MS = 5000
+      settings.timeoutMs = 5000
 
       configuredRequest('', { method: 'GET' }, sinon.stub())
       configuredRequest('', { method: 'GET', timeout: 100 }, sinon.stub())
@@ -1248,7 +1243,7 @@ describe('request', function () {
     })
 
     it('drops payloads beyond the configured buffer cap', () => {
-      config.exporter.DD_TRACE_AGENT_MAX_BUFFER_BYTES = 1024
+      settings.maxBufferBytes = 1024
       const callback = sinon.spy()
 
       configuredRequest(Buffer.alloc(1024), { method: 'PUT' }, sinon.stub())
@@ -1268,7 +1263,7 @@ describe('request', function () {
 
     // Callers that wait for capacity on ERR_DD_REQUEST_BUFFER_FULL would otherwise wait forever.
     it('rejects a payload larger than the whole buffer cap as too large rather than full', () => {
-      config.exporter.DD_TRACE_AGENT_MAX_BUFFER_BYTES = 1024
+      settings.maxBufferBytes = 1024
       const callback = sinon.spy()
 
       configuredRequest(Buffer.alloc(1025), { method: 'PUT' }, callback)

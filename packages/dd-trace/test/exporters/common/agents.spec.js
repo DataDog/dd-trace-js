@@ -9,6 +9,8 @@ const sinon = require('sinon')
 
 require('../../setup/core')
 
+const { settings } = require('../../../src/exporters/common/settings')
+
 class FakeSocket extends EventEmitter {
   destroy = sinon.spy()
 }
@@ -30,22 +32,22 @@ function createBaseAgent () {
 }
 
 describe('exporter agents', () => {
+  const { connectTimeoutMs } = settings
   let clock
-  let config
   let createAgents
 
   beforeEach(() => {
     clock = sinon.useFakeTimers()
-    config = { exporter: { DD_TRACE_AGENT_CONNECT_TIMEOUT_MS: 250 } }
+    settings.connectTimeoutMs = 250
     ;({ createAgents } = proxyquire('../../../src/exporters/common/agents', {
       http: { Agent: createBaseAgent() },
       https: { Agent: createBaseAgent() },
-      '../../config': () => config,
     }))
   })
 
   afterEach(() => {
     clock.restore()
+    settings.connectTimeoutMs = connectTimeoutMs
   })
 
   for (const name of ['httpAgent', 'httpsAgent']) {
@@ -87,7 +89,7 @@ describe('exporter agents', () => {
       })
 
       it('does not time out connections when the connect timeout is 0', () => {
-        config.exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS = 0
+        settings.connectTimeoutMs = 0
         const agent = createAgents(1)[name]
 
         const socket = agent.createConnection({})
@@ -97,11 +99,11 @@ describe('exporter agents', () => {
         assert.strictEqual(clock.countTimers(), 0)
       })
 
-      // The shared agents are created when the module loads, before tracer.init() applies programmatic options.
+      // The shared agents are created when the module loads, before tracer.init() applies the configuration.
       it('uses the connect timeout configured when the connection is created', () => {
-        config.exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS = 0
+        settings.connectTimeoutMs = 0
         const agent = createAgents(1)[name]
-        config.exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS = 100
+        settings.connectTimeoutMs = 100
 
         const socket = agent.createConnection({})
         clock.tick(100)

@@ -16,6 +16,7 @@ const docker = require('./docker')
 const { httpAgent, httpsAgent } = require('./agents')
 const { getHttpClient } = require('./http-clients')
 const { getHttpsProxyAgent } = require('./proxy')
+const { settings } = require('./settings')
 const {
   getMaxAttempts,
   getRetryDelay,
@@ -26,19 +27,6 @@ const {
 const legacyStorage = storage('legacy')
 
 let activeBufferSize = 0
-
-/** @type {typeof import('../../config') | undefined} */
-let getConfig
-
-/**
- * Required lazily: the config module loads this module.
- *
- * @returns {{ DD_TRACE_AGENT_TIMEOUT_MS: number, DD_TRACE_AGENT_MAX_BUFFER_BYTES: number }}
- */
-function getExporterConfig () {
-  getConfig ??= require('../../config')
-  return getConfig().exporter
-}
 
 /**
  * @typedef {Omit<import('node:http').RequestOptions, 'agent'> & {
@@ -138,7 +126,7 @@ function request (data, options, callback) {
   }
 
   // The timeout should be kept low to avoid excessive queueing.
-  const timeout = options.timeout || getExporterConfig().DD_TRACE_AGENT_TIMEOUT_MS
+  const timeout = options.timeout || settings.timeoutMs
   const dataArray = Array.isArray(data) ? data : [data]
   const contentLength = byteLength(dataArray)
   let connectionOptions
@@ -223,7 +211,7 @@ function request (data, options, callback) {
   // outside AsyncContextFrame, so a synchronous re-entry would lose the store.
   /** @param {number} attemptIndex */
   const attempt = attemptIndex => {
-    const maxBufferBytes = getExporterConfig().DD_TRACE_AGENT_MAX_BUFFER_BYTES
+    const { maxBufferBytes } = settings
     if (contentLength > maxBufferBytes) {
       // Unlike a full buffer, this can never clear, so callers that wait for capacity must not retry it.
       const error = new log.NoTransmitError('Payload exceeds the maximum request buffer size: payload is discarded.')
@@ -336,7 +324,7 @@ function byteLength (data) {
 
 Object.defineProperty(request, 'writable', {
   get () {
-    return activeBufferSize < getExporterConfig().DD_TRACE_AGENT_MAX_BUFFER_BYTES
+    return activeBufferSize < settings.maxBufferBytes
   },
 })
 
