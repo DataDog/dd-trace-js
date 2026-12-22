@@ -38,6 +38,21 @@ app.get('/generate', async context => {
   return context.text(text)
 })
 
+app.get('/stream', context => tracer.trace('stream', (span, done) => {
+  context.executionCtx.waitUntil(tracer.trace('background', async span => {
+    await setTimeout(200)
+    span.setTag('completed', 'yes')
+  }))
+
+  // Never ends, and neither does its span.
+  return new Response(new ReadableStream({
+    async pull (controller) {
+      await setTimeout(10)
+      controller.enqueue(new Uint8Array(1))
+    },
+  }))
+}))
+
 app.get('/error', () => {
   throw new Error('boom')
 })

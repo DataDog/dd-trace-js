@@ -709,6 +709,8 @@ await build({
   compatibility flag.
 * Only `fetch` handlers are traced, including those of `httpServerHandler()`. Queue, scheduled and `WorkerEntrypoint`
   handlers and Durable Objects are not.
+* Requests that are cancelled because their client disconnects are only traced with the `enable_request_signal`
+  compatibility flag, which is on by default since 2026-11-17.
 * Only tracing is supported, not logs, metrics, profiling, App and API Protection or LLM Observability.
 * The development server (`vite dev`) only traces requests, `fetch` calls and custom spans.
 * Vite 6 and 7 rename classes with the same name as another one in the bundle, and some integrations depend on those

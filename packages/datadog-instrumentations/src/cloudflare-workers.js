@@ -17,6 +17,7 @@ const start = channel('apm:http:server:request:start')
 const exit = channel('apm:http:server:request:exit')
 const finish = channel('apm:http:server:request:finish')
 const errorChannel = channel('apm:fetch-server:request:error')
+const cancelChannel = channel('apm:fetch-server:request:cancel')
 const load = channel('dd-trace:instrumentation:load')
 
 const legacyStorage = storage('legacy')
@@ -28,6 +29,40 @@ const legacyStorage = storage('legacy')
 function wrapGetBuiltinModule () {
   shimmer.wrap(process, 'getBuiltinModule', getBuiltinModule => function (name) {
     return DIAGNOSTICS_CHANNEL_PATTERN.test(name) ? dc : getBuiltinModule.apply(this, arguments)
+  })
+}
+
+/**
+ * Finishes a request when its client disconnects, as Node.js servers do. The runtime then cancels all code that still
+ * runs for it or, if the application called `waitUntil()`, does so once that work is done. Calls to the function of the
+ * same name in `cloudflare:workers` go unnoticed.
+ *
+ * @param {Request} request
+ * @param {{ waitUntil?: (promise: Promise<unknown>) => void } | undefined} executionContext
+ * @param {{ req: object, res: ResponseAdapter }} ctx
+ */
+function trackCancellation (request, executionContext, ctx) {
+  if (!request.signal || !executionContext?.waitUntil) return
+
+  let disconnected = false
+  let pending = 0
+  const onSettled = () => {
+    pending--
+    if (disconnected && pending === 0) cancelChannel.publish(ctx)
+  }
+
+  shimmer.wrap(executionContext, 'waitUntil', waitUntil => function (work) {
+    // Query builders start their query whenever `then()` is called, so the runtime must not call it again.
+    const promise = Promise.resolve(work)
+    pending++
+    promise.then(onSettled, onSettled)
+    return waitUntil.call(this, promise)
+  })
+  request.signal.addEventListener('abort', () => {
+    disconnected = true
+    finish.publish(ctx)
+    // Libraries that got the signal from the application finish their own spans first, with an error.
+    executionContext.waitUntil(new Promise(resolve => setTimeout(resolve)))
   })
 }
 
@@ -95,6 +130,7 @@ function wrapWorker (handler, onRequest) {
       }
 
       start.publish(ctx)
+      trackCancellation(request, executionContext, ctx)
       try {
         // The span stays active for the handler and what it awaits, but not for the caller.
         const result = runInOwnContext(() => fetch.apply(this, arguments))

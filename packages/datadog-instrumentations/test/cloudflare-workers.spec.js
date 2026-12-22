@@ -22,6 +22,7 @@ describe('cloudflare-workers', () => {
     exit: channel('apm:http:server:request:exit'),
     finish: channel('apm:http:server:request:finish'),
     error: channel('apm:fetch-server:request:error'),
+    cancel: channel('apm:fetch-server:request:cancel'),
   }
 
   let events
@@ -43,6 +44,7 @@ describe('cloudflare-workers', () => {
       exit: () => legacyStorage.enterWith(undefined),
       finish: () => {},
       error: () => {},
+      cancel: () => {},
     }
     for (const [name, handle] of Object.entries(subscribers)) {
       subscribers[name] = message => {
@@ -178,6 +180,94 @@ describe('cloudflare-workers', () => {
     assert.strictEqual(await response.text(), 'inner')
     assert.deepStrictEqual(events.map(({ name }) => name), ['start', 'exit', 'finish'])
     assert.strictEqual(events[0].message.req.url, '/outer')
+  })
+
+  describe('when the client disconnects', () => {
+    let client
+    let clock
+    let ctx
+
+    beforeEach(() => {
+      client = new AbortController()
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout'] })
+      ctx = { waitUntil: sinon.stub() }
+    })
+
+    afterEach(() => {
+      clock.restore()
+    })
+
+    /**
+     * Sends a request to a handler that never responds.
+     *
+     * @param {PromiseLike<unknown>[]} work What the handler calls `waitUntil()` with
+     */
+    function sendRequest (...work) {
+      const request = new Request('https://example.com/', { signal: client.signal })
+      wrapWorker({
+        fetch (request, env, ctx) {
+          for (const promise of work) ctx.waitUntil(promise)
+          return new Promise(() => {})
+        },
+      }, () => {}).fetch(request, {}, ctx)
+      return request
+    }
+
+    const getEvents = () => events.map(({ name }) => name)
+
+    it('finishes the request, and cancels it once the application has handled the event', async () => {
+      const request = sendRequest()
+      request.signal.addEventListener('abort', async () => {
+        await undefined
+        events.push({ name: 'handled' })
+      })
+
+      client.abort()
+      await clock.tickAsync(0)
+
+      assert.deepStrictEqual(getEvents(), ['start', 'exit', 'finish', 'handled', 'cancel'])
+      assert.strictEqual(events.at(-1).message.req, events[0].message.req)
+    })
+
+    it('cancels the request once nothing is left that waitUntil() was called with', async () => {
+      let resolveFirst
+      let rejectSecond
+      const first = new Promise(resolve => { resolveFirst = resolve })
+      const second = new Promise((resolve, reject) => { rejectSecond = reject })
+      const { waitUntil } = ctx
+      sendRequest(first, second)
+      assert.strictEqual(waitUntil.args[0][0], first)
+      assert.strictEqual(waitUntil.args[1][0], second)
+      sinon.assert.alwaysCalledOn(waitUntil, ctx)
+
+      client.abort()
+      resolveFirst()
+      await clock.tickAsync(0)
+      assert.deepStrictEqual(getEvents(), ['start', 'exit', 'finish'])
+
+      rejectSecond(new Error('boom'))
+      await clock.tickAsync(0)
+      assert.deepStrictEqual(getEvents(), ['start', 'exit', 'finish', 'cancel'])
+    })
+
+    it('starts queries that waitUntil() is called with only once', async () => {
+      const query = { then: sinon.spy(resolve => resolve()) }
+      // As the runtime does.
+      ctx.waitUntil = promise => { Promise.resolve(promise) }
+
+      sendRequest(query)
+      await clock.tickAsync(0)
+
+      sinon.assert.calledOnce(query.then)
+    })
+
+    it('does not cancel requests of clients that stay', async () => {
+      sendRequest(Promise.resolve())
+
+      await clock.tickAsync(0)
+
+      assert.deepStrictEqual(getEvents(), ['start', 'exit'])
+    })
   })
 
   it('leaves requests alone while nothing subscribes', () => {

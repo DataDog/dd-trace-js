@@ -29,6 +29,7 @@ class HttpServerPlugin extends ServerPlugin {
     super(...args)
     this.addTraceSub('exit', message => this.exit(message))
     if (process.versions.bun || IS_CLOUDFLARE_WORKERS) {
+      this.addSub('apm:fetch-server:request:cancel', ({ req }) => this.#cancel(req))
       this.addSub('apm:fetch-server:request:error', ({ req, error }) => web.addError(req, error))
       this.addSub('apm:fetch-server:request:route', ({ req, route }) => web.setRoute(req, route))
     }
@@ -111,6 +112,21 @@ class HttpServerPlugin extends ServerPlugin {
       incomingHttpRequestEnd.publish({ req, res: context.res })
     }
 
+    web.finishAll(context)
+  }
+
+  /**
+   * Finishes all spans of a request whose code won't continue. A trace is only sent once it has no open spans.
+   *
+   * @param {object} req
+   */
+  #cancel (req) {
+    const context = web.getContext(req)
+    if (!context) return
+
+    for (const span of context.span.context()._trace.started) {
+      if (span !== context.span) span.finish()
+    }
     web.finishAll(context)
   }
 

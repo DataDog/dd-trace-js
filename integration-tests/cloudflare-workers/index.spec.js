@@ -191,6 +191,24 @@ describe('Cloudflare Workers', function () {
         assert.strictEqual(status.code, STATUS_CODE_ERROR)
       })
 
+      // Workers are only told about it since then.
+      if (compatibilityDate >= '2026-11-17') {
+        it('traces requests whose client disconnects', async () => {
+          worker = await startWorker(ESBUILD_HONO, compatibilityDate)
+          const traces = receiveTraces(1)
+
+          const response = await fetch(`${worker.url}/stream`)
+          await response.body.cancel()
+
+          const [spans] = await traces
+          assert.deepStrictEqual(toTrees(spans), [
+            ['hono.request', ['hono.middleware', ['hono.middleware', ['stream', ['background']]]]],
+          ])
+          // The runtime doesn't cancel the request before the work passed to `waitUntil()` is done.
+          assert.strictEqual(findSpan(spans, 'background').attributes.completed, 'yes')
+        })
+      }
+
       it('keeps concurrent requests apart', async () => {
         worker = await startWorker(ESBUILD_HONO, compatibilityDate)
         const urls = Array.from({ length: 10 }, (_, id) => `/users/${id}`)
