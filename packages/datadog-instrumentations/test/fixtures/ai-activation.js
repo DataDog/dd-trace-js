@@ -8,7 +8,7 @@ const semver = require('semver')
 /**
  * Watch real rewrite/activation events, including the subscriber count at each activation.
  * @param {string} publication
- * @returns {(count: number) => void}
+ * @returns {(count: number, expectedPath?: RegExp) => void}
  */
 function checkActivation (publication) {
   const setupChannels = [
@@ -30,21 +30,25 @@ function checkActivation (publication) {
       return subscribe.call(this, listener)
     }
   }
-  channel(publication).subscribe(({ moduleName, package: pkg, result, activate, version }) => {
+  channel(publication).subscribe(({ moduleName, package: pkg, result, activate, version, path }) => {
     if (moduleName !== 'ai' && pkg !== 'ai') return
     // From 7.1.14 dist/index.js only re-exports the chunks that hold the instrumented functions,
     // so it has nothing to rewrite and reports itself as unsupported.
     if (result === 'unsupported' && semver.gte(version, '7.1.14')) return
-    rewrites.push(result ?? activate)
+    rewrites.push({ result: result ?? activate, path })
   })
   channel('dd-trace:instrumentation:load').subscribe(({ name }) => {
     if (name === 'ai') activations.push([...subscriptions])
   })
 
-  return count => {
+  return (count, expectedPath) => {
     const expectedRewrite = publication === 'dd-trace:bundler:load' ? true : 'rewritten'
-    // Newer v7 builds rewrite more than one file (entry point and shared chunk) per load.
-    assert.ok(rewrites.length >= count && rewrites.every(rewrite => rewrite === expectedRewrite), String(rewrites))
+    assert.ok(rewrites.length >= count && rewrites.every(rewrite => rewrite.result === expectedRewrite),
+      JSON.stringify(rewrites))
+    if (expectedPath) {
+      assert.strictEqual(rewrites.length, count)
+      assert.match(rewrites[0].path, expectedPath)
+    }
     assert.ok(activations.length >= count)
     for (const activation of activations) assert.deepStrictEqual(activation, [1, 1, 1, 1])
     assert.deepStrictEqual(subscriptions, [1, 1, 1, 1])

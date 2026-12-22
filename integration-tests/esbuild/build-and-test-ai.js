@@ -4,10 +4,13 @@ const assert = require('node:assert/strict')
 const { spawnSync } = require('node:child_process')
 
 const esbuild = require('esbuild')
+const semver = require('semver')
 
 const ddPlugin = require('../../esbuild')
 
 async function main () {
+  const { version } = require('ai/package.json')
+  const coreOwnsAllHooks = semver.gte(version, '7.1.15')
   const { outputFiles } = await esbuild.build({
     stdin: {
       contents: `
@@ -15,8 +18,8 @@ async function main () {
           '../../packages/datadog-instrumentations/test/fixtures/ai-activation.js'
         const check = checkActivation('dd-trace:bundler:load')
         const ai = await import('ai')
-        // The entry point and the chunk that defines resolveLanguageModel are both rewritten.
-        check(2)
+        // Starting with 7.1.15 the core chunk defines all the instrumented functions.
+        ${coreOwnsAllHooks ? 'check(1, /^ai\\/dist\\/core-[\\w-]+\\.js$/)' : 'check(2)'}
         await checkStream(ai)
       `,
       resolveDir: __dirname,
