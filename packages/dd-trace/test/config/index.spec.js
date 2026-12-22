@@ -3315,6 +3315,161 @@ describe('Config', () => {
     assert.strictEqual(config.getOrigin('DD_PROFILING_EXPERIMENTAL_OOM_HEAP_LIMIT_EXTENSION_SIZE'), 'default')
   })
 
+  context('exporter connection settings', () => {
+    it('should default to the built-in exporter behavior', () => {
+      const config = getConfig()
+
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS, 0)
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_TIMEOUT_MS, 2000)
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_MAX_BUFFER_BYTES, 64 * 1024 * 1024)
+    })
+
+    it('should read the settings from the environment', () => {
+      process.env.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS = '250'
+      process.env.DD_TRACE_AGENT_TIMEOUT_MS = '5000'
+      process.env.DD_TRACE_AGENT_MAX_BUFFER_BYTES = '33554432'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS, 250)
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_TIMEOUT_MS, 5000)
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_MAX_BUFFER_BYTES, 33554432)
+      assert.strictEqual(config.getOrigin('exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS'), 'env_var')
+    })
+
+    it('should read the settings from programmatic options over the environment', () => {
+      process.env.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS = '250'
+
+      const config = getConfig({
+        exporter: {
+          connectTimeoutMs: 500,
+          timeoutMs: 3000,
+          maxBufferBytes: 1048576,
+        },
+      })
+
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS, 500)
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_TIMEOUT_MS, 3000)
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_MAX_BUFFER_BYTES, 1048576)
+      assert.strictEqual(config.getOrigin('exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS'), 'code')
+    })
+
+    it('should accept 0 to disable the connect timeout', () => {
+      process.env.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS = '0'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS, 0)
+      assert.strictEqual(config.getOrigin('exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS'), 'env_var')
+      sinon.assert.notCalled(log.warn)
+    })
+
+    it('should fall back to the default for a negative connect timeout', () => {
+      process.env.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS = '-1'
+
+      const config = getConfig()
+
+      sinon.assert.calledWithExactly(
+        log.warn,
+        'Value must be an integer from 0 to 2147483647: -1 for DD_TRACE_AGENT_CONNECT_TIMEOUT_MS (source: env_var), ' +
+          'picked default'
+      )
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS, 0)
+      assert.strictEqual(config.getOrigin('exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS'), 'default')
+    })
+
+    // A zero request timeout or buffer cap would silently stop every payload, so it is rejected too.
+    for (const value of ['0', '-1']) {
+      it(`should fall back to the defaults for a request timeout and buffer cap of ${value}`, () => {
+        process.env.DD_TRACE_AGENT_TIMEOUT_MS = value
+        process.env.DD_TRACE_AGENT_MAX_BUFFER_BYTES = value
+
+        const config = getConfig()
+
+        sinon.assert.calledWithExactly(
+          log.warn,
+          `Value must be an integer from 1 to 2147483647: ${value} for DD_TRACE_AGENT_TIMEOUT_MS (source: env_var), ` +
+            'picked default'
+        )
+        sinon.assert.calledWithExactly(
+          log.warn,
+          `Value must be an integer from 1 to 9007199254740991: ${value} for DD_TRACE_AGENT_MAX_BUFFER_BYTES ` +
+            '(source: env_var), picked default'
+        )
+        assert.strictEqual(config.exporter.DD_TRACE_AGENT_TIMEOUT_MS, 2000)
+        assert.strictEqual(config.exporter.DD_TRACE_AGENT_MAX_BUFFER_BYTES, 64 * 1024 * 1024)
+      })
+    }
+
+    it('should accept the boundary values', () => {
+      process.env.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS = '2147483647'
+      process.env.DD_TRACE_AGENT_TIMEOUT_MS = '1'
+      process.env.DD_TRACE_AGENT_MAX_BUFFER_BYTES = '1'
+
+      let config = getConfig()
+
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS, 2147483647)
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_TIMEOUT_MS, 1)
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_MAX_BUFFER_BYTES, 1)
+
+      process.env.DD_TRACE_AGENT_TIMEOUT_MS = '2147483647'
+      config = getConfig()
+
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_TIMEOUT_MS, 2147483647)
+      sinon.assert.notCalled(log.warn)
+    })
+
+    // Like every int setting, a decimal is truncated rather than rejected.
+    it('should truncate decimal values', () => {
+      process.env.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS = '250.9'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS, 250)
+    })
+
+    it('should keep the defaults for values that are not numbers', () => {
+      process.env.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS = 'abc'
+      process.env.DD_TRACE_AGENT_TIMEOUT_MS = 'abc'
+      process.env.DD_TRACE_AGENT_MAX_BUFFER_BYTES = 'abc'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS, 0)
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_TIMEOUT_MS, 2000)
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_MAX_BUFFER_BYTES, 64 * 1024 * 1024)
+    })
+
+    it('should fall back to the defaults for invalid programmatic options', () => {
+      const config = getConfig({
+        exporter: {
+          // Node.js fires a timer longer than 2^31 - 1 ms after 1 ms, which would destroy every socket.
+          connectTimeoutMs: 2 ** 31,
+          timeoutMs: Infinity,
+          maxBufferBytes: -1,
+        },
+      })
+
+      sinon.assert.calledWithExactly(
+        log.warn,
+        'Value must be an integer from 0 to 2147483647: 2147483648 for exporter.connectTimeoutMs (source: code), ' +
+          'picked default'
+      )
+      sinon.assert.calledWithExactly(
+        log.warn,
+        'Value must be an integer from 1 to 2147483647: Infinity for exporter.timeoutMs (source: code), picked default'
+      )
+      sinon.assert.calledWithExactly(
+        log.warn,
+        'Value must be an integer from 1 to 9007199254740991: -1 for exporter.maxBufferBytes (source: code), ' +
+          'picked default'
+      )
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_CONNECT_TIMEOUT_MS, 0)
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_TIMEOUT_MS, 2000)
+      assert.strictEqual(config.exporter.DD_TRACE_AGENT_MAX_BUFFER_BYTES, 64 * 1024 * 1024)
+    })
+  })
+
   it('should use the canonical OpenAI logs name internally', () => {
     const config = getConfig({ openAiLogsEnabled: true })
 

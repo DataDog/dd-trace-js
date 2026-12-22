@@ -25,6 +25,25 @@ const RENAMED_OTEL_TAGS = new Map(
   ]
 )
 
+// Node.js fires a timer longer than this after 1 ms instead.
+const MAX_TIMEOUT_MS = 2 ** 31 - 1
+
+/**
+ * @param {number} value
+ * @param {string} optionName
+ * @param {string} source
+ * @param {number} min
+ * @param {number} max
+ * @returns {number | undefined}
+ */
+function integerInRange (value, optionName, source, min, max) {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    warnInvalidValue(value, optionName, source, `Value must be an integer from ${min} to ${max}`)
+    return
+  }
+  return value
+}
+
 function toCase (value, methodName) {
   if (Array.isArray(value)) {
     return value.map(item => {
@@ -190,6 +209,35 @@ const transformers = {
       method = NODE_MAJOR >= 24 ? 'zstd' : 'gzip'
     }
     return { method, level: level ? Number.parseInt(level, 10) : undefined }
+  },
+  /**
+   * A timer length where 0 disables the timer.
+   *
+   * @param {number} value
+   * @param {string} optionName
+   * @param {string} source
+   * @returns {number | undefined}
+   */
+  optionalTimeoutMs (value, optionName, source) {
+    return integerInRange(value, optionName, source, 0, MAX_TIMEOUT_MS)
+  },
+  /**
+   * @param {number} value
+   * @param {string} optionName
+   * @param {string} source
+   * @returns {number | undefined}
+   */
+  timeoutMs (value, optionName, source) {
+    return integerInRange(value, optionName, source, 1, MAX_TIMEOUT_MS)
+  },
+  /**
+   * @param {number} value
+   * @param {string} optionName
+   * @param {string} source
+   * @returns {number | undefined}
+   */
+  positiveInteger (value, optionName, source) {
+    return integerInRange(value, optionName, source, 1, Number.MAX_SAFE_INTEGER)
   },
   sampleRate (value, optionName, source) {
     const number = Number(value)

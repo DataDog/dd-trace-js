@@ -140,6 +140,11 @@ tracer.init({
   },
   flushInterval: 1000,
   flushMinSpans: 500,
+  exporter: {
+    connectTimeoutMs: 250,
+    timeoutMs: 2000,
+    maxBufferBytes: 33554432
+  },
   lookup: () => { },
   sampleRate: 0.1,
   rateLimit: 1000,
