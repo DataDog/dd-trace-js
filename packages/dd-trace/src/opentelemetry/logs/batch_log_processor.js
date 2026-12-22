@@ -2,6 +2,7 @@
 
 const log = require('../../log')
 const { createServerlessDeliveryTracker } = require('../../serverless')
+const TelemetryDeliveryTracker = require('../../serverless/telemetry-delivery-tracker')
 
 /**
  * @typedef {import('@opentelemetry/api-logs').LogRecord} LogRecord
@@ -62,11 +63,10 @@ class BatchLogRecordProcessor {
   forceFlush (done) {
     this.#clearTimer()
 
-    const deliveryTracker = createServerlessDeliveryTracker()
+    const callback = typeof done === 'function' ? done : undefined
+    const deliveryTracker = callback ? new TelemetryDeliveryTracker() : createServerlessDeliveryTracker()
     if (!deliveryTracker) {
-      // Normal processes preserve the existing fire-and-forget batch flush.
       this.#export()
-      done?.()
       return
     }
 
@@ -98,7 +98,7 @@ class BatchLogRecordProcessor {
       }
       flushNext()
     })
-    deliveryTracker.waitForIdle(done)
+    deliveryTracker.waitForIdle(callback)
   }
 
   /**

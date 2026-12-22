@@ -1,10 +1,7 @@
 'use strict'
 
 /**
- * Tracks transport deliveries that must outlive a serverless request.
- *
- * The tracker is created only for platforms with an invocation-retention
- * boundary. Exporters keep their normal callback path when it is absent.
+ * Tracks transport deliveries across flush boundaries.
  */
 class TelemetryDeliveryTracker {
   #deliveries = new Set()

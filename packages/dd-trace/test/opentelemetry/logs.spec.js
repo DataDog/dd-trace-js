@@ -1,5 +1,7 @@
 'use strict'
 
+const { EventEmitter } = require('node:events')
+
 const assert = require('assert')
 const os = require('os')
 const http = require('http')
@@ -271,20 +273,64 @@ describe('OpenTelemetry Logs', () => {
       sinon.assert.calledOnce(done)
     })
 
-    it('does not retain log delivery outside Vercel', () => {
+    it('can force an export without waiting for delivery when no callback is supplied', () => {
       let exportDone
       const processor = new BatchLogRecordProcessor({
         export: (records, done) => { exportDone = done },
         flush: sinon.spy(),
-      }, 60_000, 1)
-      const done = sinon.spy()
+      }, 60_000, 2)
 
-      processor.onEmit({ body: 'outside Vercel' }, { name: 'test' })
-      processor.forceFlush(done)
+      processor.onEmit({ body: 'queued' }, { name: 'test' })
+      processor.forceFlush()
 
       sinon.assert.notCalled(processor.exporter.flush)
-      sinon.assert.calledOnce(done)
       assert.strictEqual(typeof exportDone, 'function')
+    })
+
+    it('waits for scheduled and queued OTLP requests before completing a flush', () => {
+      const clock = sinon.useFakeTimers()
+      const responses = []
+      const request = sinon.stub(http, 'request').callsFake((options, onResponse) => {
+        assert.strictEqual(options.path, '/v1/logs')
+        assert.strictEqual(options.headers['Content-Type'], 'application/x-protobuf')
+        const response = new EventEmitter()
+        responses.push(response)
+        onResponse(response)
+        const req = new EventEmitter()
+        req.write = () => {}
+        req.end = () => {}
+        return req
+      })
+
+      try {
+        process.env.OTEL_EXPORTER_OTLP_ENDPOINT = 'http://localhost:4318'
+        process.env.OTEL_BSP_SCHEDULE_DELAY = '5000'
+        delete process.env.OTEL_EXPORTER_OTLP_LOGS_PROTOCOL
+        delete process.env.OTEL_EXPORTER_OTLP_PROTOCOL
+        const { loggerProvider } = setupLogs(true, '2')
+        const logger = loggerProvider.getLogger('protocol-test')
+        const done = sinon.spy()
+
+        logger.emit({ body: 'scheduled' })
+        clock.tick(5000)
+        sinon.assert.calledOnce(request)
+        logger.emit({ body: 'queued' })
+
+        loggerProvider.forceFlush(done)
+        sinon.assert.calledTwice(request)
+        sinon.assert.notCalled(done)
+
+        responses[1].statusCode = 200
+        responses[1].emit('end')
+        sinon.assert.notCalled(done)
+
+        responses[0].emit('error', new Error('connection closed'))
+        sinon.assert.calledOnce(done)
+        clock.tick(5000)
+        sinon.assert.calledTwice(request)
+      } finally {
+        clock.restore()
+      }
     })
 
     it('exports logs with complete OTLP structure, trace correlation, and instrumentation info', () => {
