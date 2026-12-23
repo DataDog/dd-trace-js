@@ -1187,12 +1187,11 @@ class CypressPlugin {
     }
     for (const { testId, testItTitle, testSourceLine } of declarations) {
       if (testId == null) continue
-      // Bundle coordinates can point at another declaration. Never override evidence of an
-      // edit with a title lookup, or use raw coordinates to break a title collision.
-      const direct = shouldTrustInvocationDetailsLine(file, testSourceLine)
-      if (direct && impact[testSourceLine] === true) continue
-      const line = testItTitle ? linesByTitle.get(testItTitle) : direct && testSourceLine
-      if (impact[line] === false) byId[testId] = false
+      // Bundle coordinates can point at a sibling. Only use them for legacy, untitled payloads.
+      const line = testItTitle
+        ? linesByTitle.get(testItTitle)
+        : shouldTrustInvocationDetailsLine(file, testSourceLine) && testSourceLine
+      if (line && impact[line] === false) byId[testId] = false
     }
     return byId
   }

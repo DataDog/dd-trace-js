@@ -1799,6 +1799,9 @@ describe('Cypress test span reconciliation', () => {
     ]
     const args = { testSuite, testSuiteAbsolutePath, testAnnotations }
     assert.deepStrictEqual(start(args).testImpactById, { b: false, e: false })
+    // The bundle puts the unchanged second test at the first declaration's edited location.
+    const bundled = { testId: 'f', testName: 'suite second test', testItTitle: 'second test', testSourceLine: 4 }
+    assert.deepStrictEqual(start({ ...args, testAnnotations: [bundled] }).testImpactById, { f: false })
 
     plugin.modifiedFiles = { [testSuite]: [3] }
     const shared = start(args)

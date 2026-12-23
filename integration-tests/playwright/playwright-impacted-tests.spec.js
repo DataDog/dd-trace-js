@@ -16,6 +16,7 @@ const {
 } = require('../helpers')
 const {
   TEST_STATUS,
+  TEST_FINAL_STATUS,
   TEST_SOURCE_FILE,
   TEST_IS_NEW,
   TEST_IS_RETRY,
@@ -201,20 +202,40 @@ versions.forEach((version) => {
         }
       }
 
-      for (const newPrerequisite of [false, true]) {
-        it(`never retries a serial dependent alone (new prerequisite=${newPrerequisite})`, async (receiver, run) => {
+      for (const { scenario, newPrerequisite, slowMember, slowRetries = 1, atf } of [
+        { scenario: 'known prerequisite' },
+        { scenario: 'new prerequisite', newPrerequisite: true },
+        { scenario: 'slow prerequisite', slowMember: 'prerequisite' },
+        { scenario: 'slow dependent', slowMember: 'dependent' },
+        { scenario: 'dependent with zero retries', slowMember: 'dependent', slowRetries: 0 },
+        { scenario: 'Attempt to Fix prerequisite', atf: true },
+      ]) {
+        it(`never retries a serial dependent alone (${scenario})`, async (receiver, run) => {
           const names = ['serial prerequisite', 'serial nested dependent', 'independent']
           receiver.setKnownTests({ playwright: { 'serial-test.js': newPrerequisite ? names.slice(1) : names } })
+          if (atf) {
+            receiver.setTestManagementTests({
+              playwright: {
+                suites: { 'serial-test.js': { tests: { [names[0]]: { properties: { attempt_to_fix: true } } } } },
+              },
+            })
+          }
           receiver.setSettings({
             impacted_tests_enabled: true,
             known_tests_enabled: true,
-            early_flake_detection: { enabled: true, slow_test_retries: { '5s': 2 }, faulty_session_threshold: 100 },
+            test_management: { enabled: Boolean(atf), attempt_to_fix_retries: 1 },
+            early_flake_detection: {
+              enabled: true,
+              slow_test_retries: { '5s': 2, '10s': slowRetries, '30s': slowRetries },
+              faulty_session_threshold: 100,
+            },
           })
           const proc = run('./node_modules/.bin/playwright test -c playwright.config.js', {
             cwd,
             env: {
               ...getCiVisAgentlessConfig(receiver.port),
               TEST_DIR: path.dirname(SERIAL_SOURCE),
+              SLOW_SERIAL_MEMBER: slowMember,
               PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
               GITHUB_BASE_REF: '',
             },
@@ -225,10 +246,13 @@ versions.forEach((version) => {
                 .filter(event => event.type === 'test').map(event => event.content.meta)
               for (const [index, name] of names.entries()) {
                 const attempts = tests.filter(meta => meta[TEST_NAME] === name)
-                assert.strictEqual(attempts.length, 3, name)
-                assert.strictEqual(attempts.filter(meta => meta[TEST_IS_RETRY]).length, 2, name)
-                assert.strictEqual(attempts.filter(meta => meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd)
-                  .length, 2, name)
+                const efd = index === 2 ? 2 : atf ? 0 : slowMember ? slowRetries : 2
+                const retries = atf && index === 0 ? 1 : efd
+                assert.strictEqual(attempts.length, retries + 1, name)
+                assert.strictEqual(attempts.filter(meta => meta[TEST_IS_RETRY]).length, retries, name)
+                const efdAttempts = attempts.filter(meta => meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd)
+                assert.strictEqual(efdAttempts.length, efd, name)
+                assert.strictEqual(attempts.filter(meta => meta[TEST_FINAL_STATUS] === 'pass').length, 1, name)
                 for (const meta of attempts) {
                   assert.strictEqual(meta[TEST_STATUS], 'pass', name)
                   assert.strictEqual(meta[TEST_IS_MODIFIED], index === 0 ? undefined : 'true', name)
@@ -240,6 +264,40 @@ versions.forEach((version) => {
           assert.strictEqual(exitCode, 0)
         })
       }
+
+      it('releases serial retry workers after the dispatcher skips a dependent', async (receiver, run) => {
+        receiver.setKnownTests({
+          playwright: { 'serial-test.js': ['serial prerequisite', 'serial nested dependent', 'independent'] },
+        })
+        receiver.setSettings({
+          impacted_tests_enabled: true,
+          known_tests_enabled: true,
+          early_flake_detection: { enabled: true, slow_test_retries: { '5s': 1 } },
+        })
+        const proc = run('./node_modules/.bin/playwright test -c playwright.config.js --workers=2', {
+          cwd,
+          env: {
+            ...getCiVisAgentlessConfig(receiver.port),
+            TEST_DIR: path.dirname(SERIAL_SOURCE),
+            FAIL_SERIAL_ORIGINAL: '1',
+            PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+            GITHUB_BASE_REF: '',
+          },
+        })
+        const events = receiver.gatherPayloadsUntilChildExit(proc, ({ url }) => url.endsWith('/api/v2/citestcycle'),
+          payloads => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test').map(event => event.content.meta)
+            for (const name of ['serial prerequisite', 'serial nested dependent']) {
+              const retries = tests.filter(meta =>
+                meta[TEST_NAME] === name && meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd)
+              assert.strictEqual(retries.length, 1, name)
+              assert.strictEqual(retries[0][TEST_STATUS], 'pass', name)
+            }
+          })
+        const [[exitCode]] = await Promise.all([once(proc, 'exit'), events])
+        assert.strictEqual(exitCode, 1)
+      })
 
       context('test is not new', () => {
         it('should be detected as impacted', async (receiver) => {

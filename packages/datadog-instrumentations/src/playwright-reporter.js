@@ -159,7 +159,7 @@ class DatadogPlaywrightReporter {
    * @param {object} result
    */
   onTestEnd (test, result) {
-    if (test?._ddIsAttemptToFix) {
+    if (test?._ddIsAttemptToFix || (test?._ddSerialEfdGroup && !test._ddIsEfdRetry)) {
       reporterTestEndCh.publish({ test, result })
     }
   }

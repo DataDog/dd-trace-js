@@ -352,7 +352,7 @@ class PlaywrightPlugin extends CiPlugin {
       }
     })
 
-    this.addSub('ci:playwright:worker:report', ({ traces, takeFailureMedia }) => {
+    this.addSub('ci:playwright:worker:report', ({ traces, takeFailureMedia, resolveSerialEfdFinality }) => {
       const formattedTraces = new Array(traces.length)
       let formattedTestSpan
       const pluginId = this.constructor.id
@@ -475,10 +475,14 @@ class PlaywrightPlugin extends CiPlugin {
         finishPrevious?.(false)
         this.#pendingRetryTestFinishes.delete(retryTestId)
         if (deferFinalStatus) {
-          this.#pendingRetryTestFinishes.set(retryTestId, (isFinal) => {
+          const finish = (isFinal) => {
             isFinalExecution = isFinal
             if (!isFinal) delete formattedTestSpan.meta[TEST_FINAL_STATUS]
             if (readyToExport) exportTraces()
+          }
+          this.#pendingRetryTestFinishes.set(retryTestId, finish)
+          resolveSerialEfdFinality?.(retryTestId, isFinal => {
+            if (this.#pendingRetryTestFinishes.delete(retryTestId)) finish(isFinal)
           })
         }
       }

@@ -144,6 +144,7 @@ const loggedAttemptToFixTests = new Set()
 const efdManagedTestKeys = new Set()
 const efdRetryCountByTestKey = new Map()
 const efdRetryCountRequestsByTestKey = new Map()
+const pendingSerialEfdKeys = new Map()
 const efdRetryTestsById = new Map()
 const efdScheduledOriginalTestKeys = new Set()
 const efdStartedOriginalTestKeys = new Set()
@@ -290,6 +291,7 @@ function shouldRunEarlyFlakeDetection () {
 }
 
 function isTestEfdManaged (test) {
+  if (test._ddIsEfdManagedTest === false) return false
   return !test._ddIsAutomaticRetryExcluded && !getTestAnnotations(test.fn).noAutoRetry && (
     !!test._ddIsEfdManagedTest || (
       (test._ddIsNew || test._ddIsModified) &&
@@ -315,8 +317,11 @@ function getEfdRetryCountForTest (test) {
     earlyFlakeDetectionRetryPolicy.schedulingRetryCount
 }
 
-function setEfdRetryCountForTest (test, retryCount) {
-  const testEfdKey = getTestEfdKey(test)
+/**
+ * @param {string} testEfdKey
+ * @param {number} retryCount
+ */
+function publishEfdRetryCount (testEfdKey, retryCount) {
   efdRetryCountByTestKey.set(testEfdKey, retryCount)
 
   const requests = efdRetryCountRequestsByTestKey.get(testEfdKey)
@@ -326,6 +331,44 @@ function setEfdRetryCountForTest (test, retryCount) {
       resolveRequest(retryCount)
     }
   }
+}
+
+/**
+ * Each serial round must be runnable in full. Wait for the scheduled originals before
+ * releasing any clone, then use the smallest budget so no member exceeds its limit.
+ * @param {object} test
+ * @param {number} duration
+ */
+function recordEfdDuration (test, duration) {
+  const key = getTestEfdKey(test)
+  const count = getEfdRetryCountForDuration(duration, earlyFlakeDetectionRetryPolicy)
+  const group = test._ddSerialEfdGroup
+  if (!group) {
+    if (count === 0) efdSlowAbortedTests.add(key)
+    publishEfdRetryCount(key, count)
+    return
+  }
+  if (!group.pending.delete(key)) return
+  if (count === 0) efdSlowAbortedTests.add(key)
+  group.limit = Math.min(group.limit, count)
+  if (group.pending.size === 0) {
+    for (const member of group.keys) publishEfdRetryCount(member, group.limit)
+  }
+}
+
+/**
+ * A serial original may reach the exporter before or after its group finishes. Resolve
+ * its finality from the shared budget, never from the arrival order of parallel clones.
+ * @param {string} testId
+ * @param {(isFinal: boolean) => void} finish
+ */
+function resolveSerialEfdFinality (testId, finish) {
+  const key = pendingSerialEfdKeys.get(testId)
+  if (!key) return
+  pendingSerialEfdKeys.delete(testId)
+  const count = efdRetryCountByTestKey.get(key)
+  if (count !== undefined) return finish(count === 0)
+  queueEfdRetryCountRequest(key, limit => finish(limit === 0))
 }
 
 function sendEfdRetryCountToWorker (workerProcess, testId, retryIndex, retryCount) {
@@ -370,12 +413,22 @@ function sendEfdRetryCountToWorkerWhenAvailable (workerProcess, testId) {
     return
   }
 
-  if (!efdRetryCountRequestsByTestKey.has(testEfdKey)) {
-    efdRetryCountRequestsByTestKey.set(testEfdKey, [])
-  }
-  efdRetryCountRequestsByTestKey.get(testEfdKey).push((retryCount) => {
+  queueEfdRetryCountRequest(testEfdKey, retryCount => {
     sendEfdRetryCountToWorker(workerProcess, testId, retryIndex, retryCount)
   })
+}
+
+/**
+ * @param {string} key
+ * @param {(count: number) => void} onReady
+ */
+function queueEfdRetryCountRequest (key, onReady) {
+  let requests = efdRetryCountRequestsByTestKey.get(key)
+  if (!requests) {
+    requests = []
+    efdRetryCountRequestsByTestKey.set(key, requests)
+  }
+  requests.push(onReady)
 }
 
 function sendDdPropertiesToWorker (workerProcess, testId, properties) {
@@ -1400,11 +1453,7 @@ function testEndHandler ({
   if (isEfdManagedTest && !test._ddIsEfdRetry && !efdRetryCountByTestKey.has(testEfdKey)) {
     const testResult = results.at(-1)
     const duration = testResult?.duration > 0 ? testResult.duration : performance.now() - test._ddStartTime
-    const retryCount = getEfdRetryCountForDuration(duration, earlyFlakeDetectionRetryPolicy)
-    setEfdRetryCountForTest(test, retryCount)
-    if (retryCount === 0) {
-      efdSlowAbortedTests.add(testEfdKey)
-    }
+    recordEfdDuration(test, duration)
   }
 
   if (
@@ -1624,7 +1673,12 @@ function deferEfdRetryGroups (testGroups) {
       } else {
         originalTests.push(test)
         if (isTestEfdManaged(test)) {
-          efdScheduledOriginalTestKeys.add(getTestEfdKey(test))
+          const key = getTestEfdKey(test)
+          efdScheduledOriginalTestKeys.add(key)
+          if (test._ddSerialEfdGroup) {
+            test._ddSerialEfdGroup.keys.push(key)
+            test._ddSerialEfdGroup.pending.add(key)
+          }
         }
       }
     }
@@ -1889,10 +1943,14 @@ function onDispatcherCreateWorker (dispatcher, worker) {
     } = isSerial
       ? getSerialGroupRetryInfo(test, projects)
       : { canExtendDynamically: false, maxRetries: test.retries }
-    const retryTestId = !isEfdManagedTest && !test._ddIsAttemptToFix &&
-      (deferSerialDynamicAtr || serialMaxRetries > 0)
-      ? test.id
-      : undefined
+    // An original can finish before a slower serial sibling reduces their shared budget to zero.
+    let retryTestId
+    if (test._ddSerialEfdGroup?.pending.size) {
+      retryTestId = test.id
+      pendingSerialEfdKeys.set(test.id, getTestEfdKey(test))
+    } else if (!isEfdManagedTest && !test._ddIsAttemptToFix && (deferSerialDynamicAtr || serialMaxRetries > 0)) {
+      retryTestId = test.id
+    }
     const resolvedExpectedStatus = expectedStatus ?? test.expectedStatus
     const deferFinalStatus = retryTestId !== undefined &&
       (!isFinalExecution || (isSerial && status === resolvedExpectedStatus &&
@@ -2307,6 +2365,7 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
     efdManagedTestKeys.clear()
     efdRetryCountByTestKey.clear()
     efdRetryCountRequestsByTestKey.clear()
+    pendingSerialEfdKeys.clear()
     efdRetryTestsById.clear()
     efdScheduledOriginalTestKeys.clear()
     efdStartedOriginalTestKeys.clear()
@@ -2539,6 +2598,11 @@ reporterRunSummaryCh.subscribe((runSummary) => {
 })
 
 reporterTestEndCh.subscribe(({ test, result }) => {
+  // A serial failure can produce dispatcher-only results for the remaining originals.
+  if (test?._ddSerialEfdGroup && !test._ddIsEfdRetry && result) {
+    recordEfdDuration(test, result.duration ?? 0)
+    return
+  }
   if (!test || !result || !test._ddIsAttemptToFix || isManagedSerialPrerequisiteRerun(test)) {
     return
   }
@@ -2871,8 +2935,8 @@ function processRootSuite (createRootSuiteReturnValue) {
   }
 
   const efdTests = new Set()
+  const serialSuites = new Set()
   if (isImpactedTestsEnabled) {
-    const serialSuites = new Set()
     for (const test of allTests) {
       isModifiedCh.publish({
         filePath: test._requireFile,
@@ -2885,15 +2949,6 @@ function processRootSuite (createRootSuiteReturnValue) {
       const serial = getOutermostSerialSuite(test)
       if (serial) serialSuites.add(serial)
       else efdTests.add(test)
-    }
-    // Serial siblings can initialize state for later tests. Repeat the group together, but
-    // only report test.is_modified on declarations that actually intersect the diff.
-    for (const suite of serialSuites) {
-      for (const test of suite.allTests()) {
-        if (!test._ddIsAutomaticRetryExcluded && test.expectedStatus !== 'skipped' && !test._ddIsAttemptToFix) {
-          efdTests.add(test)
-        }
-      }
     }
   }
 
@@ -2919,6 +2974,25 @@ function processRootSuite (createRootSuiteReturnValue) {
           efdTests.add(newTest)
         }
       }
+    }
+  }
+
+  // Never clone a partial impacted serial group. A prerequisite owned by Attempt to Fix
+  // cannot also participate in EFD, even if its dependent was independently marked new.
+  for (const suite of serialSuites) {
+    const members = suite.allTests()
+    if (members.some(test => test._ddIsAutomaticRetryExcluded || test.expectedStatus === 'skipped' ||
+      test._ddIsAttemptToFix)) {
+      for (const test of members) {
+        efdTests.delete(test)
+        test._ddIsEfdManagedTest = false
+      }
+      continue
+    }
+    const group = { keys: [], pending: new Set(), limit: earlyFlakeDetectionRetryPolicy.schedulingRetryCount }
+    for (const test of members) {
+      test._ddSerialEfdGroup = group
+      efdTests.add(test)
     }
   }
 
@@ -3007,7 +3081,7 @@ function finishProcessHostStartRunner (processHost) {
     }
     // These messages are [code, payload]. The payload is test data
     if (Array.isArray(message) && message[0] === PLAYWRIGHT_WORKER_TRACE_PAYLOAD_CODE) {
-      workerReportCh.publish({ traces: message[1], takeFailureMedia })
+      workerReportCh.publish({ traces: message[1], takeFailureMedia, resolveSerialEfdFinality })
     } else if (Array.isArray(message) && message[0] === PLAYWRIGHT_WORKER_TELEMETRY_PAYLOAD_CODE) {
       workerReportTelemetryCh.publish(message[1])
     }
