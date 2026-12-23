@@ -1,6 +1,7 @@
 'use strict'
 
 const { EventEmitter } = require('node:events')
+const https = require('node:https')
 
 const assert = require('assert')
 const os = require('os')
@@ -96,6 +97,8 @@ describe('OpenTelemetry Logs', () => {
       // Only intercept OTLP logs requests
       if (options.path && options.path.includes('/v1/logs')) {
         capturedHeaders = options.headers
+        const response = new EventEmitter()
+        response.statusCode = 200
         const mockReq = {
           write: (data) => { capturedPayload = data },
           end: () => {
@@ -109,12 +112,13 @@ describe('OpenTelemetry Logs', () => {
             }
             validator(decoded, capturedHeaders)
             validatorCalled = true
+            response.emit('end')
           },
           on: () => {},
           once: () => {},
           setTimeout: () => {},
         }
-        onResponse({ statusCode: 200, on: () => {}, once: () => {}, setTimeout: () => {} })
+        onResponse(response)
         return mockReq
       }
 
@@ -288,10 +292,10 @@ describe('OpenTelemetry Logs', () => {
       assert.strictEqual(typeof exportDone, 'function')
     })
 
-    function holdOtlpRequests (withResponse = true) {
+    function holdOtlpRequests ({ withResponse = true, proxy = false } = {}) {
       const responses = []
       const requests = []
-      const request = sinon.stub(http, 'request').callsFake((options, onResponse) => {
+      const request = sinon.stub(proxy ? https : http, 'request').callsFake((options, onResponse) => {
         const response = new EventEmitter()
         response.statusCode = 200
         responses.push(response)
@@ -311,6 +315,12 @@ describe('OpenTelemetry Logs', () => {
       delete process.env.OTEL_EXPORTER_OTLP_PROTOCOL
       delete process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS
       delete process.env.OTEL_EXPORTER_OTLP_HEADERS
+      if (proxy) {
+        process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = 'https://collector.example/v1/logs'
+        process.env.https_proxy = 'http://127.0.0.1:4319'
+        process.env.no_proxy = ''
+        process.env.NO_PROXY = ''
+      }
       return { request, requests, responses }
     }
 
@@ -359,7 +369,7 @@ describe('OpenTelemetry Logs', () => {
       })
     }
 
-    it('settles overlapping flushes when one callback throws after an export times out', () => {
+    it('settles overlapping flushes even when a callback throws and error reporting fails', () => {
       const { request, requests } = holdOtlpRequests()
       const { loggerProvider } = setupLogs(true, '2', getBatchLogRecordProcessor(false))
       const logger = loggerProvider.getLogger('protocol-test')
@@ -367,6 +377,7 @@ describe('OpenTelemetry Logs', () => {
       const first = sinon.stub().throws(error)
       const second = sinon.spy()
       const logged = sinon.stub(require('../../src/log'), 'error')
+      logged.withArgs('Error completing OTLP logs flush callback:', error).throws(new Error('logging failed'))
 
       logger.emit({ body: 'queued' })
       loggerProvider.forceFlush(first)
@@ -388,28 +399,55 @@ describe('OpenTelemetry Logs', () => {
       assert.throws(() => loggerProvider.forceFlush(first), err => err === error)
     })
 
-    it('settles a flush at the export deadline before an HTTP socket is assigned', () => {
-      const clock = sinon.useFakeTimers()
-      try {
-        const { requests } = holdOtlpRequests(false)
-        process.env.OTEL_EXPORTER_OTLP_LOGS_TIMEOUT = '50'
-        const { loggerProvider } = setupLogs(true, '2', getBatchLogRecordProcessor(false))
-        const done = sinon.spy()
+    for (const [configured, deadline] of [[50, 50], [2 ** 31, 2 ** 31 - 1]]) {
+      it(`settles a flush waiting for a proxy socket with a ${configured} ms export timeout`, () => {
+        const clock = sinon.useFakeTimers()
+        try {
+          const { request, requests } = holdOtlpRequests({ withResponse: false, proxy: true })
+          process.env.OTEL_EXPORTER_OTLP_LOGS_TIMEOUT = String(configured)
+          const { loggerProvider } = setupLogs(true, '2', getBatchLogRecordProcessor(false))
+          const done = sinon.spy()
 
-        loggerProvider.getLogger('protocol-test').emit({ body: 'queued' })
-        loggerProvider.forceFlush(done)
-        clock.tick(49)
-        sinon.assert.notCalled(done)
+          loggerProvider.getLogger('protocol-test').emit({ body: 'queued' })
+          loggerProvider.forceFlush(done)
+          assert(request.firstCall.args[0].agent)
+          clock.tick(deadline - 1)
+          sinon.assert.notCalled(done)
 
-        clock.tick(1)
-        sinon.assert.calledOnce(requests[0].destroy)
-        sinon.assert.calledOnce(done)
-        requests[0].emit('error', new Error('socket closed'))
-        sinon.assert.calledOnce(done)
-      } finally {
-        clock.restore()
-      }
-    })
+          clock.tick(1)
+          sinon.assert.calledOnce(requests[0].destroy)
+          sinon.assert.calledOnce(done)
+          requests[0].emit('error', new Error('socket closed'))
+          sinon.assert.calledOnce(done)
+        } finally {
+          clock.restore()
+        }
+      })
+    }
+
+    for (const proxy of [false, true]) {
+      it(`uses the socket inactivity timeout for a ${proxy ? 'proxied' : 'direct'} request`, () => {
+        const clock = sinon.useFakeTimers()
+        try {
+          const { requests, responses } = holdOtlpRequests({ proxy })
+          process.env.OTEL_EXPORTER_OTLP_LOGS_TIMEOUT = '50'
+          const { loggerProvider } = setupLogs(true, '2', getBatchLogRecordProcessor(false))
+          const done = sinon.spy()
+
+          loggerProvider.getLogger('protocol-test').emit({ body: 'queued' })
+          loggerProvider.forceFlush(done)
+          if (proxy) requests[0].emit('socket')
+          clock.tick(50)
+
+          sinon.assert.notCalled(requests[0].destroy)
+          sinon.assert.notCalled(done)
+          responses[0].emit('end')
+          sinon.assert.calledOnce(done)
+        } finally {
+          clock.restore()
+        }
+      })
+    }
 
     it('exports logs with complete OTLP structure, trace correlation, and instrumentation info', () => {
       mockOtlpExport((decoded, capturedHeaders) => {

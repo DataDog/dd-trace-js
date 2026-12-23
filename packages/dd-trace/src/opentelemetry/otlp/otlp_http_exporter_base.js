@@ -164,8 +164,13 @@ class OtlpHttpExporterBase {
         }
         req.once('timeout', onTimeout)
 
-        // The socket timeout cannot bound logs delivery while a proxy tunnel is still pending.
-        if (this.signalType === 'logs') deadline = setTimeout(onTimeout, options.timeout).unref()
+        // Keep the socket's inactivity timeout once the proxy hands the request a socket.
+        if (this.signalType === 'logs' && options.agent) {
+          // Match the socket timeout's limit. setTimeout treats durations above it as 1 ms.
+          deadline = setTimeout(onTimeout, Math.min(options.timeout, 2 ** 31 - 1))
+          deadline.unref?.()
+          req.once('socket', () => clearTimeout(deadline))
+        }
 
         req.write(payload)
         req.end()

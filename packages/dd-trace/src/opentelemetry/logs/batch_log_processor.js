@@ -105,7 +105,11 @@ class BatchLogRecordProcessor {
       try {
         callback()
       } catch (error) {
-        log.error('Error completing OTLP logs flush callback:', error)
+        try {
+          log.error('Error completing OTLP logs flush callback:', error)
+        } catch {
+          // Reporting an error must not interrupt the remaining flush callbacks.
+        }
       }
     })
     synchronous = false
