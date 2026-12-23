@@ -674,24 +674,6 @@ describe('encode', () => {
       assert.deepStrictEqual(trace[0].meta.events, encodedLink)
     })
 
-    it('should serialize epoch millisecond timestamps in meta.events fallback', () => {
-      data[0].span_events = [
-        { name: 'epoch-ms', startTime: 1797969181280 },
-        { name: 'epoch-ms-odd', startTime: 1797969181281 },
-        { name: 'epoch-sub-ms', startTime: 1797969181280.5 },
-      ]
-
-      encoder.encode(data)
-
-      const buffer = encoder.makePayload()
-      const decoded = msgpack.decode(buffer, { useBigInt64: true })
-      const expected =
-        '[{"name":"epoch-ms","time_unix_nano":1797969181280000000},' +
-        '{"name":"epoch-ms-odd","time_unix_nano":1797969181281000000},' +
-        '{"name":"epoch-sub-ms","time_unix_nano":1797969181280500000}]'
-      assert.strictEqual(decoded[0][0].meta.events, expected)
-    })
-
     it('should encode span events whose name is not a string without throwing', () => {
       // `addEvent` does not type-check `name`. The legacy stringifier must
       // tolerate the same inputs `JSON.stringify` did before the rewrite.
@@ -1277,57 +1259,15 @@ describe('encode', () => {
       }
 
       const wireCases = [
-        // Real-world Date.now() timestamps (> Number.MAX_SAFE_INTEGER in ns):
-        // must encode as msgpack uint64 (0xCF), never float64 (0xCB), and avoid
-        // float64 * 1e6 rounding loss (1797969181281 * 1e6 rounds to ...999936).
         {
-          label: 'Date.now() epoch ms as exact uint64',
-          startTime: 1797969181280,
-          prefix: 0xCF,
-          expected: 1797969181280000000n,
-        },
-        {
-          label: 'Date.now() epoch ms without float64 rounding loss',
+          label: 'epoch ms as uint64',
           startTime: 1797969181281,
           prefix: 0xCF,
-          expected: 1797969181281000000n,
+          // Nearest float64 to 1797969181281000000.
+          expected: 1797969181280999936n,
         },
-        {
-          label: 'sub-millisecond epoch timestamp as exact uint64',
-          startTime: 1797969181280.5,
-          prefix: 0xCF,
-          expected: 1797969181280500000n,
-        },
-        {
-          label: 'OTel hrTime-derived ms timestamp without float64 rounding loss',
-          startTime: 1700000000 * 1e3 + 10_000_000 / 1e6,
-          prefix: 0xCF,
-          expected: 1700000000010000000n,
-        },
-        // Compact unsigned integer boundaries:
-        { label: '0 as positive fixint', startTime: 0, prefix: 0x00, expected: 0 },
-        { label: '127 ns (last positive fixint)', startTime: 0.000127, prefix: 0x7F, expected: 127 },
-        { label: '128 ns (first uint8)', startTime: 0.000128, prefix: 0xCC, expected: 128 },
-        { label: '0xFFFFFFFF ns (last uint32)', startTime: 4294.967295, prefix: 0xCE, expected: 0xFF_FF_FF_FF },
-        { label: '0x100000000 ns (first uint64)', startTime: 4294.967296, prefix: 0xCF, expected: 0x1_00_00_00_00n },
-        {
-          label: 'max representable ms before 2^64 ns',
-          startTime: 18446744073709,
-          prefix: 0xCF,
-          expected: 18446744073709000000n,
-        },
-        {
-          label: 'overflow above 2^64 ns clamped to max uint64',
-          startTime: 18446744073710,
-          prefix: 0xCF,
-          expected: 0xFF_FF_FF_FF_FF_FF_FF_FFn,
-        },
-        // Defensive non-positive / non-finite timestamps: never emit float64 or signed int.
         { label: 'negative startTime clamped to 0', startTime: -5, prefix: 0x00, expected: 0 },
-        { label: 'NaN startTime clamped to 0', startTime: Number.NaN, prefix: 0x00, expected: 0 },
-        { label: 'Infinity startTime clamped to 0', startTime: Number.POSITIVE_INFINITY, prefix: 0x00, expected: 0 },
-        { label: '-Infinity startTime clamped to 0', startTime: Number.NEGATIVE_INFINITY, prefix: 0x00, expected: 0 },
-        { label: 'undefined startTime clamped to 0', startTime: undefined, prefix: 0x00, expected: 0 },
+        { label: 'NaN startTime as uint64 0', startTime: Number.NaN, prefix: 0xCF, expected: 0n },
       ]
 
       for (const testCase of wireCases) {

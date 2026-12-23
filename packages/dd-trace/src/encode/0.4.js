@@ -7,9 +7,6 @@ const { encodeMetaStructObject, isEncodableMetaStructValue } = require('./meta-s
 const { normalizeSpan, eventTimeNano } = require('./tags-processors')
 
 const SOFT_LIMIT = 8 * 1024 * 1024 // 8MB
-const UINT32_RANGE = 0x1_00_00_00_00
-const MAX_UINT32 = 0xFF_FF_FF_FF
-const NANOS_PER_MS = 1_000_000
 // Values longer than this byte threshold skip the `_stringMap` lookup and
 // emit through `bytes.write` directly. Hashing a multi-KiB string for
 // `Map.get` costs more than the cache hit saves on the inputs that produce
@@ -74,9 +71,6 @@ const KEY_METRICS_PREFIX = buildKeyWithPrefix('metrics', 0xDF)
 
 // Span-event field keys — `name` is shared with the span-level KEY_NAME.
 const KEY_EVENT_TIME = buildKey('time_unix_nano')
-// `[KEY_EVENT_TIME, 0xCF]` — real-world event timestamps are nanoseconds ≥ 2³²,
-// so the msgpack u64 type byte fuses with the key on the hot path.
-const KEY_EVENT_TIME_PREFIX = buildKeyWithPrefix('time_unix_nano', 0xCF)
 const KEY_EVENT_ATTRIBUTES = buildKey('attributes')
 
 // Pre-encoded prefix for a span-event-attribute typed wrapper:
@@ -229,55 +223,6 @@ function escapeJsonString (value) {
     }
   }
   return '"' + value + '"'
-}
-
-/**
- * Write `'time_unix_nano'` and its msgpack unsigned integer value derived from
- * a millisecond `startTime`. `trace-agent` decodes `SpanEvent.TimeUnixNano`
- * strictly as a msgpack uint (`uint64`), rejecting `float64` (`0xCB`) and
- * signed negative integers with HTTP 400. Computing the 64-bit `(hi, lo)`
- * halves from the whole-ms and sub-ms parts keeps every intermediate product
- * below `Number.MAX_SAFE_INTEGER` (2^32 * 1e6 + 1e6 < 2^52), avoiding the
- * float64 rounding loss of `Math.round(startTime * 1e6)` above 2^53.
- *
- * @param {MsgpackChunk} bytes
- * @param {unknown} startTime
- */
-function writeEventTimeNano (bytes, startTime) {
-  if (typeof startTime !== 'number' || !Number.isFinite(startTime) || startTime <= 0) {
-    bytes.set(KEY_EVENT_TIME)
-    bytes.writeUnsigned(0)
-    return
-  }
-
-  const wholeMs = Math.trunc(startTime)
-  const fracNs = Math.round((startTime - wholeMs) * NANOS_PER_MS)
-  const msHi = Math.floor(wholeMs / UINT32_RANGE)
-  const msLo = wholeMs >>> 0
-  const lowProd = msLo * NANOS_PER_MS + fracNs
-  const hiFloat = msHi * NANOS_PER_MS + Math.floor(lowProd / UINT32_RANGE)
-
-  let hi
-  let lo
-  if (hiFloat >= UINT32_RANGE) {
-    hi = MAX_UINT32
-    lo = MAX_UINT32
-  } else {
-    hi = hiFloat >>> 0
-    lo = lowProd >>> 0
-  }
-
-  if (hi > 0) {
-    const offset = bytes.length
-    bytes.reserve(KEY_EVENT_TIME_PREFIX.length + 8)
-    const target = bytes.buffer
-    target.set(KEY_EVENT_TIME_PREFIX, offset)
-    target.writeUInt32BE(hi, offset + KEY_EVENT_TIME_PREFIX.length)
-    target.writeUInt32BE(lo, offset + KEY_EVENT_TIME_PREFIX.length + 4)
-  } else {
-    bytes.set(KEY_EVENT_TIME)
-    bytes.writeUnsigned(lo)
-  }
 }
 
 function lazyEncodedTraceBufferLogger (bytes, start, end) {
@@ -791,7 +736,9 @@ class AgentEncoder {
 
       bytes.set(KEY_NAME)
       this._encodeString(bytes, event.name)
-      writeEventTimeNano(bytes, event.startTime)
+      bytes.set(KEY_EVENT_TIME)
+      // The agent rejects the whole payload unless this is a msgpack uint.
+      bytes.writeUnsigned(Math.max(eventTimeNano(event), 0))
 
       const attributes = event.attributes
       if (attributes !== null && typeof attributes === 'object') {
