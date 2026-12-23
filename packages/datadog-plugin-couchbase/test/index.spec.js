@@ -204,7 +204,8 @@ describe('Plugin', () => {
       })
     }
 
-    withVersions('couchbase', 'couchbase', '>=3.0.0', registerVersionTests)
+    const range = `>=3.0.0 ${process.env.COUCHBASE_TEST_VERSION ?? ''}`
+    withVersions('couchbase', 'couchbase', range, registerVersionTests)
   })
 })
 
