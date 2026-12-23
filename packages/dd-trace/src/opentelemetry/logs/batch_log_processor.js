@@ -98,7 +98,17 @@ class BatchLogRecordProcessor {
       }
       flushNext()
     })
-    deliveryTracker.waitForIdle(callback)
+    if (!callback) return
+    let synchronous = true
+    deliveryTracker.waitForIdle(() => {
+      if (synchronous) return callback()
+      try {
+        callback()
+      } catch (error) {
+        log.error('Error completing OTLP logs flush callback:', error)
+      }
+    })
+    synchronous = false
   }
 
   /**

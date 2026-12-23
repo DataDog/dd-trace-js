@@ -118,9 +118,11 @@ class OtlpHttpExporterBase {
     }
 
     let completed = false
+    let deadline
     const complete = result => {
       if (completed) return
       completed = true
+      clearTimeout(deadline)
       resultCallback(result)
       done?.()
     }
@@ -154,11 +156,16 @@ class OtlpHttpExporterBase {
           complete({ code: 1, error })
         })
 
-        req.once('timeout', () => {
+        const onTimeout = () => {
+          if (completed) return
           req.destroy()
           const error = new Error('Request timeout')
           complete({ code: 1, error })
-        })
+        }
+        req.once('timeout', onTimeout)
+
+        // The socket timeout cannot bound logs delivery while a proxy tunnel is still pending.
+        if (this.signalType === 'logs') deadline = setTimeout(onTimeout, options.timeout).unref()
 
         req.write(payload)
         req.end()

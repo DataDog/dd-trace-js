@@ -22,8 +22,8 @@ const BatchLogRecordProcessor = require('../../src/opentelemetry/logs/batch_log_
 
 const identityRefreshChannel = channel('datadog:identity:refresh')
 
-function getVercelBatchLogRecordProcessor () {
-  process.env.VERCEL = '1'
+function getBatchLogRecordProcessor (vercel) {
+  process.env.VERCEL = vercel ? '1' : '0'
   const loadServerless = proxyquire.noPreserveCache()
   const serverless = loadServerless('../../src/serverless', {})
   const loadBatchLogRecordProcessor = proxyquire.noPreserveCache()
@@ -50,7 +50,7 @@ function assertWireRoundTrip (type, message, originalPayload) {
 describe('OpenTelemetry Logs', () => {
   let originalEnv
 
-  function setupLogs (enabled = true, maxExportBatchSize = '1') {
+  function setupLogs (enabled = true, maxExportBatchSize = '1', BatchProcessor = BatchLogRecordProcessor) {
     process.env.DD_LOGS_OTEL_ENABLED = enabled ? 'true' : 'false'
     process.env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE = maxExportBatchSize // Force immediate export
 
@@ -59,7 +59,7 @@ describe('OpenTelemetry Logs', () => {
     if (config.DD_LOGS_OTEL_ENABLED) {
       const loadLogs = proxyquire.noPreserveCache()
       const { initializeOpenTelemetryLogs } =
-        loadLogs('../../src/opentelemetry/logs', {})
+        loadLogs('../../src/opentelemetry/logs', { './batch_log_processor': BatchProcessor })
       initializeOpenTelemetryLogs(config)
     }
     return { config, logs, loggerProvider: logs.getLoggerProvider() }
@@ -163,7 +163,7 @@ describe('OpenTelemetry Logs', () => {
 
   describe('Logs Export', () => {
     it('waits for an in-flight export during forceFlush', () => {
-      const VercelBatchLogRecordProcessor = getVercelBatchLogRecordProcessor()
+      const VercelBatchLogRecordProcessor = getBatchLogRecordProcessor(true)
       let exportDone
       let flushDone
       const processor = new VercelBatchLogRecordProcessor({
@@ -183,7 +183,7 @@ describe('OpenTelemetry Logs', () => {
     })
 
     it('drains queued batches and waits for earlier size-triggered exports', () => {
-      const VercelBatchLogRecordProcessor = getVercelBatchLogRecordProcessor()
+      const VercelBatchLogRecordProcessor = getBatchLogRecordProcessor(true)
       const batches = []
       const callbacks = []
       const flushCallbacks = []
@@ -231,7 +231,7 @@ describe('OpenTelemetry Logs', () => {
     })
 
     it('waits for an earlier export when the boundary batch throws', () => {
-      const VercelBatchLogRecordProcessor = getVercelBatchLogRecordProcessor()
+      const VercelBatchLogRecordProcessor = getBatchLogRecordProcessor(true)
       let priorFlushDone
       const processor = new VercelBatchLogRecordProcessor({
         export: sinon.stub()
@@ -252,7 +252,7 @@ describe('OpenTelemetry Logs', () => {
     })
 
     it('does not wait for records emitted after the flush boundary', () => {
-      const VercelBatchLogRecordProcessor = getVercelBatchLogRecordProcessor()
+      const VercelBatchLogRecordProcessor = getBatchLogRecordProcessor(true)
       const exports = []
       let firstExportDone
       const processor = new VercelBatchLogRecordProcessor({
@@ -275,7 +275,8 @@ describe('OpenTelemetry Logs', () => {
 
     it('can force an export without waiting for delivery when no callback is supplied', () => {
       let exportDone
-      const processor = new BatchLogRecordProcessor({
+      const NonVercelBatchLogRecordProcessor = getBatchLogRecordProcessor(false)
+      const processor = new NonVercelBatchLogRecordProcessor({
         export: (records, done) => { exportDone = done },
         flush: sinon.spy(),
       }, 60_000, 2)
@@ -287,47 +288,124 @@ describe('OpenTelemetry Logs', () => {
       assert.strictEqual(typeof exportDone, 'function')
     })
 
-    it('waits for scheduled and queued OTLP requests before completing a flush', () => {
-      const clock = sinon.useFakeTimers()
+    function holdOtlpRequests (withResponse = true) {
       const responses = []
+      const requests = []
       const request = sinon.stub(http, 'request').callsFake((options, onResponse) => {
-        assert.strictEqual(options.path, '/v1/logs')
-        assert.strictEqual(options.headers['Content-Type'], 'application/x-protobuf')
         const response = new EventEmitter()
+        response.statusCode = 200
         responses.push(response)
-        onResponse(response)
+        if (withResponse) onResponse(response)
         const req = new EventEmitter()
-        req.write = () => {}
-        req.end = () => {}
+        req.write = sinon.stub()
+        req.end = sinon.stub()
+        req.destroy = sinon.spy()
+        requests.push(req)
         return req
       })
 
+      process.env.OTEL_EXPORTER_OTLP_ENDPOINT = 'http://localhost:4318'
+      process.env.OTEL_EXPORTER_OTLP_LOGS_TIMEOUT = '10000'
+      delete process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
+      delete process.env.OTEL_EXPORTER_OTLP_LOGS_PROTOCOL
+      delete process.env.OTEL_EXPORTER_OTLP_PROTOCOL
+      delete process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS
+      delete process.env.OTEL_EXPORTER_OTLP_HEADERS
+      return { request, requests, responses }
+    }
+
+    for (const first of ['scheduled', 'queued']) {
+      it(`waits for scheduled and queued OTLP requests when the ${first} request settles first`, () => {
+        const clock = sinon.useFakeTimers()
+        try {
+          const { request, responses } = holdOtlpRequests()
+          process.env.OTEL_BSP_SCHEDULE_DELAY = '5000'
+          const { loggerProvider } = setupLogs(true, '2', getBatchLogRecordProcessor(false))
+          const logger = loggerProvider.getLogger('protocol-test')
+          const done = sinon.spy()
+
+          logger.emit({ body: 'scheduled' })
+          clock.tick(5000)
+          sinon.assert.calledOnce(request)
+          logger.emit({ body: 'queued' })
+
+          loggerProvider.forceFlush(done)
+          sinon.assert.calledTwice(request)
+          sinon.assert.notCalled(done)
+
+          logger.emit({ body: 'after the flush boundary' })
+          clock.tick(5000)
+          sinon.assert.calledThrice(request)
+          for (const { args: [options] } of request.getCalls()) {
+            assert.strictEqual(options.path, '/v1/logs')
+            assert.strictEqual(options.headers['Content-Type'], 'application/x-protobuf')
+          }
+
+          if (first === 'scheduled') {
+            responses[0].emit('error', new Error('connection closed'))
+            sinon.assert.notCalled(done)
+            responses[1].emit('end')
+          } else {
+            responses[1].emit('end')
+            sinon.assert.notCalled(done)
+            responses[0].emit('error', new Error('connection closed'))
+          }
+          sinon.assert.calledOnce(done)
+          responses[2].emit('end')
+          sinon.assert.calledOnce(done)
+        } finally {
+          clock.restore()
+        }
+      })
+    }
+
+    it('settles overlapping flushes when one callback throws after an export times out', () => {
+      const { request, requests } = holdOtlpRequests()
+      const { loggerProvider } = setupLogs(true, '2', getBatchLogRecordProcessor(false))
+      const logger = loggerProvider.getLogger('protocol-test')
+      const error = new Error('flush callback failed')
+      const first = sinon.stub().throws(error)
+      const second = sinon.spy()
+      const logged = sinon.stub(require('../../src/log'), 'error')
+
+      logger.emit({ body: 'queued' })
+      loggerProvider.forceFlush(first)
+      loggerProvider.forceFlush(second)
+      sinon.assert.calledOnce(request)
+      sinon.assert.notCalled(first)
+      sinon.assert.notCalled(second)
+
+      requests[0].emit('timeout')
+      requests[0].emit('error', new Error('socket closed'))
+      sinon.assert.calledOnce(requests[0].destroy)
+      sinon.assert.calledOnce(first)
+      sinon.assert.calledOnce(second)
+      sinon.assert.calledWithExactly(logged, 'Error completing OTLP logs flush callback:', error)
+
+      const later = sinon.spy()
+      loggerProvider.forceFlush(later)
+      sinon.assert.calledOnce(later)
+      assert.throws(() => loggerProvider.forceFlush(first), err => err === error)
+    })
+
+    it('settles a flush at the export deadline before an HTTP socket is assigned', () => {
+      const clock = sinon.useFakeTimers()
       try {
-        process.env.OTEL_EXPORTER_OTLP_ENDPOINT = 'http://localhost:4318'
-        process.env.OTEL_BSP_SCHEDULE_DELAY = '5000'
-        delete process.env.OTEL_EXPORTER_OTLP_LOGS_PROTOCOL
-        delete process.env.OTEL_EXPORTER_OTLP_PROTOCOL
-        const { loggerProvider } = setupLogs(true, '2')
-        const logger = loggerProvider.getLogger('protocol-test')
+        const { requests } = holdOtlpRequests(false)
+        process.env.OTEL_EXPORTER_OTLP_LOGS_TIMEOUT = '50'
+        const { loggerProvider } = setupLogs(true, '2', getBatchLogRecordProcessor(false))
         const done = sinon.spy()
 
-        logger.emit({ body: 'scheduled' })
-        clock.tick(5000)
-        sinon.assert.calledOnce(request)
-        logger.emit({ body: 'queued' })
-
+        loggerProvider.getLogger('protocol-test').emit({ body: 'queued' })
         loggerProvider.forceFlush(done)
-        sinon.assert.calledTwice(request)
+        clock.tick(49)
         sinon.assert.notCalled(done)
 
-        responses[1].statusCode = 200
-        responses[1].emit('end')
-        sinon.assert.notCalled(done)
-
-        responses[0].emit('error', new Error('connection closed'))
+        clock.tick(1)
+        sinon.assert.calledOnce(requests[0].destroy)
         sinon.assert.calledOnce(done)
-        clock.tick(5000)
-        sinon.assert.calledTwice(request)
+        requests[0].emit('error', new Error('socket closed'))
+        sinon.assert.calledOnce(done)
       } finally {
         clock.restore()
       }
