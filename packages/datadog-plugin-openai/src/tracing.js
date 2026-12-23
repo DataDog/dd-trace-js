@@ -50,17 +50,12 @@ class OpenAiTracingPlugin extends TracingPlugin {
       }
 
       const methodName = ctx.currentStore.normalizedMethodName
-      let n = 1
-      const prompt = ctx.args[0].prompt
-      if (Array.isArray(prompt) && typeof prompt[0] !== 'number') {
-        n *= prompt.length
-      }
 
       let response = {}
       if (methodName === 'createCompletion') {
-        response = constructCompletionResponseFromStreamedChunks(chunks, n)
+        response = constructCompletionResponseFromStreamedChunks(chunks)
       } else if (methodName === 'createChatCompletion') {
-        response = constructChatCompletionResponseFromStreamedChunks(chunks, n)
+        response = constructChatCompletionResponseFromStreamedChunks(chunks)
       } else if (methodName === 'createResponse') {
         response = constructResponseResponseFromStreamedChunks(chunks)
       }

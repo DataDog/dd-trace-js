@@ -111,7 +111,7 @@ class OpenAiLLMObsPlugin extends LLMObsPlugin {
     if (operation === 'completion') {
       this._tagCompletion(span, inputs, response, error)
     } else if (operation === 'chat') {
-      this._tagChatCompletion(span, inputs, response, error)
+      this._tagChatCompletion(span, inputs, response, error, ctx.chunks !== undefined)
     } else if (operation === 'embedding') {
       this._tagEmbedding(span, inputs, response, error)
     } else if (operation === 'response') {
@@ -158,26 +158,30 @@ class OpenAiLLMObsPlugin extends LLMObsPlugin {
       if (tokenUsage.input_tokens_details) {
         // Responses API - always include
         const cacheReadTokens = tokenUsage.input_tokens_details.cached_tokens
-        if (cacheReadTokens !== undefined) metrics.cacheReadTokens = cacheReadTokens
+        if (Number.isFinite(cacheReadTokens)) metrics.cacheReadTokens = cacheReadTokens
         const cacheWriteTokens = tokenUsage.input_tokens_details.cache_write_tokens
-        if (cacheWriteTokens != null) metrics.cacheWriteTokens = cacheWriteTokens
+        if (Number.isFinite(cacheWriteTokens)) metrics.cacheWriteTokens = cacheWriteTokens
         // Cache writes are billed at a different rate per TTL
         const cacheWriteDetails = tokenUsage.input_tokens_details.cache_write_tokens_details
-        if (cacheWriteDetails?.ttl_30m_tokens != null) metrics.cacheWrite30mTokens = cacheWriteDetails.ttl_30m_tokens
-        if (cacheWriteDetails?.ttl_12h_tokens != null) metrics.cacheWrite12hTokens = cacheWriteDetails.ttl_12h_tokens
+        if (Number.isFinite(cacheWriteDetails?.ttl_30m_tokens)) {
+          metrics.cacheWrite30mTokens = cacheWriteDetails.ttl_30m_tokens
+        }
+        if (Number.isFinite(cacheWriteDetails?.ttl_12h_tokens)) {
+          metrics.cacheWrite12hTokens = cacheWriteDetails.ttl_12h_tokens
+        }
       } else if (tokenUsage.prompt_tokens_details) {
         // Chat/Completions API - only include if > 0
         const cacheReadTokens = tokenUsage.prompt_tokens_details.cached_tokens
-        if (cacheReadTokens != null) {
+        if (Number.isFinite(cacheReadTokens)) {
           metrics.cacheReadTokens = cacheReadTokens
         }
         const cacheWriteTokens = tokenUsage.prompt_tokens_details.cache_write_tokens
-        if (cacheWriteTokens != null) metrics.cacheWriteTokens = cacheWriteTokens
+        if (Number.isFinite(cacheWriteTokens)) metrics.cacheWriteTokens = cacheWriteTokens
       }
       // Reasoning tokens - Responses API returns `output_tokens_details`, `completion_tokens_details`
       const reasoningOutputObject = tokenUsage.output_tokens_details ?? tokenUsage.completion_tokens_details
       const reasoningOutputTokens = reasoningOutputObject?.reasoning_tokens ?? 0
-      if (reasoningOutputTokens !== undefined) metrics.reasoningOutputTokens = reasoningOutputTokens
+      if (Number.isFinite(reasoningOutputTokens)) metrics.reasoningOutputTokens = reasoningOutputTokens
     }
 
     Object.assign(metrics, getServerToolUsageMetrics(response))
@@ -227,7 +231,7 @@ class OpenAiLLMObsPlugin extends LLMObsPlugin {
     this._tagger.tagMetadata(span, parameters)
   }
 
-  _tagChatCompletion (span, inputs, response, error) {
+  _tagChatCompletion (span, inputs, response, error, streamed) {
     const { messages, model, ...parameters } = inputs
 
     const metadata = {}
@@ -257,7 +261,12 @@ class OpenAiLLMObsPlugin extends LLMObsPlugin {
     const outputAudioFormat = inputs.audio?.format
 
     for (const choice of choices) {
-      const message = choice.message || choice.delta
+      const providerMessage = choice?.message
+      const message = (streamed ? isUsableStreamMessage(providerMessage) : providerMessage)
+        ? providerMessage
+        : choice?.delta
+      if (!message || typeof message !== 'object' || Array.isArray(message)) continue
+
       let content = message.content || ''
       const role = message.role
 
@@ -279,9 +288,10 @@ class OpenAiLLMObsPlugin extends LLMObsPlugin {
           name: message.function_call.name,
           arguments: safeJsonParse(message.function_call.arguments),
         }]
-      } else if (message.tool_calls) {
+      } else if (Array.isArray(message.tool_calls)) {
         const toolCallsInfo = []
         for (const toolCall of message.tool_calls) {
+          if (!toolCall?.function) continue
           toolCallsInfo.push({
             arguments: safeJsonParse(toolCall.function.arguments),
             name: toolCall.function.name,
@@ -289,7 +299,7 @@ class OpenAiLLMObsPlugin extends LLMObsPlugin {
             type: toolCall.type,
           })
         }
-        outputMessage.toolCalls = toolCallsInfo
+        if (toolCallsInfo.length) outputMessage.toolCalls = toolCallsInfo
       }
 
       outputMessages.push(outputMessage)
@@ -515,6 +525,17 @@ class OpenAiLLMObsPlugin extends LLMObsPlugin {
       { role: 'assistant', content: JSON.stringify(response.answers ?? []) },
     ])
   }
+}
+
+function isUsableStreamMessage (message) {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return false
+
+  const { role, content, tool_calls: tools, function_call: functionCall, audio } = message
+  if (role != null && typeof role !== 'string') return false
+  if (content != null && typeof content !== 'string') return false
+  if (tools != null && !Array.isArray(tools)) return false
+
+  return Boolean(role || content || tools?.length || functionCall || audio)
 }
 
 // TODO: this will be moved to the APM integration

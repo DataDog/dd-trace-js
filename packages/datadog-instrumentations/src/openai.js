@@ -1,6 +1,8 @@
 'use strict'
 
 const dc = require('dc-polyfill')
+
+const satisfies = require('../../../vendor/dist/semifies')
 const shimmer = require('../../datadog-shimmer')
 const { addHook } = require('./helpers/instrument')
 const { patchRealtimeEmitter, patchRealtimeTransport, realtimeEnabled } = require('./openai-realtime')
@@ -267,8 +269,9 @@ for (const extension of extensions) {
   for (const { file, versions } of apiPromiseShims) {
     // APIPromise is a Promise subclass whose methods are dynamically replaced on pagination instances,
     // so preserving the returned object's identity requires shimmer instead of Orchestrion.
-    addHook({ name: 'openai', file, versions }, exports => {
+    addHook({ name: 'openai', file, versions }, (exports, version) => {
       const { prototype } = exports.APIPromise
+      const hasMappedChatStreams = !!version && satisfies(version, '>=7.80.0')
 
       shimmer.wrap(prototype, 'parse', parse => function (...args) {
         const state = responsePromiseContexts.get(this.responsePromise)
@@ -277,7 +280,7 @@ for (const extension of extensions) {
         const parsedPromise = parse.apply(this, args)
           .then(body => Promise.all([this.responsePromise, body]))
 
-        return handleUnwrappedAPIPromise(parsedPromise, state)
+        return handleUnwrappedAPIPromise(parsedPromise, state, hasMappedChatStreams)
       })
 
       // Raw-response callers bypass `parse`, so run the interceptor here too.
@@ -382,7 +385,7 @@ if (realtimeEnabled()) {
   }
 }
 
-function handleUnwrappedAPIPromise (apiProm, state) {
+function handleUnwrappedAPIPromise (apiProm, state, hasMappedChatStreams) {
   const { ctx, stream, interceptCtx, tracing } = state
 
   return heldUntil(apiProm, interceptCtx?.beforeResult?.())
@@ -391,12 +394,20 @@ function handleUnwrappedAPIPromise (apiProm, state) {
         return Promise.resolve(interceptCtx?.onResult ? interceptCtx.onResult(body) : body).then(streamBody => {
           if (!tracing) return streamBody
 
-          const wrapIterator = wrapStreamIterator(response, options, ctx)
-          if (streamBody.iterator) {
-            shimmer.wrap(streamBody, 'iterator', wrapIterator)
-          } else {
-            shimmer.wrap(streamBody.response.body, Symbol.asyncIterator, wrapIterator)
+          // Before 7.80, tee() uses the private iterator even on streams with an own async iterator.
+          const usePublicIterator = hasMappedChatStreams && Object.hasOwn(streamBody, Symbol.asyncIterator)
+          const usePrivateIterator = !usePublicIterator && streamBody.iterator
+          const target = usePublicIterator || usePrivateIterator ? streamBody : streamBody.response.body
+          if (target == null) return streamBody
+
+          // Awaiting the APIPromise again can return the same stream.
+          const wrappedStreams = state.wrappedStreams ??= new WeakSet()
+          if (!wrappedStreams.has(target)) {
+            const iterator = usePrivateIterator ? 'iterator' : Symbol.asyncIterator
+            shimmer.wrap(target, iterator, wrapStreamIterator(response, options, ctx))
+            wrappedStreams.add(target)
           }
+
           return streamBody
         })
       }
