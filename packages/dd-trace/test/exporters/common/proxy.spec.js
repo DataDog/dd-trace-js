@@ -193,6 +193,7 @@ describe('HTTPS proxy agent selection', () => {
 
   describe('connect timeout', () => {
     const { connectTimeoutMs } = settings
+    let clock
     let proxy
     let proxySockets
     let directAgent
@@ -210,6 +211,8 @@ describe('HTTPS proxy agent selection', () => {
     })
 
     afterEach(async () => {
+      clock?.restore()
+      clock = undefined
       settings.connectTimeoutMs = connectTimeoutMs
       request?.destroy()
       directAgent.destroy()
@@ -220,51 +223,69 @@ describe('HTTPS proxy agent selection', () => {
     })
 
     /**
-     * @returns {Promise<Error>} The request's error
+     * Sends a request through the proxy and resolves once the proxy receives its CONNECT, which is after the
+     * connect timer, if any, has started.
+     *
+     * @returns {Promise<{ failed: Promise<Error>, proxySocket: import('node:net').Socket }>}
      */
-    function sendRequest () {
+    async function connectThroughProxy () {
+      const connected = once(proxy, 'connect')
       request = httpsRequest({ agent, hostname: 'intake.example', method: 'POST', path: '/path', port: 443 })
       const failed = once(request, 'error').then(([error]) => error)
       request.end()
-      return failed
+      const [, proxySocket] = await connected
+      proxySockets.push(proxySocket)
+      return { failed, proxySocket }
+    }
+
+    /**
+     * @param {Promise<Error>} failed
+     * @returns {Promise<Error | 'pending'>} The request's error, or 'pending' if it has not failed yet
+     */
+    async function outcome (failed) {
+      // Lets socket I/O and promise callbacks scheduled by the clock run; setImmediate is not faked.
+      await new Promise(resolve => setImmediate(resolve))
+      return Promise.race([failed, 'pending'])
     }
 
     it('fails a proxy connection that has not been established in time with a retriable ETIMEDOUT', async () => {
       settings.connectTimeoutMs = 50
-      proxy.on('connect', (_request, socket) => proxySockets.push(socket))
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const { failed } = await connectThroughProxy()
 
-      const error = await sendRequest()
+      clock.tick(49)
+      assert.strictEqual(await outcome(failed), 'pending')
 
+      clock.tick(1)
+      const error = await failed
       assert.strictEqual(error.code, 'ETIMEDOUT')
       assert.strictEqual(error.message, 'Connection timed out after 50ms')
     })
 
     it('leaves an established proxy connection alone', async () => {
       settings.connectTimeoutMs = 50
-      const established = new Promise(resolve => {
-        proxy.on('connect', (_request, socket) => {
-          proxySockets.push(socket)
-          // The tunnel opens, then the target's TLS handshake stalls without a response.
-          socket.write('HTTP/1.1 200 Connection Established\r\n\r\n', resolve)
-        })
-      })
-      const failed = sendRequest()
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const { failed, proxySocket } = await connectThroughProxy()
+      const tunnelled = once(request, 'proxyConnect')
 
-      await established
-      const outcome = await Promise.race([failed, new Promise(resolve => setTimeout(resolve, 200, 'pending'))])
+      // The tunnel opens, then the target's TLS handshake stalls without a response.
+      proxySocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      await tunnelled
+      assert.strictEqual(clock.countTimers(), 0)
 
-      assert.strictEqual(outcome, 'pending')
-      assert.strictEqual(proxySockets[0].destroyed, false)
+      clock.tick(10_000)
+      assert.strictEqual(await outcome(failed), 'pending')
+      assert.strictEqual(proxySocket.destroyed, false)
     })
 
     it('does not time out proxy connections when the connect timeout is 0', async () => {
       settings.connectTimeoutMs = 0
-      proxy.on('connect', (_request, socket) => proxySockets.push(socket))
-      const failed = sendRequest()
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const { failed } = await connectThroughProxy()
 
-      const outcome = await Promise.race([failed, new Promise(resolve => setTimeout(resolve, 200, 'pending'))])
-
-      assert.strictEqual(outcome, 'pending')
+      assert.strictEqual(clock.countTimers(), 0)
+      clock.tick(10_000)
+      assert.strictEqual(await outcome(failed), 'pending')
     })
   })
 
