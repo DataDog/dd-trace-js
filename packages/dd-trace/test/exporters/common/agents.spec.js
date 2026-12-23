@@ -20,6 +20,9 @@ function createBaseAgent () {
     keepAlive
     maxSockets
 
+    /**
+     * @param {{ keepAlive: boolean, maxSockets: number }} options
+     */
     constructor ({ keepAlive, maxSockets }) {
       this.keepAlive = keepAlive
       this.maxSockets = maxSockets
