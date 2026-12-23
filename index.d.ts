@@ -4658,7 +4658,20 @@ declare namespace tracer {
       run (options?: ExperimentRunOptions): Promise<ExperimentResult>
     }
 
+    interface ThrongTaskOptions {
+      /** Absolute path to a trusted, isolated checkout. */
+      repo: string
+      /** The operator-selected model. */
+      model: string
+      /** Allow mise to install the pinned Throng release. Defaults to false. */
+      install?: boolean
+      /** Timeout per subprocess in milliseconds. Defaults to 300000. */
+      timeoutMs?: number
+    }
+
     interface Experiments {
+      /** Plan from non-empty string inputs. Other dataset values are rejected. */
+      createThrongTask (options: ThrongTaskOptions): (input: JSONType) => Promise<string>
       BaseEvaluator: typeof BaseEvaluator
       BaseSummaryEvaluator: typeof BaseSummaryEvaluator
       EvaluatorContext: typeof EvaluatorContext

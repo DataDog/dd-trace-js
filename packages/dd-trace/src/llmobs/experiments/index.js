@@ -42,6 +42,15 @@ class Experiments {
     this.#client = this.#clientForProject(this.#projectName)
   }
 
+  /**
+   * Build a planning task without starting an agent until an experiment runs.
+   * @param {Parameters<typeof import('./throng')>[0]} options
+   */
+  createThrongTask (options) {
+    const createThrongTask = require('./throng')
+    return createThrongTask(options)
+  }
+
   get BaseEvaluator () {
     return evaluatorTypes.BaseEvaluator
   }
