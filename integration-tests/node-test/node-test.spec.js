@@ -290,6 +290,15 @@ describe(`node:test ${process.version}`, function () {
         assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
       })
 
+      it(`reports files whose hooks fail outside of any suite ${name}`, async () => {
+        const { suites, sessions, named } = await run([...flags, fixture('root-hook-fails.js')])
+
+        assert.deepEqual(tagValues(named('passes'), 'test.status'), ['pass'])
+        assert.deepEqual(tagValues(suites, 'test.status'), ['fail'])
+        assert.deepEqual(tagValues(suites, 'error.message'), ['root hook failed'])
+        assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
+      })
+
       it(`reports suites whose hooks and tests fail ${name}`, async () => {
         const { suites, named } = await run([...flags, fixture('suite-and-test-fail.js')])
 
@@ -399,6 +408,16 @@ describe(`node:test ${process.version}`, function () {
       assert.equal(sessions.length, 1)
       assert.deepEqual(tagValues(suites, 'test.suite').sort(), [fixture('esm.mjs'), fixture('passing.js')])
       assert.equal(tests.length, 2)
+    })
+
+    isolationIt('reports hooks that fail outside of any suite in the file that has them', async () => {
+      const { suites } = await runFiles(['passing.js', 'root-hook-fails.js'], { flags: ['--test-isolation=none'] })
+
+      const statuses = suites.map(({ meta }) => [meta['test.suite'], meta['test.status']])
+      assert.deepEqual(Object.fromEntries(statuses), {
+        [fixture('passing.js')]: 'pass',
+        [fixture('root-hook-fails.js')]: 'fail',
+      })
     })
 
     isolationIt('reports --test-force-exit', async () => {

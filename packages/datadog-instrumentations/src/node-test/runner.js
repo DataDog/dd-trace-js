@@ -138,6 +138,7 @@ class TestExecution {
   #assignedProperties
   /** @type {number|undefined} */
   #initialSnapshotNumber
+  #undoRestoreSnapshots = noop
   /** @type {bigint|undefined} When the first attempt started. */
   #startTime
   /** @type {Array<(isLastAncestorAttempt: boolean) => void>} */
@@ -314,6 +315,8 @@ class TestExecution {
     const test = this.#test
     // Failed Test Replay can hold a test that was already reported.
     const isReported = this.#statuses.length === this.#attempt
+    // Node.js writes the snapshots before the wait for the next attempt ends.
+    this.#undoRestoreSnapshots()
     if (this.#isFailureSuppressed) suppressFailure(test, mustFailRun)
     if (Object.hasOwn(test, 'isClearToSend')) releaseSubtestReports(test)
     this.#settle(args)
@@ -411,9 +414,10 @@ class TestExecution {
 
     const willRetry = this.#shouldRetry(status)
     // Other tests can make snapshot assertions while this one waits.
-    if (willRetry) restoreSnapshots(test, this.#getInitialSnapshotNumbers(test))
+    if (willRetry) this.#undoRestoreSnapshots = restoreSnapshots(test, this.#getInitialSnapshotNumbers(test))
     const promises = this.#finish({ status, isLastAttempt: !willRetry })
     if (promises.wait) await promises.wait
+    this.#undoRestoreSnapshots = noop
     return willRetry
   }
 

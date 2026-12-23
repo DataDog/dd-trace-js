@@ -3,8 +3,11 @@
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 
+const { channel } = require('dc-polyfill')
 const proxyquire = require('proxyquire').noPreserveCache()
 const sinon = require('sinon')
+
+const testFinishCh = channel('ci:node-test:test:finish')
 
 describe('node:test runner', () => {
   let host
@@ -181,5 +184,96 @@ describe('node:test runner', () => {
 
     sinon.assert.calledOnce(fn)
     sinon.assert.calledOnce(log.error)
+  })
+
+  describe('with snapshots', () => {
+    let cache
+    let onWait
+    let root
+
+    /** @param {{ promises: { wait?: Promise<void> }, willRetry: boolean }} message */
+    const onFinish = ({ promises, willRetry }) => {
+      if (willRetry) promises.wait = Promise.resolve().then(onWait)
+    }
+
+    beforeEach(() => {
+      suite.configuration.isFlakyTestRetriesEnabled = true
+      suite.configuration.flakyTestRetriesCount = 1
+      cache = new Map()
+      onWait = () => {}
+      root = new FakeTest('<root>', null)
+      root.harness = { snapshotManager: { cache, updateSnapshots: true } }
+      testFinishCh.subscribe(onFinish)
+    })
+
+    afterEach(() => {
+      testFinishCh.unsubscribe(onFinish)
+    })
+
+    /**
+     * @param {string} entryFile
+     * @param {() => void} [fn]
+     */
+    function createFileTest (entryFile, fn) {
+      if (!cache.has(entryFile)) cache.set(entryFile, { nameCounts: new Map(), snapshots: {} })
+      const test = Object.assign(new FakeTest('test', root, fn), { entryFile })
+      root.subtests.push(test)
+      return test
+    }
+
+    /**
+     * @param {string} entryFile
+     * @param {string} value
+     */
+    function assertSnapshot (entryFile, value) {
+      const { nameCounts, snapshots } = cache.get(entryFile)
+      const number = nameCounts.get('test') ?? 1
+      nameCounts.set('test', number + 1)
+      snapshots[`test ${number}`] = value
+    }
+
+    it('keeps the snapshots of a test that is cancelled before its retry', async () => {
+      const test = createFileTest('a.js', () => {
+        assertSnapshot('a.js', 'value')
+        throw new Error('flaky')
+      })
+      let snapshots
+      onWait = () => {
+        test.postRun(new Error('cancelled'))
+        snapshots = { ...cache.get('a.js').snapshots }
+      }
+      await test.run()
+
+      assert.equal(test.runs, 1)
+      assert.deepEqual(snapshots, { 'test 1': 'value' })
+    })
+
+    it('keeps the snapshots that another test makes before the retry', async () => {
+      const test = createFileTest('a.js', () => {
+        if (test.runs === 1) {
+          assertSnapshot('a.js', 'discarded')
+          throw new Error('flaky')
+        }
+        assertSnapshot('a.js', 'retried')
+      })
+      onWait = () => assertSnapshot('a.js', 'other')
+      await test.run()
+
+      assert.equal(test.passed, true)
+      assert.deepEqual(cache.get('a.js').snapshots, { 'test 1': 'other', 'test 2': 'retried' })
+    })
+
+    for (const [entryFile, runs] of [['a.js', 1], ['b.js', 2]]) {
+      it(`runs a test ${runs} time(s) when one of ${entryFile} with the same name is running`, async () => {
+        const test = createFileTest('a.js', () => {
+          assertSnapshot('a.js', 'value')
+          throw new Error('fails')
+        })
+        createFileTest(entryFile).startTime = 1n
+        await test.run()
+
+        assert.equal(test.runs, runs)
+      })
+    }
   })
 })

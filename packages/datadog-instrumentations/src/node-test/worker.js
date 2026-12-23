@@ -8,7 +8,7 @@ const {
   NODE_TEST_WORKER_ERROR_PAYLOAD_CODE,
 } = require('../../../dd-trace/src/plugins/util/test')
 const { startCoverage, takeCoverage } = require('./coverage')
-const { getTestError, holdReporterEnd, noop } = require('./internals')
+const { getFailedRootHooks, getTestError, holdReporterEnd, noop } = require('./internals')
 
 const workerConfigureCh = channel('ci:node-test:worker:configure')
 const workerFinishCh = channel('ci:node-test:worker:finish')
@@ -108,6 +108,7 @@ class Worker {
     if (!endReporter) return
     if (this.#isFinished) return endReporter()
     this.#isFinished = true
+    for (const hook of getFailedRootHooks(root)) this.reportSuiteFailure(hook)
 
     const pending = [
       getChannelPromise(workerFinishCh),

@@ -273,17 +273,24 @@ function getSnapshotNumber (test) {
  *
  * @param {NodeTest} test
  * @param {Map<string, number|undefined>} initialNumbers By snapshot name.
+ * @returns {() => void} Puts the snapshots back, for when there is no next attempt after all.
  */
 function restoreSnapshots (test, initialNumbers) {
   const snapshotFile = getSnapshotFile(test)
   const nameCounts = snapshotFile?.nameCounts
-  if (!nameCounts) return
+  if (!nameCounts) return noop
+
+  const { snapshots } = snapshotFile
+  /** @type {Record<string, string>} */
+  const removed = {}
 
   for (const [name, initialNumber] of initialNumbers) {
-    if (test.root.harness?.snapshotManager?.updateSnapshots && snapshotFile.snapshots) {
+    if (test.root.harness?.snapshotManager?.updateSnapshots && snapshots) {
       const end = nameCounts.get(name) ?? 1
       for (let number = initialNumber ?? 1; number < end; number++) {
-        delete snapshotFile.snapshots[escapeSnapshotKey(`${name} ${number}`)]
+        const key = escapeSnapshotKey(`${name} ${number}`)
+        if (key in snapshots) removed[key] = snapshots[key]
+        delete snapshots[key]
       }
     }
     if (initialNumber === undefined) {
@@ -291,6 +298,9 @@ function restoreSnapshots (test, initialNumbers) {
     } else {
       nameCounts.set(name, initialNumber)
     }
+  }
+  return () => {
+    for (const key of Object.keys(removed)) snapshots[key] ??= removed[key]
   }
 }
 
@@ -319,8 +329,8 @@ function hasUsedSnapshots (test, initialNumbers) {
 }
 
 /**
- * Whether another test with the same full name has been running at some point since the given time. Node.js numbers the
- * snapshots of both together.
+ * Whether another test of the file with the same full name has been running at some point since the given time. Node.js
+ * numbers the snapshots of both together.
  *
  * @param {NodeTest} test
  * @param {bigint} since
@@ -334,7 +344,8 @@ function hasOverlappingNamesake (test, since) {
     namesakes = namesakes.flatMap(({ subtests }) => subtests.filter(subtest => subtest.name === name))
   }
   return namesakes.some(other => {
-    return other !== test && other.startTime !== null && (other.endTime === null || other.endTime >= since)
+    return other !== test && other.entryFile === test.entryFile && other.startTime !== null &&
+      (other.endTime === null || other.endTime >= since)
   })
 }
 
@@ -504,6 +515,18 @@ function hasOwnFailure (test) {
 }
 
 /**
+ * Returns the hooks outside of any suite that failed after the tests. Node.js does not run the `postRun` of `Test` for
+ * them.
+ *
+ * @param {NodeTest} root
+ */
+function getFailedRootHooks (root) {
+  // The reporter is on hold by now, so an error here would hang the process of the user.
+  const after = root.hooks?.after
+  return Array.isArray(after) ? /** @type {NodeTest[]} */ (after).filter(hook => hook.error) : []
+}
+
+/**
  * Replaces a function that Node.js calls. Node.js checks the number of parameters to detect callbacks.
  *
  * @template {Function} T
@@ -522,6 +545,7 @@ function replaceFunction (original, replacement) {
 module.exports = {
   dateNow,
   delayForcedExit,
+  getFailedRootHooks,
   getSnapshotName,
   getSnapshotNumber,
   getTestError,

@@ -30,6 +30,7 @@ const { startFileProcess } = require('./file-process')
 const {
   dateNow,
   delayForcedExit,
+  getFailedRootHooks,
   getTestError,
   holdReporterEnd,
   isFileTest,
@@ -397,6 +398,19 @@ class Session {
   }
 
   /**
+   * Hooks outside of any suite only know where they were declared, which can be a helper.
+   *
+   * @param {NodeTest} hook
+   * @returns {Suite|undefined}
+   */
+  #getHookSuite (hook) {
+    const suite = this.#suites.get(hook.loc?.file ?? '')
+    if (suite || this.#suites.size !== 1) return suite
+    const [onlySuite] = this.#suites.values()
+    return onlySuite
+  }
+
+  /**
    * @param {number} percentage
    */
   setCoveredLines (percentage) {
@@ -410,6 +424,10 @@ class Session {
     for (const nodeSuite of this.#failedNodeSuites) {
       const suite = this.getInProcessSuite(nodeSuite)
       if (suite) suite.nodeSuiteError ??= getTestError(nodeSuite)
+    }
+    for (const hook of getFailedRootHooks(this.#root)) {
+      const suite = this.#getHookSuite(hook)
+      if (suite) suite.nodeSuiteError ??= getTestError(hook)
     }
     for (const suite of this.#suites.values()) {
       const { placeholder } = suite
