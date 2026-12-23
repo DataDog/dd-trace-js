@@ -34,6 +34,7 @@ const { PLAYWRIGHT_VERSION } = process.env
 
 const NUM_RETRIES_EFD = 3
 const IMPACTED_SOURCE = 'ci-visibility/playwright-tests-impacted-tests/impacted-cases.js'
+const SERIAL_SOURCE = 'ci-visibility/playwright-serial-impacted/serial-test.js'
 const CHANGED_TEST = 'impacted test should be impacted'
 const UNCHANGED_TEST = 'impacted test unchanged sibling'
 
@@ -111,8 +112,11 @@ versions.forEach((version) => {
         execSync('git checkout -b feature-branch', { cwd, stdio: 'ignore' })
         const file = path.join(cwd, IMPACTED_SOURCE)
         fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('toBe(2)', 'toBe(3)'))
-        execSync(`git add ${IMPACTED_SOURCE}`, { cwd, stdio: 'ignore' })
-        execSync('git commit -m "modify one test body" --no-verify', { cwd, stdio: 'ignore' })
+        const serial = path.join(cwd, SERIAL_SOURCE)
+        fs.writeFileSync(serial, fs.readFileSync(serial, 'utf8')
+          .replace('toBe(true)', 'toBeTruthy()').replace('1 + 1', '2 + 0'))
+        execSync(`git add ${IMPACTED_SOURCE} ${SERIAL_SOURCE}`, { cwd, stdio: 'ignore' })
+        execSync('git commit -m "modify selected test bodies" --no-verify', { cwd, stdio: 'ignore' })
       })
 
       after(function () {
@@ -195,6 +199,46 @@ versions.forEach((version) => {
         } finally {
           proc?.kill()
         }
+      }
+
+      for (const newPrerequisite of [false, true]) {
+        it(`never retries a serial dependent alone (new prerequisite=${newPrerequisite})`, async (receiver, run) => {
+          const names = ['serial prerequisite', 'serial nested dependent', 'independent']
+          receiver.setKnownTests({ playwright: { 'serial-test.js': newPrerequisite ? names.slice(1) : names } })
+          receiver.setSettings({
+            impacted_tests_enabled: true,
+            known_tests_enabled: true,
+            early_flake_detection: { enabled: true, slow_test_retries: { '5s': 2 }, faulty_session_threshold: 100 },
+          })
+          const proc = run('./node_modules/.bin/playwright test -c playwright.config.js', {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              TEST_DIR: path.dirname(SERIAL_SOURCE),
+              PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+              GITHUB_BASE_REF: '',
+            },
+          })
+          const events = receiver.gatherPayloadsUntilChildExit(proc, ({ url }) => url.endsWith('/api/v2/citestcycle'),
+            payloads => {
+              const tests = payloads.flatMap(({ payload }) => payload.events)
+                .filter(event => event.type === 'test').map(event => event.content.meta)
+              for (const [index, name] of names.entries()) {
+                const attempts = tests.filter(meta => meta[TEST_NAME] === name)
+                assert.strictEqual(attempts.length, 3, name)
+                assert.strictEqual(attempts.filter(meta => meta[TEST_IS_RETRY]).length, 2, name)
+                assert.strictEqual(attempts.filter(meta => meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd)
+                  .length, 2, name)
+                for (const meta of attempts) {
+                  assert.strictEqual(meta[TEST_STATUS], 'pass', name)
+                  assert.strictEqual(meta[TEST_IS_MODIFIED], index === 0 ? undefined : 'true', name)
+                  assert.strictEqual(meta[TEST_IS_NEW], newPrerequisite && index === 0 ? 'true' : undefined, name)
+                }
+              }
+            })
+          const [[exitCode]] = await Promise.all([once(proc, 'exit'), events])
+          assert.strictEqual(exitCode, 0)
+        })
       }
 
       context('test is not new', () => {

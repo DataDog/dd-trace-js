@@ -153,12 +153,15 @@ const {
   RUNTIME_VERSION,
 } = require('../../dd-trace/src/plugins/util/env')
 const { DD_MAJOR } = require('../../../version')
-const { clearTestSourceCache, getTestImpact } = require('../../dd-trace/src/ci-visibility/test-source')
+const {
+  clearTestSourceCache,
+  getTestDeclarationLines,
+  getTestImpact,
+} = require('../../dd-trace/src/ci-visibility/test-source')
 const collectCoverage = require('./coverage')
 const observeRetryConfig = require('./retry-config-observer')
 const observeSetupHandoff = require('./setup-handoff')
 const {
-  getTestDeclarationLines,
   resolveOriginalSourceFile,
   resolveSourceLineForTest,
   shouldTrustInvocationDetailsLine,
@@ -1176,13 +1179,19 @@ class CypressPlugin {
 
     // Only send exclusions. Missing IDs and unresolved locations retain whole-file eligibility.
     const byId = {}
-    let linesByTitle
+    const linesByTitle = getTestDeclarationLines(source, impact)
+    const seen = new Set()
+    for (const { testItTitle } of declarations) {
+      if (seen.has(testItTitle)) linesByTitle.delete(testItTitle)
+      seen.add(testItTitle)
+    }
     for (const { testId, testItTitle, testSourceLine } of declarations) {
       if (testId == null) continue
-      // Even plain JS specs can report webpack bundle coordinates, including another declaration's line.
-      if (testItTitle) linesByTitle ??= getTestDeclarationLines(source)
-      const line = linesByTitle?.get(testItTitle) ??
-        (shouldTrustInvocationDetailsLine(file, testSourceLine) ? testSourceLine : undefined)
+      // Bundle coordinates can point at another declaration. Never override evidence of an
+      // edit with a title lookup, or use raw coordinates to break a title collision.
+      const direct = shouldTrustInvocationDetailsLine(file, testSourceLine)
+      if (direct && impact[testSourceLine] === true) continue
+      const line = testItTitle ? linesByTitle.get(testItTitle) : direct && testSourceLine
       if (impact[line] === false) byId[testId] = false
     }
     return byId

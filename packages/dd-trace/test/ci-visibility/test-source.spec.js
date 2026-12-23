@@ -64,6 +64,14 @@ describe('Test Optimization declaration ranges', () => {
     }
   })
 
+  it('keeps deleted shared hooks outside adjacent declarations but localizes deleted statements', () => {
+    const { getTestImpact } = lookup('it("one", () => {\n  check()\n})\nit("two", fn)')
+    assert.deepStrictEqual(getTestImpact('spec.js', [2.5]), { 1: true, 4: false })
+    assert.deepStrictEqual(getTestImpact('spec.js', [3]), { 1: true, 4: false })
+    assert.deepStrictEqual(getTestImpact('spec.js', [3.5]), {})
+    assert.deepStrictEqual(getTestImpact('spec.js', [0]), {})
+  })
+
   it('does not rule tests out when the declaration is unknown or parsing fails', () => {
     for (const source of ['custom("one", fn)\nit("two", fn)', 'invalid syntax']) {
       const { isTestImpacted } = lookup(source)

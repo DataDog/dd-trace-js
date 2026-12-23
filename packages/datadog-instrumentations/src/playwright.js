@@ -2870,49 +2870,31 @@ function processRootSuite (createRootSuiteReturnValue) {
     )
   }
 
+  const efdTests = new Set()
   if (isImpactedTestsEnabled) {
-    const impactedTests = allTests.filter(test => {
-      let isImpacted = false
+    const serialSuites = new Set()
+    for (const test of allTests) {
       isModifiedCh.publish({
         filePath: test._requireFile,
         location: test.location,
         modifiedFiles,
-        onDone: (isModified) => { isImpacted = isModified },
+        onDone: (isModified) => { test._ddIsModified = isModified },
       })
-      return isImpacted
-    })
-
-    const fileSuitesWithImpactedTestsToProjects = new Map()
-    for (const impactedTest of impactedTests) {
-      impactedTest._ddIsModified = true
-      if (!impactedTest._ddIsAutomaticRetryExcluded &&
-        shouldRunEarlyFlakeDetection() && impactedTest.expectedStatus !== 'skipped' &&
-        !impactedTest._ddIsAttemptToFix) {
-        // Prevent ATR or `--retries` from retrying tests that EFD manages.
-        setTestRetries(impactedTest, 0)
-        markEfdManagedTest(impactedTest)
-        const fileSuite = getSuiteType(impactedTest, 'file')
-        if (!fileSuitesWithImpactedTestsToProjects.has(fileSuite)) {
-          fileSuitesWithImpactedTestsToProjects.set(fileSuite, getSuiteType(impactedTest, 'project'))
+      if (!test._ddIsModified || !shouldRunEarlyFlakeDetection() || test._ddIsAutomaticRetryExcluded ||
+        test.expectedStatus === 'skipped' || test._ddIsAttemptToFix) continue
+      const serial = getOutermostSerialSuite(test)
+      if (serial) serialSuites.add(serial)
+      else efdTests.add(test)
+    }
+    // Serial siblings can initialize state for later tests. Repeat the group together, but
+    // only report test.is_modified on declarations that actually intersect the diff.
+    for (const suite of serialSuites) {
+      for (const test of suite.allTests()) {
+        if (!test._ddIsAutomaticRetryExcluded && test.expectedStatus !== 'skipped' && !test._ddIsAttemptToFix) {
+          efdTests.add(test)
         }
       }
     }
-    applyRetriesToTests(
-      fileSuitesWithImpactedTestsToProjects,
-      (test) => test._ddIsModified && test._ddIsEfdManagedTest,
-      [
-        '_ddIsModified',
-        '_ddIsEfdRetry',
-        (test) => (isKnownTestsEnabled && isNewTest(test) ? '_ddIsNew' : null),
-        (test) => test._ddIsQuarantined && '_ddIsQuarantined',
-      ],
-      earlyFlakeDetectionRetryPolicy.schedulingRetryCount,
-      (copiedTest, originalTest, retryIndex) => {
-        markEfdRetryTest(copiedTest, retryIndex, originalTest)
-        markEfdManagedTest(copiedTest)
-      },
-      getEfdRetryRepeatEachIndex
-    )
   }
 
   if (isKnownTestsEnabled) {
@@ -2929,39 +2911,41 @@ function processRootSuite (createRootSuiteReturnValue) {
       isKnownTestsEnabled = false
       isEarlyFlakeDetectionFaulty = true
     } else {
-      const fileSuitesWithNewTestsToProjects = new Map()
       for (const newTest of newTests) {
         newTest._ddIsNew = true
         if (!newTest._ddIsAutomaticRetryExcluded &&
           shouldRunEarlyFlakeDetection() && newTest.expectedStatus !== 'skipped' &&
-          !newTest._ddIsModified && !newTest._ddIsAttemptToFix) {
-          // Prevent ATR or `--retries` from retrying tests that EFD manages.
-          setTestRetries(newTest, 0)
-          markEfdManagedTest(newTest)
-          const fileSuite = getSuiteType(newTest, 'file')
-          if (!fileSuitesWithNewTestsToProjects.has(fileSuite)) {
-            fileSuitesWithNewTestsToProjects.set(fileSuite, getSuiteType(newTest, 'project'))
-          }
+          !newTest._ddIsAttemptToFix) {
+          efdTests.add(newTest)
         }
       }
-
-      applyRetriesToTests(
-        fileSuitesWithNewTestsToProjects,
-        // A new test that was also modified already has its retries in the same file suite.
-        (test) => !test._ddIsModified && test._ddIsEfdManagedTest,
-        [
-          '_ddIsNew',
-          '_ddIsEfdRetry',
-          (test) => test._ddIsQuarantined && '_ddIsQuarantined',
-        ],
-        earlyFlakeDetectionRetryPolicy.schedulingRetryCount,
-        (copiedTest, originalTest, retryIndex) => {
-          markEfdRetryTest(copiedTest, retryIndex, originalTest)
-          markEfdManagedTest(copiedTest)
-        },
-        getEfdRetryRepeatEachIndex
-      )
     }
+  }
+
+  if (efdTests.size) {
+    const fileSuites = new Map()
+    for (const test of efdTests) {
+      // Prevent ATR or native retries from duplicating EFD executions.
+      setTestRetries(test, 0)
+      markEfdManagedTest(test)
+      const fileSuite = getSuiteType(test, 'file')
+      if (!fileSuites.has(fileSuite)) fileSuites.set(fileSuite, getSuiteType(test, 'project'))
+    }
+    applyRetriesToTests(
+      fileSuites,
+      test => efdTests.has(test),
+      [
+        test => test._ddIsModified && '_ddIsModified',
+        test => test._ddIsNew && '_ddIsNew',
+        test => test._ddIsQuarantined && '_ddIsQuarantined',
+      ],
+      earlyFlakeDetectionRetryPolicy.schedulingRetryCount,
+      (copiedTest, originalTest, retryIndex) => {
+        markEfdRetryTest(copiedTest, retryIndex, originalTest)
+        markEfdManagedTest(copiedTest)
+      },
+      getEfdRetryRepeatEachIndex
+    )
   }
 
   return createRootSuiteReturnValue

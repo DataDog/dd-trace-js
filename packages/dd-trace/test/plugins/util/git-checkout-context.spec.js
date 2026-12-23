@@ -1194,7 +1194,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'line',
+          'line-v2',
           null,
         ])
         cacheFilePaths.push(getCachePath(expectedKey))
@@ -1241,7 +1241,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'line',
+          'line-v2',
           null,
         ])
         cacheFilePaths.push(getCachePath(newExpectedKey))

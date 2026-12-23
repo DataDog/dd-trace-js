@@ -3239,13 +3239,14 @@ function parseNameOnlyDiff (namesOutput) {
 
 /**
  * @param {string[]} changedFiles
+ * @param {number} [marker] Zero is outside every declaration, so a failed patch cannot look like a line-one edit.
  * @returns {Record<string, number[]>}
  */
-function buildFileLevelModifiedFiles (changedFiles) {
+function buildFileLevelModifiedFiles (changedFiles, marker = 1) {
   /** @type {Record<string, number[]>} */
   const modifiedFiles = {}
   for (const file of changedFiles) {
-    modifiedFiles[file] = [1]
+    modifiedFiles[file] = [marker]
   }
   return modifiedFiles
 }
@@ -3260,7 +3261,7 @@ function isValidCachedModifiedFiles (data) {
   for (const lines of Object.values(data)) {
     if (!Array.isArray(lines)) return false
     for (const line of lines) {
-      if (!Number.isSafeInteger(line) || line < 0) return false
+      if (typeof line !== 'number' || !Number.isSafeInteger(line * 2) || line < 0) return false
     }
   }
   return true
@@ -3310,6 +3311,7 @@ async function getModifiedFilesForCheckout ({
   const hasExplicitBaseBranchOverride = Boolean(!isCustomCheckout &&
     userProvidedGitMetadata?.[GIT_PULL_REQUEST_BASE_BRANCH])
 
+  let patchUnavailable = false
   const computeModifiedFiles = async () => {
     let baseBranchSha = pullRequestBaseBranchSha
     let diffTargetCommit = targetCommit
@@ -3489,7 +3491,8 @@ async function getModifiedFilesForCheckout ({
           })
         ))
       } catch {
-        throw new Error('No modified tests could have been retrieved')
+        patchUnavailable = true
+        return buildFileLevelModifiedFiles(matchedFiles, 0)
       }
       /** @type {Record<string, number[]>} */
       const merged = {}
@@ -3510,7 +3513,9 @@ async function getModifiedFilesForCheckout ({
         throwOnError: true,
       })
     } catch {
-      throw new Error('No modified tests could have been retrieved')
+      // A large checkout patch can exceed Git's output buffer even when the name-only diff succeeded.
+      patchUnavailable = true
+      return buildFileLevelModifiedFiles(changedFiles, 0)
     }
 
     return getModifiedFilesFromDiff(diff) || {}
@@ -3546,7 +3551,7 @@ async function getModifiedFilesForCheckout ({
     pullRequestBaseBranchHeadSha || '',
     ciGitMergeCommitSha || '',
     hasExplicitBaseBranchOverride,
-    isLineLevel ? 'line' : 'file',
+    isLineLevel ? 'line-v2' : 'file',
     normalizedCandidateFiles || null,
   ])
 
@@ -3554,7 +3559,7 @@ async function getModifiedFilesForCheckout ({
     withCache(cacheKey, (activeCacheKey, done) => {
       computeModifiedFiles().then(
         modifiedFiles => {
-          if (activeCacheKey) {
+          if (activeCacheKey && !patchUnavailable) {
             writeToCache(activeCacheKey, modifiedFiles)
           }
           done(null, modifiedFiles)
@@ -3596,8 +3601,9 @@ function getModifiedFilesFromDiff (diff) {
       const start = Number(lineMatch.groups.start)
       const count = lineMatch.groups.count ? Number(lineMatch.groups.count) : 1
       if (count === 0) {
-        // Keep the surviving line before a deletion so line-based consumers can match its scope.
-        result[currentFile].push(start)
+        // Git anchors a pure deletion *after* the surviving line. Keep the gap between lines:
+        // deleting a hook after `})` is outside that test, but deleting a statement inside it is not.
+        result[currentFile].push(start + 0.5)
       }
       for (let j = 0; j < count; j++) {
         result[currentFile].push(start + j)
@@ -4220,6 +4226,7 @@ function isModifiedTest (testPath, testStartLine, testEndLine, modifiedFiles, te
     return lines.length > 0
   }
 
-  // For supported frameworks, check if the test's line range overlaps with modified lines
-  return lines.some(line => line >= testStartLine && line <= testEndLine)
+  // Gherkin scope ranges include the gap after their last line (e.g. a deleted Background).
+  const end = testFramework === 'cucumber' ? testEndLine + 0.5 : testEndLine
+  return lines[0] === 0 || lines.some(line => line >= testStartLine && line <= end)
 }

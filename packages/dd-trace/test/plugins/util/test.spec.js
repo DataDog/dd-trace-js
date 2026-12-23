@@ -2205,7 +2205,7 @@ index 1234567..89abcde 100644
     assert.deepStrictEqual(getModifiedFilesFromDiff(diff), expected)
   })
 
-  it('should retain the anchor of a deletion-only hunk', () => {
+  it('distinguishes a deletion after the anchor from an edit to the anchor', () => {
     const diff = `diff --git a/test/file.js b/test/file.js
 index 1234567..89abcde 100644
 --- a/test/file.js
@@ -2214,7 +2214,11 @@ index 1234567..89abcde 100644
 -deleted line 1
 -deleted line 2`
 
-    assert.deepStrictEqual(getModifiedFilesFromDiff(diff), { 'test/file.js': [1] })
+    const files = getModifiedFilesFromDiff(diff)
+    assert.deepStrictEqual(files, { 'test/file.js': [1.5] })
+    assert.strictEqual(isModifiedTest('test/file.js', 1, 1, files, 'jest'), false)
+    assert.strictEqual(isModifiedTest('test/file.js', 1, 2, files, 'jest'), true)
+    assert.strictEqual(isModifiedTest('test/file.js', 1, 1, files, 'cucumber'), true)
   })
 })
 
@@ -2458,6 +2462,29 @@ describe('getPullRequestBaseBranch', () => {
 })
 
 describe('getModifiedFilesForCheckout', () => {
+  for (const candidateFiles of [undefined, ['test/spec.js']]) {
+    it(`retains file-wide impact when the patch exceeds the buffer (scoped=${!!candidateFiles})`, async () => {
+      const getGitDiffAsync = sinon.stub()
+      getGitDiffAsync.onFirstCall().resolves('test/spec.js\nother.txt\n')
+      getGitDiffAsync.onSecondCall().rejects(new Error('stdout maxBuffer length exceeded'))
+      const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+        './git': { getGitDiffAsync },
+        '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
+      })
+      const files = await getModifiedFilesForCheckout({
+        testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': 'b'.repeat(40) },
+        gitRoot: '/repo',
+        testFramework: 'playwright',
+        candidateFiles,
+        getUserProvidedGitMetadata: () => ({}),
+      })
+      assert.deepStrictEqual(files, candidateFiles
+        ? { 'test/spec.js': [0] }
+        : { 'test/spec.js': [0], 'other.txt': [0] })
+      assert.strictEqual(isModifiedTest('test/spec.js', 20, 25, files, 'playwright'), true)
+    })
+  }
+
   it('uses a name-only diff when the caller does not request framework-specific lines', async () => {
     const getGitDiffAsyncStub = sinon.stub().resolves('test/a.spec.js\ntest/b.spec.js\n')
     const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
@@ -2766,7 +2793,8 @@ describe('getModifiedFilesForCheckout', () => {
     assert.strictEqual(capturedValidate('bad'), false)
     assert.strictEqual(capturedValidate({ 'a.js': 'not-an-array' }), false)
     assert.strictEqual(capturedValidate({ 'a.js': [-1] }), false)
-    assert.strictEqual(capturedValidate({ 'a.js': [1.5] }), false)
+    assert.strictEqual(capturedValidate({ 'a.js': [1.5] }), true)
+    assert.strictEqual(capturedValidate({ 'a.js': [1.25] }), false)
     assert.strictEqual(capturedValidate({ 'a.js': ['1'] }), false)
   })
 

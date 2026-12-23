@@ -644,10 +644,6 @@ class PlaywrightPlugin extends CiPlugin {
       }
       if (isNew) {
         span.setTag(TEST_IS_NEW, 'true')
-        if (isEfdRetry) {
-          span.setTag(TEST_IS_RETRY, 'true')
-          span.setTag(TEST_RETRY_REASON, TEST_RETRY_REASON_TYPES.efd)
-        }
       }
       if (hasDynamicName) {
         span.setTag(TEST_HAS_DYNAMIC_NAME, 'true')
@@ -683,10 +679,10 @@ class PlaywrightPlugin extends CiPlugin {
       }
       if (isModified) {
         span.setTag(TEST_IS_MODIFIED, 'true')
-        if (isEfdRetry) {
-          span.setTag(TEST_IS_RETRY, 'true')
-          span.setTag(TEST_RETRY_REASON, TEST_RETRY_REASON_TYPES.efd)
-        }
+      }
+      if (isEfdRetry) {
+        span.setTag(TEST_IS_RETRY, 'true')
+        span.setTag(TEST_RETRY_REASON, TEST_RETRY_REASON_TYPES.efd)
       }
       if (finalStatus && !isDeferredMainTest) {
         span.setTag(TEST_FINAL_STATUS, finalStatus)

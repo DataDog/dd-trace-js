@@ -1811,6 +1811,45 @@ describe('Cypress test span reconciliation', () => {
     assert.strictEqual(unchanged.testImpactById, undefined)
   })
 
+  // The template is evaluated by the spec, not by this test.
+  // eslint-disable-next-line no-template-curly-in-string
+  for (const declaration of ['it.only("same"', 'it(`sa${suffix}`', 'it(title']) {
+    it(`does not exclude a changed Cypress test with a colliding leaf title: ${declaration}`, () => {
+      const CypressPlugin = require('../../datadog-plugin-cypress/src/cypress-plugin').constructor
+      const plugin = new CypressPlugin()
+      const root = fs.mkdtempSync(join(tmpdir(), 'dd-cypress-duplicate-'))
+      try {
+        const file = join(root, 'spec.js')
+        fs.writeFileSync(file, [
+          'const suffix = "me", title = "same"',
+          'describe("first", () => {',
+          '  it("same", () => {})',
+          '})',
+          'describe("second", () => {',
+          `  ${declaration}, () => {})`,
+          '})',
+        ].join('\n'))
+        plugin.repositoryRoot = root
+        plugin.cypressConfig = { isTextTerminal: true }
+        plugin.getTestSuiteSpan = () => createSpan()
+        plugin.isImpactedTestsEnabled = true
+        plugin.modifiedFiles = { 'spec.js': [6] }
+        const start = plugin.getTasks()['dd:testSuiteStart']
+        const changed = { testId: 'b', testName: 'second same', testItTitle: 'same', testSourceLine: 6 }
+        const args = { testSuite: 'spec.js', testSuiteAbsolutePath: file }
+        const both = start({
+          ...args,
+          testAnnotations: [{ testId: 'a', testName: 'first same', testItTitle: 'same', testSourceLine: 3 }, changed],
+        })
+        assert.strictEqual(both.testImpactById.b, undefined)
+        const focused = start({ ...args, testAnnotations: [{ ...changed, testSourceLine: 1000 }] })
+        assert.strictEqual(focused.testImpactById.b, undefined)
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true })
+      }
+    })
+  }
+
   it('resolves Cypress impact in the original TypeScript spec without trusting generated lines', function () {
     try {
       require('oxc-parser')

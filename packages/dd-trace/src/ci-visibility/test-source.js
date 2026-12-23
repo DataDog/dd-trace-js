@@ -100,6 +100,25 @@ function isTestImpacted (file, lines, location) {
 }
 
 /**
+ * A changed declaration with a computed title could match any literal title at runtime.
+ * Do not use titles to exclude tests in that case, or when a title occurs more than once.
+ * @param {string} file
+ * @param {Record<number, boolean>} impact
+ * @returns {Map<string, number | undefined>}
+ */
+function getTestDeclarationLines (file, impact) {
+  const lines = new Map()
+  for (const { line, title } of getSource(file).declarations) {
+    if (title === undefined) {
+      if (impact[line] !== false) return new Map()
+      continue
+    }
+    lines.set(title, lines.has(title) ? undefined : line)
+  }
+  return lines
+}
+
+/**
  * Never treat enclosing describe(), test.beforeEach(), etc. as a declaration. Unknown APIs
  * can still report source ranges from their stack positions, but cannot exclude sibling tests.
  * @param {import('estree').CallExpression['callee']} callee
@@ -159,7 +178,7 @@ function indexCalls (file) {
     if (candidates.at(-1)?.start !== start) candidates.push({ start, open, end })
   }
 
-  for (const { start, end, callee } of query(program, 'CallExpression')) {
+  for (const { start, end, callee, arguments: args } of query(program, 'CallExpression')) {
     // In it(...).timeout(...), the modifier is a separate call with the same AST start.
     const offset = callee.object?.type === 'CallExpression' ? callee.property.start : start
     const line = lineAt(starts, offset)
@@ -168,7 +187,13 @@ function indexCalls (file) {
 
     // For a multiline factory or modifier, V8 can point at the final `)(` or `.skip` instead.
     const callLine = lineAt(starts, callee.end)
-    if (isTestDeclaration(callee)) declarations.push({ line, callLine, endLine })
+    if (isTestDeclaration(callee)) {
+      const first = args[0]
+      let title
+      if (first?.type === 'Literal' && typeof first.value === 'string') title = first.value
+      if (first?.type === 'TemplateLiteral' && first.expressions.length === 0) title = first.quasis[0].value.cooked
+      declarations.push({ line, callLine, endLine, title })
+    }
     if (callLine !== line) {
       const open = callee.end - starts[callLine - 1] + 1
       const method = callee.property?.start ?? callee.end
@@ -193,4 +218,4 @@ function lineAt (starts, offset) {
   return low
 }
 
-module.exports = { clearTestSourceCache, getTestImpact, getTestSourceEnd, isTestImpacted }
+module.exports = { clearTestSourceCache, getTestDeclarationLines, getTestImpact, getTestSourceEnd, isTestImpacted }
