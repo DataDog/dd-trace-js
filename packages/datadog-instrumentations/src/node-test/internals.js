@@ -283,10 +283,13 @@ function restoreSnapshots (test, initialNumbers) {
   const { snapshots } = snapshotFile
   /** @type {Record<string, string>} */
   const removed = {}
+  /** @type {Map<string, number>} */
+  const usedNumbers = new Map()
 
   for (const [name, initialNumber] of initialNumbers) {
+    const end = nameCounts.get(name) ?? 1
+    usedNumbers.set(name, end)
     if (test.root.harness?.snapshotManager?.updateSnapshots && snapshots) {
-      const end = nameCounts.get(name) ?? 1
       for (let number = initialNumber ?? 1; number < end; number++) {
         const key = escapeSnapshotKey(`${name} ${number}`)
         if (key in snapshots) removed[key] = snapshots[key]
@@ -300,6 +303,10 @@ function restoreSnapshots (test, initialNumbers) {
     }
   }
   return () => {
+    for (const [name, number] of usedNumbers) {
+      // Another test can have used even more.
+      if (number > (nameCounts.get(name) ?? 1)) nameCounts.set(name, number)
+    }
     for (const key of Object.keys(removed)) snapshots[key] ??= removed[key]
   }
 }
@@ -515,15 +522,28 @@ function hasOwnFailure (test) {
 }
 
 /**
- * Returns the hooks outside of any suite that failed after the tests. Node.js does not run the `postRun` of `Test` for
- * them.
+ * Returns the hooks outside of any suite whose failures are not in any test. Node.js does not run the `postRun` of
+ * `Test` for them.
  *
  * @param {NodeTest} root
  */
 function getFailedRootHooks (root) {
   // The reporter is on hold by now, so an error here would hang the process of the user.
-  const after = root.hooks?.after
-  return Array.isArray(after) ? /** @type {NodeTest[]} */ (after).filter(hook => hook.error) : []
+  const { before, after } = root.hooks ?? {}
+  // The first test fails if there is one.
+  const hooks = root.subtests?.length > 0 ? [after] : [before, after]
+  return /** @type {NodeTest[]} */ (hooks.flat()).filter(hook => hook?.error)
+}
+
+/**
+ * Whether there are no tests, but there are hooks that ran anyway.
+ *
+ * @param {NodeTest} root
+ */
+function hasOnlyRunHooks (root) {
+  const { before, after } = root.hooks ?? {}
+  const hooks = /** @type {NodeTest[]} */ ([before, after].flat())
+  return root.subtests?.length === 0 && hooks.some(hook => typeof hook?.startTime === 'bigint')
 }
 
 /**
@@ -551,6 +571,7 @@ module.exports = {
   getTestError,
   getTestName,
   getTestStatus,
+  hasOnlyRunHooks,
   hasOverlappingNamesake,
   hasOwnFailure,
   hasUsedSnapshots,

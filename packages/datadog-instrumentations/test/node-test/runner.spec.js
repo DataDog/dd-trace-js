@@ -246,6 +246,8 @@ describe('node:test runner', () => {
 
       assert.equal(test.runs, 1)
       assert.deepEqual(snapshots, { 'test 1': 'value' })
+      assertSnapshot('a.js', 'other')
+      assert.deepEqual(cache.get('a.js').snapshots, { 'test 1': 'value', 'test 2': 'other' })
     })
 
     it('keeps the snapshots that another test makes before the retry', async () => {

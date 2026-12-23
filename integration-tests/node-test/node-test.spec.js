@@ -299,6 +299,18 @@ describe(`node:test ${process.version}`, function () {
         assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
       })
 
+      // Node.js 18 does not run hooks without tests.
+      for (const hook of ['before', 'after']) {
+        (NODE_MAJOR < 20 ? it.skip : it)(`reports files that only have a ${hook} hook that fails ${name}`, async () => {
+          const { suites, sessions, tests } = await run([...flags, fixture(`only-${hook}-hook-fails.js`)])
+
+          assert.equal(tests.length, 0)
+          assert.deepEqual(tagValues(suites, 'test.status'), ['fail'])
+          assert.deepEqual(tagValues(suites, 'error.message'), [`${hook} hook failed`])
+          assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
+        })
+      }
+
       it(`reports suites whose hooks and tests fail ${name}`, async () => {
         const { suites, named } = await run([...flags, fixture('suite-and-test-fail.js')])
 
@@ -851,6 +863,21 @@ describe(`node:test ${process.version}`, function () {
       assert.equal(exitCode, 1)
       assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
       assert.deepEqual(tagValues(named('quarantined parent is not fixed'), 'test.final_status'), ['fail'])
+    })
+
+    it('repeats an attempt to fix that only starts when its parent is retried', async () => {
+      receiver.setSettings({
+        flaky_test_retries_enabled: true,
+        flaky_test_retries_count: 1,
+        test_management: { enabled: true, attempt_to_fix_retries: 3 },
+      })
+      manageTests('late-attempt-to-fix.js', { 'parent late subtest': { attempt_to_fix: true } })
+      const { exitCode, named } = await runFiles(['late-attempt-to-fix.js'])
+
+      assert.equal(exitCode, 0)
+      const attempts = named('parent late subtest')
+      assert.equal(attempts.length, 4)
+      assert.equal(attempts.at(-1).meta['test.test_management.attempt_to_fix_passed'], 'true')
     })
 
     it('fails the run when a subtest of a new test is not fixed in any attempt', async () => {

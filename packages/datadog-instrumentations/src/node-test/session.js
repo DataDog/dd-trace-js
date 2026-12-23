@@ -32,6 +32,7 @@ const {
   delayForcedExit,
   getFailedRootHooks,
   getTestError,
+  hasOnlyRunHooks,
   holdReporterEnd,
   isFileTest,
   noop,
@@ -137,7 +138,7 @@ class Session {
   ready
 
   /**
-   * @param {NodeTest} test The first test that runs.
+   * @param {NodeTest} test The first test that runs, or the root test if there are only hooks.
    */
   constructor (test) {
     this.#root = test.root
@@ -154,10 +155,12 @@ class Session {
     // Node.js creates every file in the same turn, but the first one runs before the rest exist.
     await Promise.resolve()
 
+    const { subtests } = this.#root
+    const tests = subtests.length > 0 ? subtests : [this.#root]
     const getPath = this.#isCoordinator ? getFileTestPath : getInProcessTestPath
     this.#configuration = await fetchConfiguration({
       frameworkVersion,
-      suiteFiles: [...new Set(this.#root.subtests.map(getPath))],
+      suiteFiles: [...new Set(tests.map(getPath))],
       isTestImpactAnalysisSupported: this.#isCoordinator,
     })
   }
@@ -425,6 +428,7 @@ class Session {
       const suite = this.getInProcessSuite(nodeSuite)
       if (suite) suite.nodeSuiteError ??= getTestError(nodeSuite)
     }
+    if (hasOnlyRunHooks(this.#root)) this.getInProcessSuite(this.#root)
     for (const hook of getFailedRootHooks(this.#root)) {
       const suite = this.#getHookSuite(hook)
       if (suite) suite.nodeSuiteError ??= getTestError(hook)
@@ -597,7 +601,8 @@ class SessionHost {
    * @param {() => void} postRun
    */
   finishRoot (root, postRun) {
-    const session = this.#sessions.get(root)
+    // Without tests nothing else starts the session.
+    const session = hasOnlyRunHooks(root) ? this.#getSession(root) : this.#sessions.get(root)
     if (!session) return postRun()
 
     const { reporter } = root

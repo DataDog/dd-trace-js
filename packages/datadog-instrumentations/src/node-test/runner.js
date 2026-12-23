@@ -185,7 +185,7 @@ class TestExecution {
   #selectRetryKind (noAutoRetry) {
     const { configuration } = this.#suite
     // Retrying a test that is already part of a retry would multiply the executions.
-    if (noAutoRetry || (this.#ancestor && this.#ancestor.attempt > 1)) return
+    if (noAutoRetry || (this.#ancestor && this.#ancestor.attempt > 1 && !this.#needsFirstValidation())) return
 
     if (this.isAttemptToFix) {
       this.#retryKind = 'atf'
@@ -199,6 +199,13 @@ class TestExecution {
       this.#retryKind = 'atr'
       this.#retryCount = configuration.flakyTestRetriesCount ?? 0
     }
+  }
+
+  /** Whether this attempts to fix a test that earlier attempts of its ancestors did not run. */
+  #needsFirstValidation () {
+    if (!this.isAttemptToFix) return false
+    const outcomes = this.#outermost.#subtestOutcomes.get(this.#getOutcomeKey())
+    return !outcomes?.some(outcome => outcome !== 'skip')
   }
 
   get attempt () {
@@ -569,18 +576,23 @@ class TestExecution {
     const outcome = hasPassed ? 'pass' : /** @type {'pass'|'fail'|'skip'} */ (this.#statuses.at(-1))
     if (!this.#ancestor?.isProvisional) return [outcome]
 
+    const key = this.#getOutcomeKey()
+    const outcomesByKey = this.#outermost.#subtestOutcomes
+    const outcomes = outcomesByKey.get(key) ?? []
+    outcomes.push(outcome)
+    outcomesByKey.set(key, outcomes)
+    return outcomes
+  }
+
+  /** Identifies the test among the ones that the outermost test contains. */
+  #getOutcomeKey () {
     // Names do not have to be unique at any level.
     const names = []
     for (let test = this.#test; test.parent; test = test.parent) {
       const { name, parent } = test
       names.push([name, parent.subtests.filter(subtest => subtest.name === name).indexOf(test)])
     }
-    const key = JSON.stringify(names)
-    const outcomesByKey = this.#outermost.#subtestOutcomes
-    const outcomes = outcomesByKey.get(key) ?? []
-    outcomes.push(outcome)
-    outcomesByKey.set(key, outcomes)
-    return outcomes
+    return JSON.stringify(names)
   }
 
   /** @returns {TestExecution} */
