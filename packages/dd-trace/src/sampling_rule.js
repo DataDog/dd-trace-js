@@ -189,12 +189,12 @@ function resourceLocator (span) {
  * to decide whether a span should be sampled.
  */
 class SamplingRule {
+  matchers = []
+
   /**
    * @param {SamplingRuleConfig} [config]
    */
   constructor ({ name, service, resource, tags, sampleRate = 1, provenance, maxPerSecond, discard = false } = {}) {
-    this.matchers = []
-
     if (name !== undefined) {
       this.matchers.push(matcher(name, nameLocator))
     }

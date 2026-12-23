@@ -83,7 +83,6 @@ function classify ({ resourcePath, request, warn }) {
  *   warn?: (warning: Error) => void }} options
  * @returns {{ code: string, map?: string|object }|undefined}
  */
-/* eslint-disable unicorn/no-useless-undefined -- Explicit optional returns satisfy noImplicitReturns. */
 function instrument ({ source, resourcePath, inputSourceMap, warn }) {
   try {
     const target = getTarget(resourcePath, false)
@@ -137,8 +136,6 @@ function instrument ({ source, resourcePath, inputSourceMap, warn }) {
     return undefined
   }
 }
-/* eslint-enable unicorn/no-useless-undefined */
-
 /**
  * @param {string} inputPath
  * @param {boolean} includeEsmHooks

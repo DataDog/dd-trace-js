@@ -60,14 +60,14 @@ const telemetry = require('./telemetry')
 const LLMObsTagger = require('./tagger')
 
 class LLMObservabilitySpan {
+  input = []
+  output = []
+
   /**
    * @param {string} kind span kind
    * @param {string} [intent]
    */
   constructor (kind, intent) {
-    this.input = []
-    this.output = []
-
     /** @type {string} */
     this.kind = kind
 
