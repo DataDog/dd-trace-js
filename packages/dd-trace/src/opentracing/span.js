@@ -20,6 +20,9 @@ const SpanContext = require('./span_context')
 const dateNow = Date.now
 
 const tracerMetrics = telemetryMetrics.manager.namespace('tracers')
+// Created on first use and reused: building a counter sorts and joins its tags, which is too slow for every span.
+let segmentsNewCounter
+let segmentsContinuedCounter
 
 const unfinishedRegistry = createRegistry('unfinished')
 const finishedRegistry = createRegistry('finished')
@@ -448,7 +451,8 @@ class DatadogSpan {
       }
     } else if (parent) {
       if (parent._isRemote) {
-        tracerMetrics.count('trace_segments_created', ['new_continued:continued']).inc()
+        segmentsContinuedCounter ??= tracerMetrics.count('trace_segments_created', ['new_continued:continued'])
+        segmentsContinuedCounter.inc()
       }
       spanContext = new SpanContext({
         traceId: parent._traceId,
@@ -464,7 +468,8 @@ class DatadogSpan {
         startTime = dateNow()
       }
     } else {
-      tracerMetrics.count('trace_segments_created', ['new_continued:new']).inc()
+      segmentsNewCounter ??= tracerMetrics.count('trace_segments_created', ['new_continued:new'])
+      segmentsNewCounter.inc()
       const spanId = id()
       startTime = dateNow()
       spanContext = new SpanContext({

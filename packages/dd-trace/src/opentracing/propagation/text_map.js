@@ -151,6 +151,25 @@ function extractGenericContext (traceId, spanId, radix) {
  * @param {DatadogSpanContext | undefined} spanContext
  * @param {Record<string, unknown>} carrier
  */
+const extractionCounters = new Map()
+
+/**
+ * Counters for the extraction outcome metrics, created on first use and reused, since building a counter sorts and
+ * joins its tags on every call.
+ *
+ * @param {string} outcome
+ * @param {string} style
+ */
+function extractionCounter (outcome, style) {
+  const key = outcome + ':' + style
+  let counter = extractionCounters.get(key)
+  if (counter === undefined) {
+    counter = tracerMetrics.count('context_header_style.' + outcome, ['header_style:' + style])
+    extractionCounters.set(key, counter)
+  }
+  return counter
+}
+
 function countExtractionOutcome (style, spanContext, carrier) {
   let outcome = 'extracted'
   if (spanContext === undefined) {
@@ -158,7 +177,7 @@ function countExtractionOutcome (style, spanContext, carrier) {
     const header = style === 'datadog' ? readDatadogTraceId(carrier) : readTraceparent(carrier)
     outcome = header ? 'malformed' : 'missing'
   }
-  tracerMetrics.count('context_header_style.' + outcome, ['header_style:' + style]).inc()
+  extractionCounter(outcome, style).inc()
 }
 
 /**
@@ -927,7 +946,7 @@ class TextMapPropagator {
           }
           context._links.push(link)
           if (extractor === 'datadog' || extractor === 'tracecontext') {
-            tracerMetrics.count('context_header_style.mismatch', ['header_style:' + extractor]).inc()
+            extractionCounter('mismatch', extractor).inc()
           }
         }
       }
