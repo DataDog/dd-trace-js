@@ -144,40 +144,50 @@ function extractGenericContext (traceId, spanId, radix) {
 }
 
 /**
+ * @param {'datadog' | 'tracecontext'} style
+ */
+function createExtractionCounters (style) {
+  const tags = ['header_style:' + style]
+  return {
+    extracted: tracerMetrics.count('context_header_style.extracted', tags),
+    missing: tracerMetrics.count('context_header_style.missing', tags),
+    malformed: tracerMetrics.count('context_header_style.malformed', tags),
+    mismatch: tracerMetrics.count('context_header_style.mismatch', tags),
+  }
+}
+
+// Counters for the extraction outcome metrics, created on the first extraction and reused: building a counter sorts
+// and joins its tags.
+let extractionCounters
+
+function getExtractionCounters () {
+  extractionCounters ??= {
+    datadog: createExtractionCounters('datadog'),
+    tracecontext: createExtractionCounters('tracecontext'),
+  }
+  return extractionCounters
+}
+
+// Whether the last datadog or tracecontext extraction found its header. Set by the extractors so the telemetry can
+// tell a missing header from a malformed one without reading the carrier again.
+const headerPresent = { datadog: false, tracecontext: false }
+
+/**
  * Count what happened to a header style during extraction: extracted, missing (no header) or malformed (header
  * present but unusable).
  *
  * @param {'datadog' | 'tracecontext'} style
  * @param {DatadogSpanContext | undefined} spanContext
- * @param {Record<string, unknown>} carrier
  */
-const extractionCounters = new Map()
-
-/**
- * Counters for the extraction outcome metrics, created on first use and reused, since building a counter sorts and
- * joins its tags on every call.
- *
- * @param {string} outcome
- * @param {string} style
- */
-function extractionCounter (outcome, style) {
-  const key = outcome + ':' + style
-  let counter = extractionCounters.get(key)
-  if (counter === undefined) {
-    counter = tracerMetrics.count('context_header_style.' + outcome, ['header_style:' + style])
-    extractionCounters.set(key, counter)
+function countExtractionOutcome (style, spanContext) {
+  const counters = getExtractionCounters()[style]
+  if (spanContext !== undefined) {
+    counters.extracted.inc()
+  } else if (headerPresent[style]) {
+    counters.malformed.inc()
+  } else {
+    counters.missing.inc()
   }
-  return counter
-}
-
-function countExtractionOutcome (style, spanContext, carrier) {
-  let outcome = 'extracted'
-  if (spanContext === undefined) {
-    // Only read the header on failure to keep the successful path cheap.
-    const header = style === 'datadog' ? readDatadogTraceId(carrier) : readTraceparent(carrier)
-    outcome = header ? 'malformed' : 'missing'
-  }
-  extractionCounter(outcome, style).inc()
 }
 
 /**
@@ -886,7 +896,7 @@ class TextMapPropagator {
         case 'datadog':
           datadogContext = this.#extractDatadogContext(carrier)
           extractedContext = datadogContext
-          countExtractionOutcome('datadog', datadogContext, carrier)
+          countExtractionOutcome('datadog', datadogContext)
           if (extractedContext !== undefined && !this.#config.DD_TRACE_PROPAGATION_EXTRACT_FIRST) {
             if (!traceContextExtracted) {
               traceContext = this.#extractTraceparentContext(carrier)
@@ -902,7 +912,7 @@ class TextMapPropagator {
             traceContextExtracted = true
           }
           extractedContext = traceContext
-          countExtractionOutcome('tracecontext', traceContext, carrier)
+          countExtractionOutcome('tracecontext', traceContext)
           break
         case 'b3':
           extractedContext = this.#extractB3Context(carrier)
@@ -946,7 +956,7 @@ class TextMapPropagator {
           }
           context._links.push(link)
           if (extractor === 'datadog' || extractor === 'tracecontext') {
-            extractionCounter('mismatch', extractor).inc()
+            getExtractionCounters()[extractor].mismatch.inc()
           }
         }
       }
@@ -984,6 +994,7 @@ class TextMapPropagator {
    */
   #extractDatadogContext (carrier) {
     const traceId = readDatadogTraceId(carrier)
+    headerPresent.datadog = Boolean(traceId)
     if (!traceId) return
     const spanContext = extractGenericContext(traceId, readDatadogParentId(carrier), 10)
 
@@ -1064,6 +1075,7 @@ class TextMapPropagator {
    */
   #extractTraceparentContext (carrier) {
     const headerValue = readTraceparent(carrier)
+    headerPresent.tracecontext = Boolean(headerValue)
     if (!headerValue) return
     const matches = headerValue.trim().match(traceparentExpr)
     if (matches !== null) {

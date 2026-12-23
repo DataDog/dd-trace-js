@@ -2154,11 +2154,17 @@ describe('TextMapPropagator', () => {
 
     describe('context header style telemetry metrics', () => {
       const validTraceparent = '00-1111aaaa2222bbbb3333cccc4444dddd-5555eeee6666ffff-01'
-      let tracerMetrics
+      /** @type {Map<string, { inc: sinon.SinonSpy }>} */
+      let counters
 
       beforeEach(() => {
-        tracerMetrics = telemetryMetrics.manager.namespace('tracers')
-        tracerMetrics.count.resetHistory()
+        // One counter per metric and tag, since the propagator creates its counters once and reuses them.
+        counters = new Map()
+        telemetryMetrics.manager.namespace('tracers').count.callsFake((name, tags) => {
+          const key = `${name}|${tags.join(',')}`
+          if (!counters.has(key)) counters.set(key, { inc: sinon.spy() })
+          return counters.get(key)
+        })
         config.propagation.DD_TRACE_PROPAGATION_STYLE_EXTRACT = ['datadog', 'tracecontext']
       })
 
@@ -2166,8 +2172,16 @@ describe('TextMapPropagator', () => {
        * @param {string} name
        * @param {string} style
        */
+      function timesCounted (name, style) {
+        return counters.get(`context_header_style.${name}|header_style:${style}`)?.inc.callCount ?? 0
+      }
+
+      /**
+       * @param {string} name
+       * @param {string} style
+       */
       function assertCounted (name, style) {
-        sinon.assert.calledWith(tracerMetrics.count, `context_header_style.${name}`, [`header_style:${style}`])
+        assert.strictEqual(timesCounted(name, style), 1)
       }
 
       /**
@@ -2175,7 +2189,7 @@ describe('TextMapPropagator', () => {
        * @param {string} style
        */
       function assertNotCounted (name, style) {
-        sinon.assert.neverCalledWith(tracerMetrics.count, `context_header_style.${name}`, [`header_style:${style}`])
+        assert.strictEqual(timesCounted(name, style), 0)
       }
 
       it('should count extracted for each style that yields a context', () => {
@@ -2235,7 +2249,8 @@ describe('TextMapPropagator', () => {
           traceparent: '00-0000000000000000000000000000007b-00000000000001c8-01',
         })
 
-        sinon.assert.neverCalledWith(tracerMetrics.count, 'context_header_style.mismatch')
+        assertNotCounted('mismatch', 'datadog')
+        assertNotCounted('mismatch', 'tracecontext')
       })
 
       it('should not count styles that are not configured', () => {
