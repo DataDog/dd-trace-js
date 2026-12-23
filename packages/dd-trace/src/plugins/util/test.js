@@ -6,7 +6,7 @@ const { URL } = require('url')
 const { stripVTControlCharacters } = require('node:util')
 const { getLageTestSessionName } = require('../../ci-visibility/lage')
 const resolveRunfilePath = require('../../ci-visibility/resolve-runfile-path')
-const { getTestSourceEnd } = require('../../ci-visibility/test-source')
+const { getTestSourceEnd, removedOnlyTests } = require('../../ci-visibility/test-source')
 const log = require('../../log')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../config/helper')
 const { decodeFileUrl, getSegment } = require('../../util')
@@ -3497,7 +3497,7 @@ async function getModifiedFilesForCheckout ({
       /** @type {Record<string, number[]>} */
       const merged = {}
       for (const chunkDiff of chunkDiffs) {
-        const chunkModified = getModifiedFilesFromDiff(chunkDiff)
+        const chunkModified = getModifiedFilesFromDiff(chunkDiff, testFramework)
         if (chunkModified) {
           Object.assign(merged, chunkModified)
         }
@@ -3518,7 +3518,7 @@ async function getModifiedFilesForCheckout ({
       return buildFileLevelModifiedFiles(changedFiles, 0)
     }
 
-    return getModifiedFilesFromDiff(diff) || {}
+    return getModifiedFilesFromDiff(diff, testFramework) || {}
   }
 
   const hasPinnedBaseSha = validateGitCommitSha(pullRequestBaseBranchSha)
@@ -3551,7 +3551,7 @@ async function getModifiedFilesForCheckout ({
     pullRequestBaseBranchHeadSha || '',
     ciGitMergeCommitSha || '',
     hasExplicitBaseBranchOverride,
-    isLineLevel ? 'line-v2' : 'file',
+    isLineLevel ? (testFramework === 'cucumber' ? 'line-v2' : 'line-v3') : 'file',
     normalizedCandidateFiles || null,
   ])
 
@@ -3573,19 +3573,20 @@ async function getModifiedFilesForCheckout ({
   })
 }
 
-function getModifiedFilesFromDiff (diff) {
+function getModifiedFilesFromDiff (diff, testFramework) {
   if (!diff) return null
   const result = {}
   let hasModifiedFiles = false
 
   const filesRegex = /^diff --git a\/(?<file>.+) b\/(?<file2>.+)$/g
-  const linesRegex = /^@@ -\d+(,\d+)? \+(?<start>\d+)(,(?<count>\d+))? @@/g
+  const linesRegex = /^@@ -\d+(?:,(?<removed>\d+))? \+(?<start>\d+)(?:,(?<count>\d+))? @@/g
 
   let currentFile = null
 
   // Go line by line
   const lines = diff.split('\n')
-  for (const line of lines) {
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]
     // Check for new file
     const fileMatch = filesRegex.exec(line)
     if (fileMatch && fileMatch.groups.file) {
@@ -3600,13 +3601,24 @@ function getModifiedFilesFromDiff (diff) {
     if (lineMatch && currentFile) {
       const start = Number(lineMatch.groups.start)
       const count = lineMatch.groups.count ? Number(lineMatch.groups.count) : 1
+      const removed = Number(lineMatch.groups.removed ?? 1)
       if (count === 0) {
         // Git anchors a pure deletion *after* the surviving line. Keep the gap between lines:
         // deleting a hook after `})` is outside that test, but deleting a statement inside it is not.
         result[currentFile].push(start + 0.5)
       }
+      // Git can fold a deleted hook into a replacement of the adjoining test's first or last
+      // line, even if more lines were added than removed. Probe the gaps around and between
+      // replacements: a body edit stays local, but a gap between declarations is shared.
+      // A single deleted hook can also be replaced wholesale by a new test.
+      const probeGaps = testFramework !== 'cucumber' && count > 0 && (
+        (removed > 1 && !removedOnlyTests(currentFile, lines, index + 1, removed)) ||
+        (removed === 1 && /^-\s*(?:test\.)?(?:before|after)(?:Each|All)?\s*\(/.test(lines[index + 1]))
+      )
+      if (probeGaps) result[currentFile].push(start - 0.5)
       for (let j = 0; j < count; j++) {
         result[currentFile].push(start + j)
+        if (probeGaps) result[currentFile].push(start + j + 0.5)
       }
     }
 

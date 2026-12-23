@@ -140,24 +140,57 @@ function isTestDeclaration (callee) {
   return testNames.has(callee.name)
 }
 
+/**
+ * @param {string} file
+ * @param {string} source
+ */
+function parseSource (file, source) {
+  if (/\.[cm]?tsx?$/i.test(file)) {
+    // eslint-disable-next-line camelcase, no-undef
+    const runtimeRequire = typeof __webpack_require__ === 'function' ? __non_webpack_require__ : require
+    const { parseSync } = runtimeRequire('oxc-parser')
+    const result = parseSync(file, source, { sourceType: 'unambiguous' })
+    if (!result.errors.length) return result.program
+    return
+  }
+  const { parse } = require('../../../../vendor/dist/meriyah')
+  return parse(source, { module: true, jsx: true, ranges: true })
+}
+
+/**
+ * A complete replacement of test declarations cannot have removed adjacent setup.
+ * Partial fragments are not proof: their boundaries must be checked against the new source.
+ * @param {string} file
+ * @param {string[]} patch
+ * @param {number} first
+ * @param {number} count
+ */
+function removedOnlyTests (file, patch, first, count) {
+  const name = /^-\s*(\w+)/.exec(patch[first])?.[1]
+  if (!testNames.has(name) || !/\);?\s*$/.test(patch[first + count - 1])) return false
+  let removed = ''
+  for (let i = first; i < first + count; i++) {
+    if (!patch[i]?.startsWith('-')) return false
+    removed += patch[i].slice(1) + '\n'
+  }
+  try {
+    const body = parseSource(file, removed)?.body
+    return !!body?.length && body.every(statement =>
+      statement.type === 'ExpressionStatement' && statement.expression.type === 'CallExpression' &&
+      isTestDeclaration(statement.expression.callee))
+  } catch {
+    return false
+  }
+}
+
 /** @param {string} file */
 function indexCalls (file) {
   const source = readFileSync(file, 'utf8')
   const calls = new Map()
   const declarations = []
   const { query } = require('../../../../vendor/dist/esquery')
-  let program
-  if (/\.[cm]?tsx?$/i.test(file)) {
-    // eslint-disable-next-line camelcase, no-undef
-    const runtimeRequire = typeof __webpack_require__ === 'function' ? __non_webpack_require__ : require
-    const { parseSync } = runtimeRequire('oxc-parser')
-    const result = parseSync(file, source, { sourceType: 'unambiguous' })
-    if (result.errors.length) return { calls, declarations }
-    program = result.program
-  } else {
-    const { parse } = require('../../../../vendor/dist/meriyah')
-    program = parse(source, { module: true, jsx: true, ranges: true })
-  }
+  const program = parseSource(file, source)
+  if (!program) return { calls, declarations }
 
   const starts = [0]
   for (const match of source.matchAll(/\r\n|[\n\r\u2028\u2029]/g)) starts.push(match.index + match[0].length)
@@ -218,4 +251,11 @@ function lineAt (starts, offset) {
   return low
 }
 
-module.exports = { clearTestSourceCache, getTestDeclarationLines, getTestImpact, getTestSourceEnd, isTestImpacted }
+module.exports = {
+  clearTestSourceCache,
+  getTestDeclarationLines,
+  getTestImpact,
+  getTestSourceEnd,
+  isTestImpacted,
+  removedOnlyTests,
+}

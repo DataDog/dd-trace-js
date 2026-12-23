@@ -4191,6 +4191,7 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
   context('impacted tests', () => {
     const NUM_RETRIES = 3
     const siblingSuite = 'ci-visibility/test-impacted-test/test-impacted-2.js'
+    const hookSuite = 'ci-visibility/test-impacted-test/adjacent-hook.js'
     // Written into the sandbox fixture by the before hook below.
     const manualRetryTestTitle = 'fails first then passes after manual retry'
     const manualRetryTestName = `impacted tests ${manualRetryTestTitle}`
@@ -4245,6 +4246,11 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
       const file = path.join(cwd, siblingSuite)
       const source = fs.readFileSync(file, 'utf8')
       fs.writeFileSync(file, source.replace('assert.strictEqual(1 + 2, 4)', 'assert.strictEqual(1 + 2, 3)'))
+      const hookFile = path.join(cwd, hookSuite)
+      fs.writeFileSync(hookFile, fs.readFileSync(hookFile, 'utf8')
+        .replace('  beforeEach(function () { this.timeout(4000) })\n', '')
+        .replace('function (done)', 'function(done)'))
+      execSync(`git add ${hookSuite}`, { cwd, stdio: 'ignore' })
       execSync(`git add ci-visibility/test-impacted-test/test-impacted-1.js ${siblingSuite}`, { cwd, stdio: 'ignore' })
       execSync('git commit -m "modify impacted tests"', { cwd, stdio: 'ignore' })
     })
@@ -4416,6 +4422,44 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
       assert.strictEqual(finalStatusTests[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
       assert.strictEqual(finalStatusTests[0].meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
     }
+
+    it('retries every test once per round when a hook deletion and a declaration edit share a hunk', async () => {
+      const known = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth'].map(name => `adjacent ${name}`)
+      receiver.setKnownTests({ mocha: { [hookSuite]: known } })
+      receiver.setSettings({
+        early_flake_detection: { enabled: true, faulty_session_threshold: 100, slow_test_retries: { '5s': 2 } },
+        impacted_tests_enabled: true,
+        known_tests_enabled: true,
+      })
+      childProcess = exec(runTestsCommand, {
+        cwd,
+        env: {
+          ...getCiVisAgentlessConfig(receiver.port),
+          GITHUB_BASE_REF: '',
+          TESTS_TO_RUN: JSON.stringify(['./test-impacted-test/adjacent-hook']),
+          SHOULD_CHECK_RESULTS: '1',
+        },
+      })
+      const events = receiver.gatherPayloadsUntilChildExit(
+        childProcess, ({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
+          const tests = payloads.flatMap(({ payload }) => payload.events)
+            .filter(event => event.type === 'test').map(event => event.content.meta)
+          assert.strictEqual(tests.filter(meta => meta[TEST_IS_RETRY] === 'true').length, 14)
+          assert.strictEqual(tests.length, 21)
+          for (const name of [...known, 'adjacent new']) {
+            const attempts = tests.filter(meta => meta[TEST_NAME] === name)
+            assert.strictEqual(attempts.length, 3, name)
+            const retries = attempts.filter(meta => meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd)
+            assert.strictEqual(retries.length, 2, name)
+            assert.ok(attempts.every(meta => meta[TEST_IS_MODIFIED] === 'true'), name)
+            const isNew = name === 'adjacent new' ? 'true' : undefined
+            assert.ok(attempts.every(meta => meta[TEST_IS_NEW] === isNew), name)
+          }
+        }
+      )
+      const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), events])
+      assert.strictEqual(exitCode, 0)
+    })
 
     context('test is not new', () => {
       for (const parallel of [false, true]) {

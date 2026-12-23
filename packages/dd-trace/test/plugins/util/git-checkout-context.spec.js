@@ -14,6 +14,7 @@ const sinon = require('sinon')
 
 require('../../setup/core')
 const id = require('../../../src/id')
+const { getTestImpact } = require('../../../src/ci-visibility/test-source')
 const { AgentlessCiVisibilityEncoder } = require('../../../src/encode/agentless-ci-visibility')
 const gitUtils = require('../../../src/plugins/util/git')
 const { removeInvalidMetadata } = require('../../../src/plugins/util/test')
@@ -922,6 +923,56 @@ describe('selected checkout context', () => {
     }
   })
 
+  it('distinguishes removed shared hooks from local edits in zero-context Git hunks', async () => {
+    const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
+    const header = "it('first', function (done) {"
+    const hook = 'beforeEach(function () { this.timeout(4000) })'
+    const footer = '})'
+    const body = ['  work()', '  done()']
+    const first = [header, ...body, footer]
+    const editedHeader = header.replace('function (', 'function(')
+    const edited = [editedHeader, ...body, footer]
+    const second = "it('second', () => {})"
+    const cases = [
+      ['pure-before', [hook, ...first], first, true],
+      ['mixed-before', [hook, ...first], edited, true],
+      ['mixed-after', [...first, hook], [header, ...body, '}) // end'], true],
+      ['hook-replaced-by-test', [hook], first, true],
+      ['between', [...first, hook, ...first], [header, ...body, '});', ...edited], true],
+      ['balanced', [hook, ...first], [editedHeader, '  setup()', ...body, footer], true],
+      ['growing', [hook, ...first], [editedHeader, '  setup()', '  check()', ...body, footer], true],
+      ['multiple', [hook, ...first], [editedHeader, body[0], '  done(null)', footer], true],
+      ['inside-deletion', first, [header, body[1], footer], false],
+      ['inside-replacement', first, [header, '  done(null)', footer], false],
+      ['inside-growing', first, [header, '  prepare()', '  check()', '  done(null)', footer], false],
+      ['header-only', first, edited, false],
+      ['whole-declaration', first, ["it('renamed', () => {", '  check()', '});'], false],
+    ]
+    const prefix = '// unchanged\n'.repeat(7)
+    const write = (name, lines) => fs.writeFileSync(path.join(root, `${name}.js`),
+      `${prefix}${lines.join('\n')}\n${second}\n`)
+    for (const [name, before] of cases) write(name, before)
+    git(root, ['add', '--', '*.js'])
+    git(root, ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'commit', '--no-verify', '-m', 'initial tests'])
+    const sha = git(root, ['rev-parse', 'HEAD'])
+    for (const [name, , after] of cases) write(name, after)
+    assert.match(git(root, ['diff', '-U0', '--', 'mixed-before.js']), /@@ -8,2 \+8 @@/)
+    assert.match(git(root, ['diff', '-U0', '--', 'pure-before.js']), /@@ -8 \+7,0 @@/)
+    const files = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: { 'git.commit.sha': sha, 'git.pull_request.base_branch_sha': sha },
+      gitRoot: root,
+      testFramework: 'mocha',
+      candidateFiles: cases.map(([name]) => `${name}.js`),
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    for (const [name, , after, shared] of cases) {
+      const file = `${name}.js`
+      const impact = getTestImpact(path.join(root, file), files[file])
+      assert.deepStrictEqual(impact, shared ? {} : { 8: true, [8 + after.length]: false }, name)
+    }
+  })
+
   it('resolves PR merge commits via parent diff on shallow checkouts without fetching base branches', async () => {
     const baseSha = git(root, ['rev-parse', 'HEAD'])
     git(root, ['fast-import', '--quiet'],
@@ -1194,7 +1245,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'line-v2',
+          'line-v3',
           null,
         ])
         cacheFilePaths.push(getCachePath(expectedKey))
@@ -1241,7 +1292,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'line-v2',
+          'line-v3',
           null,
         ])
         cacheFilePaths.push(getCachePath(newExpectedKey))
