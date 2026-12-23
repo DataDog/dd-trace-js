@@ -2152,6 +2152,103 @@ describe('TextMapPropagator', () => {
       assert.strictEqual(first._links[0].attributes.context_headers, 'datadog')
     })
 
+    describe('context header style telemetry metrics', () => {
+      const validTraceparent = '00-1111aaaa2222bbbb3333cccc4444dddd-5555eeee6666ffff-01'
+      let tracerMetrics
+
+      beforeEach(() => {
+        tracerMetrics = telemetryMetrics.manager.namespace('tracers')
+        tracerMetrics.count.resetHistory()
+        config.propagation.DD_TRACE_PROPAGATION_STYLE_EXTRACT = ['datadog', 'tracecontext']
+      })
+
+      /**
+       * @param {string} name
+       * @param {string} style
+       */
+      function assertCounted (name, style) {
+        sinon.assert.calledWith(tracerMetrics.count, `context_header_style.${name}`, [`header_style:${style}`])
+      }
+
+      /**
+       * @param {string} name
+       * @param {string} style
+       */
+      function assertNotCounted (name, style) {
+        sinon.assert.neverCalledWith(tracerMetrics.count, `context_header_style.${name}`, [`header_style:${style}`])
+      }
+
+      it('should count extracted for each style that yields a context', () => {
+        propagator.extract({
+          'x-datadog-trace-id': '123',
+          'x-datadog-parent-id': '456',
+          traceparent: validTraceparent,
+        })
+
+        assertCounted('extracted', 'datadog')
+        assertCounted('extracted', 'tracecontext')
+        assertNotCounted('missing', 'datadog')
+        assertNotCounted('malformed', 'tracecontext')
+      })
+
+      it('should count missing for styles without a header', () => {
+        propagator.extract({ foo: 'bar' })
+
+        assertCounted('missing', 'datadog')
+        assertCounted('missing', 'tracecontext')
+        assertNotCounted('extracted', 'datadog')
+        assertNotCounted('malformed', 'datadog')
+      })
+
+      it('should count malformed for styles with an invalid header', () => {
+        propagator.extract({
+          'x-datadog-trace-id': 'not-a-number-0',
+          traceparent: 'garbage',
+        })
+
+        assertCounted('malformed', 'tracecontext')
+        assertNotCounted('missing', 'tracecontext')
+      })
+
+      it('should count malformed for a datadog trace id without a parent id', () => {
+        propagator.extract({ 'x-datadog-trace-id': '123' })
+
+        assertCounted('malformed', 'datadog')
+        assertNotCounted('missing', 'datadog')
+      })
+
+      it('should count mismatch for the style whose trace id differs from the extracted context', () => {
+        propagator.extract({
+          'x-datadog-trace-id': '123',
+          'x-datadog-parent-id': '456',
+          traceparent: validTraceparent,
+        })
+
+        assertCounted('mismatch', 'tracecontext')
+        assertNotCounted('mismatch', 'datadog')
+      })
+
+      it('should not count mismatch when the trace ids agree', () => {
+        propagator.extract({
+          'x-datadog-trace-id': '123',
+          'x-datadog-parent-id': '456',
+          traceparent: '00-0000000000000000000000000000007b-00000000000001c8-01',
+        })
+
+        sinon.assert.neverCalledWith(tracerMetrics.count, 'context_header_style.mismatch')
+      })
+
+      it('should not count styles that are not configured', () => {
+        config.propagation.DD_TRACE_PROPAGATION_STYLE_EXTRACT = ['datadog']
+
+        propagator.extract({ traceparent: 'garbage' })
+
+        assertCounted('missing', 'datadog')
+        assertNotCounted('malformed', 'tracecontext')
+        assertNotCounted('missing', 'tracecontext')
+      })
+    })
+
     it('should log extraction', () => {
       const carrier = textMap
 

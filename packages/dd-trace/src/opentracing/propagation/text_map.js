@@ -144,6 +144,24 @@ function extractGenericContext (traceId, spanId, radix) {
 }
 
 /**
+ * Count what happened to a header style during extraction: extracted, missing (no header) or malformed (header
+ * present but unusable).
+ *
+ * @param {'datadog' | 'tracecontext'} style
+ * @param {DatadogSpanContext | undefined} spanContext
+ * @param {Record<string, unknown>} carrier
+ */
+function countExtractionOutcome (style, spanContext, carrier) {
+  let outcome = 'extracted'
+  if (spanContext === undefined) {
+    // Only read the header on failure to keep the successful path cheap.
+    const header = style === 'datadog' ? readDatadogTraceId(carrier) : readTraceparent(carrier)
+    outcome = header ? 'malformed' : 'missing'
+  }
+  tracerMetrics.count('context_header_style.' + outcome, ['header_style:' + style]).inc()
+}
+
+/**
  * @param {string} traceId
  * @param {DatadogSpanContext} spanContext
  */
@@ -849,6 +867,7 @@ class TextMapPropagator {
         case 'datadog':
           datadogContext = this.#extractDatadogContext(carrier)
           extractedContext = datadogContext
+          countExtractionOutcome('datadog', datadogContext, carrier)
           if (extractedContext !== undefined && !this.#config.DD_TRACE_PROPAGATION_EXTRACT_FIRST) {
             if (!traceContextExtracted) {
               traceContext = this.#extractTraceparentContext(carrier)
@@ -864,6 +883,7 @@ class TextMapPropagator {
             traceContextExtracted = true
           }
           extractedContext = traceContext
+          countExtractionOutcome('tracecontext', traceContext, carrier)
           break
         case 'b3':
           extractedContext = this.#extractB3Context(carrier)
@@ -906,6 +926,9 @@ class TextMapPropagator {
             attributes: { reason: 'terminated_context', context_headers: extractor },
           }
           context._links.push(link)
+          if (extractor === 'datadog' || extractor === 'tracecontext') {
+            tracerMetrics.count('context_header_style.mismatch', ['header_style:' + extractor]).inc()
+          }
         }
       }
     }

@@ -447,6 +447,9 @@ class DatadogSpan {
         startTime = dateNow()
       }
     } else if (parent) {
+      if (parent._isRemote) {
+        tracerMetrics.count('trace_segments_created', ['new_continued:continued']).inc()
+      }
       spanContext = new SpanContext({
         traceId: parent._traceId,
         spanId: id(),
@@ -461,6 +464,7 @@ class DatadogSpan {
         startTime = dateNow()
       }
     } else {
+      tracerMetrics.count('trace_segments_created', ['new_continued:new']).inc()
       const spanId = id()
       startTime = dateNow()
       spanContext = new SpanContext({
