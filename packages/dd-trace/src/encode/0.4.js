@@ -737,7 +737,8 @@ class AgentEncoder {
       bytes.set(KEY_NAME)
       this._encodeString(bytes, event.name)
       bytes.set(KEY_EVENT_TIME)
-      bytes.writeFloat(eventTimeNano(event))
+      // The agent rejects the whole payload unless this is a msgpack uint.
+      bytes.writeUnsigned(Math.max(eventTimeNano(event), 0))
 
       const attributes = event.attributes
       if (attributes !== null && typeof attributes === 'object') {
