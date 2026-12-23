@@ -20,6 +20,11 @@ function getProxyAgentClass () {
   const { HttpsProxyAgent } = require('../../../../../vendor/dist/https-proxy-agent')
 
   ProxyAgent = class ProxyAgent extends HttpsProxyAgent {
+    /**
+     * @param {import('node:http').ClientRequest} request
+     * @param {import('../../../../../vendor/node_modules/agent-base').AgentConnectOpts} options
+     * @returns {Promise<import('node:net').Socket>}
+     */
     async connect (request, options) {
       const timeoutMs = settings.connectTimeoutMs
       if (!timeoutMs) return super.connect(request, options)

@@ -34,7 +34,6 @@ const MAX_TIMEOUT_MS = 2 ** 31 - 1
  * @param {string} source
  * @param {number} min
  * @param {number} max
- * @returns {number | undefined}
  */
 function integerInRange (value, optionName, source, min, max) {
   if (!Number.isInteger(value) || value < min || value > max) {
@@ -216,7 +215,6 @@ const transformers = {
    * @param {number} value
    * @param {string} optionName
    * @param {string} source
-   * @returns {number | undefined}
    */
   optionalTimeoutMs (value, optionName, source) {
     return integerInRange(value, optionName, source, 0, MAX_TIMEOUT_MS)
@@ -225,7 +223,6 @@ const transformers = {
    * @param {number} value
    * @param {string} optionName
    * @param {string} source
-   * @returns {number | undefined}
    */
   timeoutMs (value, optionName, source) {
     return integerInRange(value, optionName, source, 1, MAX_TIMEOUT_MS)
@@ -234,7 +231,6 @@ const transformers = {
    * @param {number} value
    * @param {string} optionName
    * @param {string} source
-   * @returns {number | undefined}
    */
   positiveInteger (value, optionName, source) {
     return integerInRange(value, optionName, source, 1, Number.MAX_SAFE_INTEGER)
