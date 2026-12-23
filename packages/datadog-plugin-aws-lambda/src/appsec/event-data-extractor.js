@@ -1,7 +1,14 @@
 'use strict'
 
+const log = require('../../../dd-trace/src/log')
+const { exceedsUtf8ByteLimit } = require('../../../dd-trace/src/util')
 const eventType = require('../event-type-guards')
 const { normalizeHeaders } = require('./headers')
+
+// Bound eager parser allocations in low-memory functions before the WAF can limit its input. Nesting needs no
+// separate budget: the WAF truncates each branch at its own depth limit, so deep bodies stay inspectable.
+const MAX_REQUEST_BODY_BYTES = 1024 * 1024
+const MAX_BASE64_BODY_LENGTH = 4 * Math.ceil(MAX_REQUEST_BODY_BYTES / 3)
 
 /**
  * @typedef {object} ExtractedHTTPData
@@ -209,17 +216,27 @@ function decodeBody (body, isBase64Encoded) {
   if (body === undefined || body === null) { return }
   let decoded = body
   if (isBase64Encoded) {
+    if (body.length > MAX_BASE64_BODY_LENGTH) { return skipOversizedBody() }
     try {
-      decoded = Buffer.from(body, 'base64').toString('utf8')
+      const buffer = Buffer.from(body, 'base64')
+      if (buffer.length > MAX_REQUEST_BODY_BYTES) { return skipOversizedBody() }
+      decoded = buffer.toString('utf8')
     } catch {
       return body
     }
+  }
+  if (typeof decoded === 'string' && exceedsUtf8ByteLimit(decoded, MAX_REQUEST_BODY_BYTES)) {
+    return skipOversizedBody()
   }
   try {
     return JSON.parse(decoded)
   } catch {
     return decoded
   }
+}
+
+function skipOversizedBody () {
+  log.debug('[ASM] Lambda request body larger than %d bytes, skipping body inspection', MAX_REQUEST_BODY_BYTES)
 }
 
 module.exports = { extractHTTPDataFromEvent }
