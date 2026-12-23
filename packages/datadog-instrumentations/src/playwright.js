@@ -1313,6 +1313,8 @@ function finishTestSuiteIfDone (testSuiteAbsolutePath, projects) {
     recordSkippedTestOptimizationExecution(test, testSuiteAbsolutePath)
     testSkipCh.publish({
       extraTags: getExclusionTags(test),
+      finalStatus: getSkippedFinalStatus(test),
+      isEfdRetry: test._ddIsEfdRetry,
       testName: getTestFullname(test),
       testSuiteAbsolutePath,
       testSourceFileAbsolutePath: test.location?.file,
@@ -1581,18 +1583,19 @@ function testEndHandler ({
       !test._ddIsEfdRetry &&
       !isEfdManagedTest
 
-    const finalStatus = getFinalStatus({
-      isFinalExecution: !isSerialPrerequisiteRerun && !hasLaterSerialAttempt(test) &&
-        (retryTestId !== undefined || !willRetry),
-      isDisabled: test._ddIsDisabled,
-      isQuarantined: test._ddIsQuarantined,
-      isAtrRetry,
-      isEfdManagedTest,
-      isAttemptToFix: test._ddIsAttemptToFix,
-      hasFailedAttemptToFixRetries: test._ddHasFailedAttemptToFixRetries,
-      hasPassedAnyEfdAttempt: testStatuses.includes('pass'),
-      testStatus,
-    })
+    const finalStatus = test._ddSerialSkipAttempt
+      ? getSkippedFinalStatus(test)
+      : getFinalStatus({
+        isFinalExecution: !isSerialPrerequisiteRerun && (retryTestId !== undefined || !willRetry),
+        isDisabled: test._ddIsDisabled,
+        isQuarantined: test._ddIsQuarantined,
+        isAtrRetry,
+        isEfdManagedTest,
+        isAttemptToFix: test._ddIsAttemptToFix,
+        hasFailedAttemptToFixRetries: test._ddHasFailedAttemptToFixRetries,
+        hasPassedAnyEfdAttempt: testStatuses.includes('pass'),
+        testStatus,
+      })
 
     // if there is no testCtx, the skipped test will be created later
     if (testCtx) {
@@ -2599,9 +2602,17 @@ reporterRunSummaryCh.subscribe((runSummary) => {
   playwrightRunSummary = runSummary
 })
 
-/** @param {object} test */
-function hasLaterSerialAttempt (test) {
-  return test._ddSerialSkipAttempt && testsToTestStatuses.get(getTestEfdKey(test))?.length > test._ddSerialSkipAttempt
+/**
+ * A dispatcher skip describes this attempt, not the outcome of previous serial rounds.
+ * @param {object} test
+ */
+function getSkippedFinalStatus (test) {
+  if (!test._ddSerialSkipAttempt) return 'skip'
+  const statuses = testsToTestStatuses.get(getTestEfdKey(test)) || []
+  if (statuses.length > test._ddSerialSkipAttempt) return
+  if (test._ddIsDisabled || test._ddIsQuarantined) return 'skip'
+  if (statuses.includes('pass')) return 'pass'
+  return statuses.includes('fail') ? 'fail' : 'skip'
 }
 
 reporterTestEndCh.subscribe(({ test, result }) => {
@@ -3541,7 +3552,8 @@ function generateSummaryWrapper (generateSummary) {
         recordSkippedTestOptimizationExecution(test, testSuiteAbsolutePath)
         testSkipCh.publish({
           extraTags: getExclusionTags(test),
-          hasLaterAttempt: hasLaterSerialAttempt(test),
+          finalStatus: getSkippedFinalStatus(test),
+          isEfdRetry: test._ddIsEfdRetry,
           testName: getTestFullname(test),
           testSuiteAbsolutePath,
           testSourceFileAbsolutePath: location?.file,

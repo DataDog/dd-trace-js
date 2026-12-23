@@ -319,6 +319,45 @@ versions.forEach((version) => {
         assert.strictEqual(exitCode, 1)
       })
 
+      for (const middle of ['pass', 'fail', 'skip']) {
+        it(`preserves the EFD outcome across skip, ${middle}, skip in a serial group`, async (receiver, run) => {
+          const dependent = 'serial nested dependent'
+          receiver.setKnownTests({
+            playwright: { 'serial-test.js': ['serial prerequisite', dependent, 'independent'] },
+          })
+          receiver.setSettings({
+            impacted_tests_enabled: true,
+            known_tests_enabled: true,
+            early_flake_detection: { enabled: true, slow_test_retries: { '5s': 2 } },
+          })
+          // One worker makes the last failed prerequisite deterministically follow the middle attempt.
+          const proc = run('./node_modules/.bin/playwright test -c playwright.config.js --workers=1', {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              TEST_DIR: path.dirname(SERIAL_SOURCE),
+              SERIAL_MIDDLE_OUTCOME: middle,
+              PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+              GITHUB_BASE_REF: '',
+            },
+          })
+          const events = receiver.gatherPayloadsUntilChildExit(proc, ({ url }) => url.endsWith('/api/v2/citestcycle'),
+            payloads => {
+              const attempts = payloads.flatMap(({ payload }) => payload.events)
+                .filter(event => event.type === 'test' && event.content.meta[TEST_NAME] === dependent)
+                .map(event => event.content.meta)
+              assert.deepStrictEqual(attempts.map(meta => meta[TEST_STATUS]).sort(), ['skip', middle, 'skip'].sort())
+              const finals = attempts.filter(meta => meta[TEST_FINAL_STATUS])
+              assert.strictEqual(finals.length, 1)
+              assert.strictEqual(finals[0][TEST_STATUS], 'skip')
+              assert.strictEqual(finals[0][TEST_FINAL_STATUS], middle)
+              assert.strictEqual(finals[0][TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.efd)
+            })
+          const [[exitCode]] = await Promise.all([once(proc, 'exit'), events])
+          assert.strictEqual(exitCode, 1)
+        })
+      }
+
       context('test is not new', () => {
         it('should be detected as impacted', async (receiver) => {
           receiver.setKnownTests(DEFAULT_IMPACTED_KNOWN_TESTS)

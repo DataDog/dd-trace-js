@@ -14,7 +14,9 @@ async function runOriginalSlowly (member) {
 test.describe.serial('serial', () => {
   test('prerequisite', async () => {
     await runOriginalSlowly('prerequisite')
-    if (process.env.FAIL_SERIAL_ORIGINAL && test.info().repeatEachIndex === 0) {
+    const round = test.info().repeatEachIndex
+    if ((process.env.FAIL_SERIAL_ORIGINAL && round === 0) ||
+      (process.env.SERIAL_MIDDLE_OUTCOME && (round !== 1 || process.env.SERIAL_MIDDLE_OUTCOME === 'skip'))) {
       throw new Error('fail before the dependent starts')
     }
     initialized = true
@@ -23,6 +25,7 @@ test.describe.serial('serial', () => {
     test('dependent', async () => {
       await runOriginalSlowly('dependent')
       expect(initialized).toBe(true)
+      if (process.env.SERIAL_MIDDLE_OUTCOME === 'fail') throw new Error('failed dependent')
     })
   })
   if (process.env.STATIC_SERIAL_SKIP) {

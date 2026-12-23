@@ -774,7 +774,8 @@ class PlaywrightPlugin extends CiPlugin {
 
     this.addSub('ci:playwright:test:skip', ({
       extraTags,
-      hasLaterAttempt,
+      finalStatus,
+      isEfdRetry,
       testName,
       testSuiteAbsolutePath,
       testSourceFileAbsolutePath,
@@ -805,7 +806,11 @@ class PlaywrightPlugin extends CiPlugin {
 
       span.addTags(extraTags)
       span.setTag(TEST_STATUS, 'skip')
-      if (!hasLaterAttempt) span.setTag(TEST_FINAL_STATUS, 'skip')
+      if (finalStatus) span.setTag(TEST_FINAL_STATUS, finalStatus)
+      if (isEfdRetry) {
+        span.setTag(TEST_IS_RETRY, 'true')
+        span.setTag(TEST_RETRY_REASON, TEST_RETRY_REASON_TYPES.efd)
+      }
 
       if (isNew) {
         span.setTag(TEST_IS_NEW, 'true')
