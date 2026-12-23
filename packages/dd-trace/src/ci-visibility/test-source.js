@@ -23,7 +23,7 @@ function getSource (file) {
   let source = files.get(file)
   if (!source) {
     try {
-      source = indexCalls(file)
+      source = indexCalls(file, readFileSync(file, 'utf8'))
     } catch {
       // Virtual files, unsupported syntax and missing optional parsers must not affect the test run.
       source = { calls: new Map(), declarations: [], byTitle: new Map() }
@@ -215,34 +215,36 @@ function parseSource (file, source) {
 }
 
 /**
- * A complete replacement of test declarations cannot have removed adjacent setup.
- * Partial fragments are not proof: their boundaries must be checked against the new source.
+ * Check deleted ranges against the original declarations. A hunk can span several
+ * adjacent tests, but any uncovered line may have held shared setup.
  * @param {string} file
- * @param {string[]} patch
- * @param {number} first
- * @param {number} count
+ * @param {string} source
+ * @param {{ start: number, end: number }[]} ranges
  */
-function removedOnlyTests (file, patch, first, count) {
-  const name = /^-\s*(\w+)/.exec(patch[first])?.[1]
-  if (!testNames.has(name) || !/\);?\s*$/.test(patch[first + count - 1])) return false
-  let removed = ''
-  for (let i = first; i < first + count; i++) {
-    if (!patch[i]?.startsWith('-')) return false
-    removed += patch[i].slice(1) + '\n'
-  }
+function removedOnlyTests (file, source, ranges) {
   try {
-    const body = parseSource(file, removed)?.body
-    return !!body?.length && body.every(statement =>
-      statement.type === 'ExpressionStatement' && statement.expression.type === 'CallExpression' &&
-      isTestDeclaration(statement.expression.callee))
+    const { declarations } = indexCalls(file, source)
+    let index = 0
+    for (const { start, end } of ranges) {
+      let line = start
+      while (line <= end) {
+        while (declarations[index]?.endLine < line) index++
+        const declaration = declarations[index]
+        if (!declaration || declaration.line > line) return false
+        line = declaration.endLine + 1
+      }
+    }
+    return true
   } catch {
     return false
   }
 }
 
-/** @param {string} file */
-function indexCalls (file) {
-  const source = readFileSync(file, 'utf8')
+/**
+ * @param {string} file
+ * @param {string} source
+ */
+function indexCalls (file, source) {
   const calls = new Map()
   const declarations = []
   const byTitle = new Map()

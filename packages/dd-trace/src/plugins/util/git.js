@@ -58,11 +58,12 @@ const GIT_FETCH_BRANCH_TIMEOUT_MS = 5000
  * @param {string} cmd
  * @param {string[]} flags
  * @param {import('node:child_process').ExecFileOptions} [options]
+ * @param {string} [input]
  * @returns {Promise<string | Buffer>}
  */
-function execFileAsync (cmd, flags, options) {
+function execFileAsync (cmd, flags, options, input) {
   return new Promise((resolve, reject) => {
-    execFile(cmd, flags, options, (err, stdout) => {
+    const child = execFile(cmd, flags, options, (err, stdout) => {
       if (err) {
         if (typeof err.code === 'number' && err.status === undefined) {
           err.status = err.code
@@ -71,6 +72,10 @@ function execFileAsync (cmd, flags, options) {
       }
       resolve(stdout)
     })
+    if (input !== undefined) {
+      child.stdin.once('error', reject)
+      child.stdin.end(input)
+    }
   })
 }
 
@@ -436,13 +441,13 @@ function getLatestCommits (commitSha, cwd) {
 /**
  * @param {string} baseCommit
  * @param {string | undefined} targetCommit
- * @param {{ nameOnly?: boolean, paths?: string[] }} [options]
+ * @param {{ nameOnly?: boolean, paths?: string[], fullIndex?: boolean }} [options]
  * @returns {string[]}
  */
 function buildDiffFlags (baseCommit, targetCommit, options) {
-  const flags = options?.nameOnly
-    ? ['-c', 'core.quotepath=false', 'diff', '--name-only', '--no-renames', baseCommit]
-    : ['-c', 'core.quotepath=false', 'diff', '-U0', '--no-renames', baseCommit]
+  const flags = ['-c', 'core.quotepath=false', 'diff', options?.nameOnly ? '--name-only' : '-U0', '--no-renames']
+  if (options?.fullIndex) flags.push('--full-index')
+  flags.push(baseCommit)
   if (targetCommit) {
     flags.push(targetCommit)
   }
@@ -522,6 +527,7 @@ function getGitDiff (baseCommit, targetCommit, cwd, options) {
  * @param {{
  *   nameOnly?: boolean,
  *   paths?: string[],
+ *   fullIndex?: boolean,
  *   remoteName?: string,
  *   skipFetchCheck?: boolean,
  *   throwOnError?: boolean,
@@ -541,6 +547,34 @@ async function getGitDiffAsync (baseCommit, targetCommit, cwd, options) {
     false,
     { uncached: true, cwd, maxBuffer: GIT_DIFF_MAX_BUFFER, throwOnError: options?.throwOnError }
   )
+}
+
+/**
+ * Read the preimages already used by diff, without triggering lazy fetches in partial clones.
+ * Git frames blobs by byte length, not by lines or JavaScript string offsets.
+ * @param {string[]} ids
+ * @param {string | undefined} cwd
+ * @returns {Promise<Map<string, string>>}
+ */
+async function getGitBlobsAsync (ids, cwd) {
+  const options = buildGitExecOptions({ cwd, localOnly: true, maxBuffer: GIT_DIFF_MAX_BUFFER }, false)
+  const output = /** @type {Buffer} */ (await legacyStorage.run({ noop: true }, () =>
+    execFileAsync('git', ['cat-file', '--batch'], { ...options, encoding: 'buffer' }, ids.join('\n') + '\n')))
+  const blobs = new Map()
+  let offset = 0
+  for (const id of ids) {
+    const newline = output.indexOf('\n', offset)
+    if (newline === -1) break
+    const [oid, type, size] = output.subarray(offset, newline).toString().split(' ')
+    if (oid !== id) break
+    offset = newline + 1
+    if (type === 'missing') continue
+    const end = offset + Number(size)
+    if (type !== 'blob' || output[end] !== 10) break
+    blobs.set(id, output.subarray(offset, end).toString())
+    offset = end + 1
+  }
+  return blobs
 }
 
 /**
@@ -1641,6 +1675,7 @@ module.exports = {
   getGitInformationDiscrepancy,
   getGitDiff,
   getGitDiffAsync,
+  getGitBlobsAsync,
   getGitRemoteName,
   getGitRemoteNameAsync,
   getDefaultRemoteBranchAsync,

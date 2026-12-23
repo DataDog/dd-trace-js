@@ -80,6 +80,7 @@ const {
   getGitInformationDiscrepancy,
   getGitDiff,
   getGitDiffAsync,
+  getGitBlobsAsync,
   getGitRemoteName,
   getGitRemoteNameAsync,
   getDefaultRemoteBranchAsync,
@@ -3470,55 +3471,59 @@ async function getModifiedFilesForCheckout ({
     }
 
     // Stage 2 (line-level frameworks only): run -U0 --no-renames, narrowed to candidate files when known.
+    const pathChunks = []
+    let matchedFiles = changedFiles
     if (normalizedCandidateFiles) {
       const candidateSet = new Set(normalizedCandidateFiles)
-      const matchedFiles = changedFiles.filter(file => candidateSet.has(file))
-      if (!matchedFiles.length) {
-        return {}
-      }
-      const pathChunks = []
+      matchedFiles = changedFiles.filter(file => candidateSet.has(file))
+      if (!matchedFiles.length) return {}
       for (let i = 0; i < matchedFiles.length; i += GIT_DIFF_PATHS_CHUNK_SIZE) {
         pathChunks.push(matchedFiles.slice(i, i + GIT_DIFF_PATHS_CHUNK_SIZE))
       }
-      let chunkDiffs
-      try {
-        chunkDiffs = await Promise.all(pathChunks.map(paths =>
-          getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
-            paths,
-            remoteName,
-            skipFetchCheck: true,
-            throwOnError: true,
-          })
-        ))
-      } catch {
-        patchUnavailable = true
-        return buildFileLevelModifiedFiles(matchedFiles, 0)
-      }
-      /** @type {Record<string, number[]>} */
-      const merged = {}
-      for (const chunkDiff of chunkDiffs) {
-        const chunkModified = getModifiedFilesFromDiff(chunkDiff, testFramework)
-        if (chunkModified) {
-          Object.assign(merged, chunkModified)
-        }
-      }
-      return merged
+    } else {
+      pathChunks.push(undefined)
     }
-
-    let diff
+    const removals = testFramework === 'cucumber' ? undefined : new Map()
+    let diffs
     try {
-      diff = await getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
-        remoteName,
-        skipFetchCheck: true,
-        throwOnError: true,
-      })
+      diffs = await Promise.all(pathChunks.map(paths =>
+        getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
+          paths,
+          fullIndex: !!removals,
+          remoteName,
+          skipFetchCheck: true,
+          throwOnError: true,
+        })
+      ))
     } catch {
       // A large checkout patch can exceed Git's output buffer even when the name-only diff succeeded.
       patchUnavailable = true
-      return buildFileLevelModifiedFiles(changedFiles, 0)
+      return buildFileLevelModifiedFiles(matchedFiles, 0)
     }
 
-    return getModifiedFilesFromDiff(diff, testFramework) || {}
+    /** @type {Record<string, number[]>} */
+    const modified = {}
+    for (const diff of diffs) Object.assign(modified, getModifiedFilesFromDiff(diff, removals))
+    if (!removals?.size) return modified
+
+    // New-side locations alone cannot distinguish a reformatted test from deleted shared setup.
+    // Read each original blob once across all path chunks. Only numeric positions cross workers.
+    const ids = new Set()
+    for (const { id } of removals.values()) {
+      if (id) ids.add(id)
+    }
+    let originals
+    try {
+      if (ids.size) originals = await getGitBlobsAsync([...ids], gitRoot)
+    } catch (err) {
+      log.debug('Could not read original test sources: %s', err.message)
+    }
+    for (const [file, { id, ranges }] of removals) {
+      const original = originals?.get(id)
+      if (original === undefined) patchUnavailable = true
+      if (original === undefined || !removedOnlyTests(file, original, ranges)) modified[file] = [0]
+    }
+    return modified
   }
 
   const hasPinnedBaseSha = validateGitCommitSha(pullRequestBaseBranchSha)
@@ -3551,7 +3556,7 @@ async function getModifiedFilesForCheckout ({
     pullRequestBaseBranchHeadSha || '',
     ciGitMergeCommitSha || '',
     hasExplicitBaseBranchOverride,
-    isLineLevel ? (testFramework === 'cucumber' ? 'line-v2' : 'line-v3') : 'file',
+    isLineLevel ? (testFramework === 'cucumber' ? 'line-v2' : 'line-v4') : 'file',
     normalizedCandidateFiles || null,
   ])
 
@@ -3573,26 +3578,34 @@ async function getModifiedFilesForCheckout ({
   })
 }
 
-function getModifiedFilesFromDiff (diff, testFramework) {
+/**
+ * @param {string} diff
+ * @param {Map<string, { id?: string, ranges: { start: number, end: number }[] }>} [removals]
+ */
+function getModifiedFilesFromDiff (diff, removals) {
   if (!diff) return null
   const result = {}
   let hasModifiedFiles = false
 
-  const filesRegex = /^diff --git a\/(?<file>.+) b\/(?<file2>.+)$/g
-  const linesRegex = /^@@ -\d+(?:,(?<removed>\d+))? \+(?<start>\d+)(?:,(?<count>\d+))? @@/g
+  const filesRegex = /^diff --git a\/(?<file>.+) b\/(?<file2>.+)$/
+  const linesRegex = /^@@ -(?<oldStart>\d+)(?:,(?<removed>\d+))? \+(?<start>\d+)(?:,(?<count>\d+))? @@/
 
   let currentFile = null
+  let id
 
   // Go line by line
-  const lines = diff.split('\n')
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index]
+  for (const line of diff.split('\n')) {
     // Check for new file
     const fileMatch = filesRegex.exec(line)
     if (fileMatch && fileMatch.groups.file) {
       currentFile = fileMatch.groups.file
+      id = undefined
       result[currentFile] = []
       hasModifiedFiles = true
+      continue
+    }
+    if (removals && line.startsWith('index ')) {
+      id = /^index ([a-f0-9]{40}|[a-f0-9]{64})\.\./.exec(line)?.[1]
       continue
     }
 
@@ -3607,24 +3620,13 @@ function getModifiedFilesFromDiff (diff, testFramework) {
         // deleting a hook after `})` is outside that test, but deleting a statement inside it is not.
         result[currentFile].push(start + 0.5)
       }
-      // Git can fold a deleted hook into a replacement of the adjoining test's first or last
-      // line, even if more lines were added than removed. Probe the gaps around and between
-      // replacements: a body edit stays local, but a gap between declarations is shared.
-      // A single deleted hook can also be replaced wholesale by a new test.
-      const probeGaps = testFramework !== 'cucumber' && count > 0 && (
-        (removed > 1 && !removedOnlyTests(currentFile, lines, index + 1, removed)) ||
-        (removed === 1 && /^-\s*(?:test\.)?(?:before|after)(?:Each|All)?\s*\(/.test(lines[index + 1]))
-      )
-      if (probeGaps) result[currentFile].push(start - 0.5)
-      for (let j = 0; j < count; j++) {
-        result[currentFile].push(start + j)
-        if (probeGaps) result[currentFile].push(start + j + 0.5)
+      if (removals && removed && /\.[cm]?[jt]sx?$/i.test(currentFile)) {
+        if (!removals.has(currentFile)) removals.set(currentFile, { id, ranges: [] })
+        const oldStart = Number(lineMatch.groups.oldStart)
+        removals.get(currentFile).ranges.push({ start: oldStart, end: oldStart + removed - 1 })
       }
+      for (let j = 0; j < count; j++) result[currentFile].push(start + j)
     }
-
-    // Reset regexes to allow re-use
-    filesRegex.lastIndex = 0
-    linesRegex.lastIndex = 0
   }
 
   if (!hasModifiedFiles) {

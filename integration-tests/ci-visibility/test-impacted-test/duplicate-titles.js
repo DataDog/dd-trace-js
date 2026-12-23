@@ -1,6 +1,8 @@
 'use strict'
 
 describe('ranges', () => {
+  const registerSetup = beforeEach
+  registerSetup(() => {})
   describe('first', () => {
     it('same title', () => {})
   })

@@ -938,19 +938,33 @@ describe('selected checkout context', () => {
       ['mixed-before', [hook, ...first], edited, true],
       ['mixed-after', [...first, hook], [header, ...body, '}) // end'], true],
       ['hook-replaced-by-test', [hook], first, true],
+      ['member-hook', [`this.${hook}`], first, true],
+      ['suite-timeout', ['this.timeout(4000)'], first, true],
+      ['setup-expression', ['installFixtures(context)'], first, true],
+      ['shared-helper', ['const make = () => build()'], first, true],
       ['between', [...first, hook, ...first], [header, ...body, '});', ...edited], true],
       ['balanced', [hook, ...first], [editedHeader, '  setup()', ...body, footer], true],
       ['growing', [hook, ...first], [editedHeader, '  setup()', '  check()', ...body, footer], true],
       ['multiple', [hook, ...first], [editedHeader, body[0], '  done(null)', footer], true],
+      ['merged-bodies', [header, body[0], footer, hook, header, body[1], footer], first, true],
       ['inside-deletion', first, [header, body[1], footer], false],
       ['inside-replacement', first, [header, '  done(null)', footer], false],
       ['inside-growing', first, [header, '  prepare()', '  check()', '  done(null)', footer], false],
       ['header-only', first, edited, false],
+      ['header-balanced', first, [editedHeader, '  work();', body[1], footer], false],
+      ['header-growing', first, [editedHeader, '  prepare()', '  work();', body[1], footer], false],
+      ['header-shrinking', first, [editedHeader, body[1], footer], false],
+      ['footer-balanced', first, [header, body[0], '  done(null)', '});'], false],
+      ['footer-growing', first, [header, body[0], '  check()', '  done(null)', '});'], false],
+      ['footer-shrinking', first, [header, body[0], '  done(null) })'], false],
+      ['shifted-footer', first, [header, '  setup()', body[0], '  done(null)', '});'], false],
       ['whole-declaration', first, ["it('renamed', () => {", '  check()', '});'], false],
+      ['unparseable-original', ['not valid js!'], first, true],
     ]
-    const prefix = '// unchanged\n'.repeat(7)
+    // Exercise Git's byte-counted batch framing with multibyte text before each changed range.
+    const prefix = '// café\n'.repeat(6) + 'describe("suite", function () {\n'
     const write = (name, lines) => fs.writeFileSync(path.join(root, `${name}.js`),
-      `${prefix}${lines.join('\n')}\n${second}\n`)
+      `${prefix}${lines.join('\n')}\n${second}\n})\n`)
     for (const [name, before] of cases) write(name, before)
     git(root, ['add', '--', '*.js'])
     git(root, ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
@@ -959,6 +973,10 @@ describe('selected checkout context', () => {
     for (const [name, , after] of cases) write(name, after)
     assert.match(git(root, ['diff', '-U0', '--', 'mixed-before.js']), /@@ -8,2 \+8 @@/)
     assert.match(git(root, ['diff', '-U0', '--', 'pure-before.js']), /@@ -8 \+7,0 @@/)
+    assert.match(git(root, ['diff', '-U0', '--', 'header-balanced.js']), /@@ -8,2 \+8,2 @@/)
+    assert.match(git(root, ['diff', '-U0', '--', 'footer-balanced.js']), /@@ -10,2 \+10,2 @@/)
+    assert.match(git(root, ['diff', '-U0', '--', 'member-hook.js']), /@@ -8 \+8,4 @@/)
+    assert.match(git(root, ['diff', '-U0', '--', 'merged-bodies.js']), /@@ -10,3 \+9,0 @@/)
     const files = await getModifiedFilesForCheckout({
       testEnvironmentMetadata: { 'git.commit.sha': sha, 'git.pull_request.base_branch_sha': sha },
       gitRoot: root,
@@ -966,11 +984,14 @@ describe('selected checkout context', () => {
       candidateFiles: cases.map(([name]) => `${name}.js`),
       getUserProvidedGitMetadata: () => ({}),
     })
+    const impacts = {}
+    const expected = {}
     for (const [name, , after, shared] of cases) {
       const file = `${name}.js`
-      const impact = getTestImpact(path.join(root, file), files[file])
-      assert.deepStrictEqual(impact, shared ? {} : { 8: true, [8 + after.length]: false }, name)
+      impacts[name] = getTestImpact(path.join(root, file), files[file])
+      expected[name] = shared ? {} : { 8: true, [8 + after.length]: false }
     }
+    assert.deepStrictEqual(impacts, expected)
   })
 
   it('resolves PR merge commits via parent diff on shallow checkouts without fetching base branches', async () => {
@@ -1245,7 +1266,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'line-v3',
+          'line-v4',
           null,
         ])
         cacheFilePaths.push(getCachePath(expectedKey))
@@ -1292,7 +1313,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'line-v3',
+          'line-v4',
           null,
         ])
         cacheFilePaths.push(getCachePath(newExpectedKey))

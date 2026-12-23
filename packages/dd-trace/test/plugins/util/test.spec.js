@@ -2517,11 +2517,20 @@ describe('getModifiedFilesForCheckout', () => {
 
   for (const testFramework of ['jest', 'mocha', 'webdriverio', 'playwright', 'cypress', 'vitest']) {
     it(`gets changed lines for ${testFramework} instead of treating the whole file as modified`, async () => {
+      const id = 'e'.repeat(40)
+      const getGitBlobsAsync = sinon.stub().resolves(new Map([[id, '\n'.repeat(11) + 'it("original", fn)\n']]))
       const getGitDiffAsync = sinon.stub()
       getGitDiffAsync.onFirstCall().resolves('src/other.js\ntest/spec.js\n')
-      getGitDiffAsync.onSecondCall().resolves('diff --git a/test/spec.js b/test/spec.js\n@@ -12 +12,2 @@\n')
+      getGitDiffAsync.onSecondCall().resolves([
+        'diff --git a/test/spec.js b/test/spec.js',
+        `index ${id}..${'f'.repeat(40)} 100644`,
+        '@@ -12 +12,2 @@',
+        '-it("original", fn)',
+        '+it("changed", () => {',
+        '+})',
+      ].join('\n'))
       const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
-        './git': { getGitDiffAsync },
+        './git': { getGitDiffAsync, getGitBlobsAsync },
         '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
       })
       const files = await getModifiedFilesForCheckout({
@@ -2533,10 +2542,60 @@ describe('getModifiedFilesForCheckout', () => {
       })
       assert.deepStrictEqual(files, { 'test/spec.js': [12, 13] })
       assert.deepStrictEqual(getGitDiffAsync.secondCall.args[3].paths, ['test/spec.js'])
+      assert.strictEqual(getGitDiffAsync.secondCall.args[3].fullIndex, true)
+      sinon.assert.calledOnceWithExactly(getGitBlobsAsync, [id], '/repo')
     })
   }
 
+  it('batches original sources across files and hunks, keeping missing originals eligible', async () => {
+    const first = '1'.repeat(40)
+    const missing = '2'.repeat(40)
+    const getGitBlobsAsync = sinon.stub().resolves(new Map([[first, 'it("one", fn)\nit("two", fn)']]))
+    const getGitDiffAsync = sinon.stub()
+    const names = ['one.js', 'copy.js', 'missing.js', 'new.js']
+    getGitDiffAsync.onFirstCall().resolves(names.join('\n'))
+    getGitDiffAsync.onSecondCall().resolves(names.map((name, index) => [
+      `diff --git a/${name} b/${name}`,
+      `index ${[first, first, missing, '0'.repeat(40)][index]}..${'f'.repeat(40)} 100644`,
+      name === 'new.js' ? '@@ -0,0 +1 @@' : '@@ -1 +1 @@\n@@ -2 +2 @@',
+    ].join('\n')).join('\n'))
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': { getGitDiffAsync, getGitBlobsAsync },
+      '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
+    })
+    const files = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': 'b'.repeat(40) },
+      gitRoot: '/repo',
+      testFramework: 'jest',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    sinon.assert.calledOnceWithExactly(getGitBlobsAsync, [first, missing], '/repo')
+    assert.deepStrictEqual(files, { 'one.js': [1, 2], 'copy.js': [1, 2], 'missing.js': [0], 'new.js': [1] })
+  })
+
+  it('retains file-wide eligibility for replacements when the original source batch fails', async () => {
+    const getGitDiffAsync = sinon.stub()
+    getGitDiffAsync.onFirstCall().resolves('test.js\n')
+    getGitDiffAsync.onSecondCall().resolves(
+      `diff --git a/test.js b/test.js\nindex ${'e'.repeat(40)}..${'f'.repeat(40)} 100644\n@@ -1 +1 @@\n`
+    )
+    const getGitBlobsAsync = sinon.stub().rejects(new Error('output too large'))
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': { getGitDiffAsync, getGitBlobsAsync },
+      '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
+    })
+    const files = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': 'b'.repeat(40) },
+      gitRoot: '/repo',
+      testFramework: 'mocha',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    sinon.assert.calledOnce(getGitBlobsAsync)
+    assert.deepStrictEqual(files, { 'test.js': [0] })
+  })
+
   it('uses two-stage diffs for line-level frameworks and scopes stage 2 to candidateFiles', async () => {
+    const getGitBlobsAsync = sinon.stub()
     const getGitDiffAsyncStub = sinon.stub()
     getGitDiffAsyncStub.onCall(0).resolves('src/unrelated.js\nfeatures/login.feature\nsteps/login.js\n')
     getGitDiffAsyncStub.onCall(1).resolves(
@@ -2544,6 +2603,7 @@ describe('getModifiedFilesForCheckout', () => {
     )
     const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
       './git': {
+        getGitBlobsAsync,
         getGitDiffAsync: getGitDiffAsyncStub,
       },
       '../../ci-visibility/requests/fs-cache': {
@@ -2563,6 +2623,7 @@ describe('getModifiedFilesForCheckout', () => {
     })
 
     assert.deepStrictEqual(modifiedFiles, { 'features/login.feature': [5, 6] })
+    sinon.assert.notCalled(getGitBlobsAsync)
     sinon.assert.calledTwice(getGitDiffAsyncStub)
     sinon.assert.calledWithMatch(getGitDiffAsyncStub.secondCall, 'b'.repeat(40), undefined, '/repo', {
       paths: ['features/login.feature'],
