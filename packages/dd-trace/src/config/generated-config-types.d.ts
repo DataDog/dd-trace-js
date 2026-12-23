@@ -427,6 +427,7 @@ export interface GeneratedConfig {
   dogstatsd: {
     DD_DOGSTATSD_HOST: string;
     DD_DOGSTATSD_PORT: number;
+    DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS: number;
   };
   dynamicInstrumentation: {
     DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS: number;
@@ -1032,6 +1033,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_DISABLED_INSTRUMENTATIONS: string;
   DD_TRACE_DISABLED_PLUGINS: string | undefined;
   DD_TRACE_DNS_ENABLED: boolean;
+  DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS: number;
   DD_TRACE_DYNAMODB_TABLE_PRIMARY_KEYS: string | undefined;
   DD_TRACE_ELASTIC_ELASTICSEARCH_ENABLED: boolean;
   DD_TRACE_ELASTIC_TRANSPORT_ENABLED: boolean;
