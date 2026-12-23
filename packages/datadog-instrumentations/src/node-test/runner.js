@@ -7,7 +7,8 @@ const { getTestAnnotations } = require('../../../dd-trace/src/ci-visibility/test
 const log = require('../../../dd-trace/src/log')
 const { DYNAMIC_NAME_RE, logAttemptToFixTestExecution } = require('../../../dd-trace/src/plugins/util/test')
 const {
-  getAssertionCounts,
+  getSnapshotName,
+  getSnapshotNumber,
   getTestError,
   getTestName,
   getTestStatus,
@@ -16,13 +17,14 @@ const {
   isFileTest,
   isFilteredTest,
   isHook,
+  isSharingSnapshots,
   isSuite,
   isSupportedTest,
   noop,
   releaseSubtestReports,
   replaceFunction,
   resetTest,
-  restoreAssertionCounts,
+  restoreSnapshots,
   settleAttempt,
   suppressFailure,
   takeInitialSnapshot,
@@ -88,15 +90,9 @@ function getAncestorExecution (test) {
 /**
  * @param {NodeTest} test
  */
-function isAttemptToFix (test) {
-  return Boolean(executions.get(test)?.isAttemptToFix)
-}
-
-/**
- * @param {NodeTest} test
- */
 function mustFailRun (test) {
-  return Boolean(executions.get(test)?.mustFail) || isAttemptToFix(test)
+  const execution = executions.get(test)
+  return Boolean(execution?.mustFail || execution?.isAttemptToFix)
 }
 
 /**
@@ -135,6 +131,12 @@ class TestExecution {
   #ctx
   #isDone = false
   #isRetryPrevented = false
+  /** Whether a subtest that attempts to fix failed in any attempt, which nothing can make up for. */
+  #hasUnfixedSubtest = false
+  /** @type {object} */
+  #assignedProperties
+  /** @type {number|undefined} */
+  #initialSnapshotNumber
   /** @type {Array<(isLastAncestorAttempt: boolean) => void>} */
   #heldReports = []
   /**
@@ -161,10 +163,11 @@ class TestExecution {
     this.#annotations = getTestAnnotations(test.fn)
 
     const { mustFail, noAutoRetry } = this.#annotations
-    const properties = configuration.managedTests?.[this.testName]?.properties
-    this.isAttemptToFix = Boolean(properties?.attempt_to_fix) && !noAutoRetry
-    this.isDisabled = Boolean(properties?.disabled) && !mustFail
-    this.isQuarantined = Boolean(properties?.quarantined) && !mustFail
+    const properties = configuration.managedTests?.[this.testName]?.properties ?? {}
+    this.#assignedProperties = properties
+    this.isAttemptToFix = Boolean(properties.attempt_to_fix) && !noAutoRetry
+    this.isDisabled = Boolean(properties.disabled) && !mustFail
+    this.isQuarantined = Boolean(properties.quarantined) && !mustFail
 
     this.#isNew = configuration.knownTests !== undefined && !configuration.knownTests.includes(this.testName)
     this.#isModified = Boolean(configuration.isModified)
@@ -239,7 +242,7 @@ class TestExecution {
 
     this.#replaceTestFunction()
     const initialSnapshot = takeInitialSnapshot(test)
-    const assertionCounts = getAssertionCounts(test)
+    this.#initialSnapshotNumber = getSnapshotNumber(test)
     const canChangeOutcome = this.#retryCount > 0 || this.isQuarantined
     if (canChangeOutcome) holdSubtestReports(test)
     if (this.isAttemptToFix) {
@@ -260,8 +263,8 @@ class TestExecution {
       if (this.#isDone) return
       if (!willRetry) break
 
+      restoreSnapshots(test, this.#getInitialSnapshotNumbers(test))
       resetTest(test, initialSnapshot)
-      restoreAssertionCounts(test, assertionCounts)
       // `run` counts the test again.
       test.parent.activeSubtests--
     }
@@ -269,6 +272,21 @@ class TestExecution {
     this.#applyOutcome()
     releaseSubtestReports(test)
     this.#settle([])
+  }
+
+  /**
+   * @param {NodeTest} test
+   * @param {Map<string, number|undefined>} [numbers]
+   */
+  #getInitialSnapshotNumbers (test, numbers = new Map()) {
+    const execution = executions.get(test)
+    if (execution) {
+      const name = getSnapshotName(test)
+      // The first of the tests with the same name has the lowest number.
+      if (!numbers.has(name)) numbers.set(name, execution.#initialSnapshotNumber)
+    }
+    for (const subtest of test.subtests) this.#getInitialSnapshotNumbers(subtest, numbers)
+    return numbers
   }
 
   async #runAttempt () {
@@ -341,15 +359,14 @@ class TestExecution {
     return {
       testName: this.testName,
       testSuiteAbsolutePath: configuration.testSuiteAbsolutePath,
+      testSourceFile: this.#test.loc?.file,
       testStartLine: this.#test.loc?.line,
       suiteStore: currentStore,
       annotations: this.#annotations,
       isNew: this.#isNew,
       isModified: this.#isModified,
       hasDynamicName: this.#hasDynamicName,
-      isAttemptToFix: this.isAttemptToFix,
-      isDisabled: this.isDisabled,
-      isQuarantined: this.isQuarantined,
+      assignedProperties: this.#assignedProperties,
     }
   }
 
@@ -422,7 +439,8 @@ class TestExecution {
    */
   #shouldRetry (status) {
     if (!this.#needsRetry(status)) return false
-    this.#isRetryPrevented = hasUnretryableSubtest(this.#test)
+    // Repeating the snapshot assertions would change the numbers of the other test.
+    this.#isRetryPrevented = hasUnretryableSubtest(this.#test) || isSharingSnapshots(this.#test)
     return !this.#isRetryPrevented
   }
 
@@ -431,7 +449,8 @@ class TestExecution {
    */
   #needsRetry (status) {
     // Nothing can run once an ancestor is cancelled.
-    if (status === 'skip' || this.#attempt > this.#retryCount || this.#test.outerSignal?.aborted) return false
+    if (this.#hasUnfixedSubtest || status === 'skip' || this.#attempt > this.#retryCount ||
+      this.#test.outerSignal?.aborted) return false
     switch (this.#retryKind) {
       case 'atf': return status === 'pass'
       case 'efd': return true
@@ -446,6 +465,7 @@ class TestExecution {
    */
   #finish ({ status, isLastAttempt }) {
     this.#statuses.push(status)
+    if (this.isAttemptToFix && status === 'fail') this.#ancestor?.#onUnfixedSubtest()
 
     const ctx = this.#ctx
     const statuses = [...this.#statuses]
@@ -493,6 +513,11 @@ class TestExecution {
     return promises
   }
 
+  #onUnfixedSubtest () {
+    this.#hasUnfixedSubtest = true
+    this.#ancestor?.#onUnfixedSubtest()
+  }
+
   get isDone () {
     return this.#isDone
   }
@@ -523,7 +548,7 @@ class TestExecution {
    * @returns {Array<'pass'|'fail'|'skip'>}
    */
   #recordOutcome () {
-    const hasPassed = !this.isAttemptToFix && this.#statuses.includes('pass')
+    const hasPassed = !this.isAttemptToFix && !this.#hasUnfixedSubtest && this.#statuses.includes('pass')
     const outcome = hasPassed ? 'pass' : /** @type {'pass'|'fail'|'skip'} */ (this.#statuses.at(-1))
     if (!this.#ancestor?.isProvisional) return [outcome]
 
@@ -559,6 +584,7 @@ class TestExecution {
   #getFinalStatus (status, outcomes) {
     if (status === 'skip') return 'skip'
     if (!this.isAttemptToFix && (this.isQuarantined || this.isDisabled)) return 'skip'
+    if (this.#hasUnfixedSubtest) return 'fail'
     if (this.#hasToPassAlways ? !outcomes.includes('fail') : outcomes.includes('pass')) return 'pass'
     return !this.isAttemptToFix && this.suppressesFailures ? 'skip' : 'fail'
   }
@@ -577,7 +603,7 @@ class TestExecution {
 
   /** One attempt that passes is enough. */
   get #hasPassedEarlyFlakeDetection () {
-    return this.#retryKind === 'efd' && this.#statuses.includes('pass')
+    return this.#retryKind === 'efd' && !this.#hasUnfixedSubtest && this.#statuses.includes('pass')
   }
 
   /**
@@ -604,15 +630,10 @@ class TestExecution {
     if (test.passed || test.skipped) return
 
     if (this.#hasPassedEarlyFlakeDetection) {
+      test.passed = true
+      test.error = null
       // The failures of its subtests would make the test fail again.
-      let hasUnfixedSubtest = false
-      for (const subtest of test.subtests) {
-        if (suppressFailure(subtest, isAttemptToFix)) hasUnfixedSubtest = true
-      }
-      if (!hasUnfixedSubtest) {
-        test.passed = true
-        test.error = null
-      }
+      for (const subtest of test.subtests) suppressFailure(subtest)
       return
     }
     if (this.#isFailureSuppressed) suppressFailure(test, mustFailRun)

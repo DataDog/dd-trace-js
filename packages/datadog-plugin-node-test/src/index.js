@@ -1,5 +1,7 @@
 'use strict'
 
+const path = require('node:path')
+
 const { storage } = require('../../datadog-core')
 const {
   TELEMETRY_CODE_COVERAGE_EMPTY,
@@ -204,20 +206,36 @@ class NodeTestPlugin extends CiPlugin {
   }
 
   /**
+   * A test can be declared in a file other than the one that `node --test` runs.
+   *
+   * @param {{ testSourceFile?: string, testStartLine?: number, testSuiteAbsolutePath: string }} testInfo
+   * @param {string} testSuite
+   */
+  #getSourceTags ({ testSourceFile, testStartLine, testSuiteAbsolutePath }, testSuite) {
+    let sourceFile = testSuite
+    if (testSourceFile && testSourceFile !== testSuiteAbsolutePath) {
+      sourceFile = getTestSuitePath(testSourceFile, this.repositoryRoot)
+      if (path.isAbsolute(sourceFile) || /(^\.\.|(^|\/)node_modules)(\/|$)/.test(sourceFile)) {
+        return { [TEST_SOURCE_FILE]: testSuite, [TEST_SOURCE_START]: 1 }
+      }
+    }
+    return { [TEST_SOURCE_FILE]: sourceFile, [TEST_SOURCE_START]: testStartLine || 1 }
+  }
+
+  /**
    * @param {object} testInfo
    */
   #getTestTags (testInfo) {
     const testSuite = getTestSuitePath(testInfo.testSuiteAbsolutePath, this.repositoryRoot)
-    const tags = {
-      [TEST_SOURCE_FILE]: testSuite,
-      [TEST_SOURCE_START]: testInfo.testStartLine || 1,
-    }
+    const tags = this.#getSourceTags(testInfo, testSuite)
     if (testInfo.isNew) tags[TEST_IS_NEW] = 'true'
     if (testInfo.isModified) tags[TEST_IS_MODIFIED] = 'true'
     if (testInfo.hasDynamicName) tags[TEST_HAS_DYNAMIC_NAME] = 'true'
-    if (testInfo.isAttemptToFix) tags[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX] = 'true'
-    if (testInfo.isDisabled) tags[TEST_MANAGEMENT_IS_DISABLED] = 'true'
-    if (testInfo.isQuarantined) tags[TEST_MANAGEMENT_IS_QUARANTINED] = 'true'
+    // These are what the backend assigned, even if the annotations of the test prevent it.
+    const { assignedProperties } = testInfo
+    if (assignedProperties?.attempt_to_fix) tags[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX] = 'true'
+    if (assignedProperties?.disabled) tags[TEST_MANAGEMENT_IS_DISABLED] = 'true'
+    if (assignedProperties?.quarantined) tags[TEST_MANAGEMENT_IS_QUARANTINED] = 'true'
     if (testInfo.annotations.mustFail) tags[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION] = 'true'
     if (testInfo.annotations.noAutoRetry) tags[TEST_MANAGEMENT_NO_AUTO_RETRY] = 'true'
     return { testSuite, tags }

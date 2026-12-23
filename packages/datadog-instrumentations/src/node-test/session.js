@@ -15,6 +15,7 @@ const {
   TEST_FINAL_STATUS,
   TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED,
   TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX,
+  TEST_MANAGEMENT_NO_AUTO_RETRY,
   TEST_NAME,
   TEST_STATUS,
   collectTestOptimizationSummariesFromTraces,
@@ -49,6 +50,8 @@ const workerReportLogsCh = channel('ci:node-test:worker-report:logs')
 const workerReportTelemetryCh = channel('ci:node-test:worker-report:telemetry')
 // Node.js publishes it for every `import()`, which is also how it loads test files into its own process.
 const moduleImportCh = channel('tracing:module.import:start')
+
+const { beforeExitHandlers } = globalThis[Symbol.for('dd-trace')] ?? {}
 
 const SKIPPED_BY_TIA_MESSAGE = 'Skipped by Datadog Test Impact Analysis'
 
@@ -369,6 +372,7 @@ class Session {
         if (meta?.[TEST_STATUS] !== 'skip') suite.hasExecutedTests = true
         if (meta?.[TEST_STATUS] === 'fail') suite.hasFailedTests = true
         if (meta?.[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX] === 'true' && meta[TEST_FINAL_STATUS] === 'pass' &&
+          meta[TEST_MANAGEMENT_NO_AUTO_RETRY] !== 'true' &&
           meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED] === undefined) {
           incompleteAttemptsToFix.push(meta[TEST_NAME])
         }
@@ -442,8 +446,8 @@ class Session {
 
   logSummary () {
     const extraSections = this.#numIncompleteAttemptsToFix > 0
-      ? [`Attempt to fix incomplete: ${this.#numIncompleteAttemptsToFix} test(s) passed but could not be repeated, ` +
-          'because they have subtests that can not be retried.']
+      ? [`Attempt to fix incomplete: ${this.#numIncompleteAttemptsToFix} test(s) passed but could not be repeated ` +
+          'as many times as needed.']
       : []
     logTestOptimizationSummary({
       extraSections,
@@ -483,34 +487,36 @@ class SessionHost {
   /** @type {NodeTest|undefined} */
   #activeRoot
   /**
-   * The files that were imported, starting with the oldest.
+   * The last file that the test runner imported.
    *
-   * @type {Set<string>}
+   * @type {string|undefined}
    */
-  #importedFiles = new Set()
+  #loadedFile
+  #isExiting = false
+  /** @type {Promise<void>|undefined} */
+  #coverageReportUploaded
 
   constructor () {
     moduleImportCh.subscribe(message => this.#onImport(message))
+    beforeExitHandlers?.add(() => { this.#isExiting = true })
   }
 
   /**
-   * @param {{ url: string|URL }} message
+   * @param {{ url: string|URL, parentURL?: string }} message
    */
-  #onImport ({ url }) {
+  #onImport ({ url, parentURL }) {
     const href = String(url)
-    if (!href.startsWith('file:')) return
+    // The parent is a directory, or nothing, unless it is a file that imports another one.
+    if (!href.startsWith('file:') || (parentURL && !parentURL.endsWith('/'))) return
     try {
-      const filename = fileURLToPath(href)
-      this.#importedFiles.delete(filename)
-      this.#importedFiles.add(filename)
+      this.#loadedFile = fileURLToPath(href)
     } catch {
       // It is up to Node.js to reject it.
     }
   }
 
   /**
-   * Node.js resolves `entryFile` from the directory of this process, even if `run` loads the file from another one. The
-   * same run can have both files, so the one that declares the test is the last one that was imported.
+   * Node.js resolves `entryFile` from the directory of this process, even if `run` loads the file from another one.
    *
    * @param {NodeTest} test
    */
@@ -520,11 +526,7 @@ class SessionHost {
     if (!entryFile || !cwd || cwd === process.cwd()) return
 
     const otherFile = path.resolve(cwd, path.relative(process.cwd(), entryFile))
-    let loadedFile = entryFile
-    for (const file of this.#importedFiles) {
-      if (file === entryFile || file === otherFile) loadedFile = file
-    }
-    loadedFiles.set(test, loadedFile)
+    if (this.#loadedFile === otherFile) loadedFiles.set(test, otherFile)
   }
 
   /**
@@ -609,17 +611,20 @@ class SessionHost {
    * @param {NodeTest} root
    */
   #uploadCoverageReportOnExit (root) {
-    /** @type {Promise<void>|undefined} */
-    let uploaded
-    const upload = () => {
-      uploaded ??= getChannelPromise(coverageReportCh, { rootDir: realpath(process.cwd()) })
-      return uploaded
+    delayForcedExit(root, this.#uploadCoverageReport)
+    if (beforeExitHandlers && !this.#isExiting) {
+      beforeExitHandlers.add(this.#uploadCoverageReport)
+      return
     }
-    delayForcedExit(root, upload)
     // Without `--test` Node.js finishes the tests in `beforeExit`, when `beforeExitHandlers` have already run.
-    process.once('beforeExit', upload)
+    process.once('beforeExit', this.#uploadCoverageReport)
     // Node.js only emits it again if there was something else to do.
     realSetImmediate(noop)
+  }
+
+  #uploadCoverageReport = () => {
+    this.#coverageReportUploaded ??= getChannelPromise(coverageReportCh, { rootDir: realpath(process.cwd()) })
+    return this.#coverageReportUploaded
   }
 }
 

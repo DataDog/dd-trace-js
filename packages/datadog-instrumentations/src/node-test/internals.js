@@ -107,7 +107,9 @@ const noop = () => {}
  * @property {() => boolean} isClearToSend
  * @property {() => object} [getCtx]
  *
- * @typedef {{ cache?: Map<string, { nameCounts?: Map<string, number> }> }} SnapshotManager
+ * @typedef {{ nameCounts?: Map<string, number>, snapshots?: Record<string, string> }} SnapshotFile
+ *
+ * @typedef {{ cache?: Map<string, SnapshotFile>, updateSnapshots?: boolean }} SnapshotManager
  *
  * @typedef {Record<string, unknown>} AttemptSnapshot
  */
@@ -237,46 +239,85 @@ function takeInitialSnapshot (test) {
 }
 
 /**
- * Node.js numbers the snapshot assertions of every test, so an attempt that does not start from the same numbers looks
- * for snapshots that do not exist.
+ * @param {NodeTest} test
+ */
+function getSnapshotFile (test) {
+  return test.root.harness?.snapshotManager?.cache?.get(/** @type {string} */ (test.entryFile))
+}
+
+/**
+ * Returns the name that identifies the snapshots of a test.
  *
  * @param {NodeTest} test
- * @returns {Map<string, number>} The numbers for the test and for its subtests.
  */
-function getAssertionCounts (test) {
-  const counts = new Map()
-  let fullName = test.name
+function getSnapshotName (test) {
+  let { name } = test
   for (let ancestor = test.parent; ancestor && ancestor.parent !== null; ancestor = ancestor.parent) {
-    fullName = `${ancestor.name} > ${fullName}`
+    name = `${ancestor.name} > ${name}`
   }
-  getNameCounts(test)?.forEach((count, name) => {
-    if (name === fullName || name.startsWith(`${fullName} > `)) counts.set(name, count)
-  })
-  return counts
+  return name
 }
 
 /**
+ * Returns the number that Node.js gives to the next snapshot assertion of a test.
+ *
  * @param {NodeTest} test
  */
-function getNameCounts (test) {
-  return test.root.harness?.snapshotManager?.cache?.get(/** @type {string} */ (test.entryFile))?.nameCounts
+function getSnapshotNumber (test) {
+  return getSnapshotFile(test)?.nameCounts?.get(getSnapshotName(test))
 }
 
 /**
+ * Removes the traces that an attempt left in the snapshots. Otherwise the next one would look for snapshots that do not
+ * exist, or a new snapshot file would have the ones of the attempts that were discarded.
+ *
  * @param {NodeTest} test
- * @param {Map<string, number>} initialCounts
+ * @param {Map<string, number|undefined>} initialNumbers By snapshot name.
  */
-function restoreAssertionCounts (test, initialCounts) {
-  const nameCounts = getNameCounts(test)
+function restoreSnapshots (test, initialNumbers) {
+  const snapshotFile = getSnapshotFile(test)
+  const nameCounts = snapshotFile?.nameCounts
   if (!nameCounts) return
-  for (const name of getAssertionCounts(test).keys()) {
-    const count = initialCounts.get(name)
-    if (count === undefined) {
+
+  for (const [name, initialNumber] of initialNumbers) {
+    if (test.root.harness?.snapshotManager?.updateSnapshots && snapshotFile.snapshots) {
+      const end = nameCounts.get(name) ?? 1
+      for (let number = initialNumber ?? 1; number < end; number++) {
+        delete snapshotFile.snapshots[escapeSnapshotKey(`${name} ${number}`)]
+      }
+    }
+    if (initialNumber === undefined) {
       nameCounts.delete(name)
     } else {
-      nameCounts.set(name, count)
+      nameCounts.set(name, initialNumber)
     }
   }
+}
+
+/**
+ * Escapes a key like Node.js does before it writes it.
+ *
+ * @param {string} key
+ */
+function escapeSnapshotKey (key) {
+  return JSON.stringify(key).slice(1, -1).replaceAll('`', '\\`').replaceAll('${', '\\${')
+}
+
+/**
+ * Whether a test that is running takes its snapshot numbers from the same place, because it has the same name.
+ *
+ * @param {NodeTest} test
+ */
+function isSharingSnapshots (test) {
+  if (!getSnapshotFile(test)) return false
+  for (let current = test; current.parent; current = current.parent) {
+    const { name, parent } = current
+    const isShared = parent.subtests.some(other => {
+      return other !== current && other.name === name && other.startTime !== null && other.endTime === null
+    })
+    if (isShared) return true
+  }
+  return false
 }
 
 /**
@@ -399,8 +440,13 @@ function delayForcedExit (root, finish) {
    * @param {...(number|string|undefined)} args
    */
   function delayedExit (...args) {
-    const isForcedExit = getCallSites(delayedExit)[0]?.getFileName()?.startsWith(TEST_RUNNER_PREFIX)
     if (process.exit === delayedExit) process.exit = exit
+    let isForcedExit = false
+    try {
+      isForcedExit = Boolean(getCallSites(delayedExit)[0]?.getFileName()?.startsWith(TEST_RUNNER_PREFIX))
+    } catch {
+      // The application can make the properties of `Error` that this needs read-only.
+    }
     if (!isForcedExit) return exit.apply(process, args)
     finish().finally(() => exit.apply(process, args))
   }
@@ -458,7 +504,8 @@ function replaceFunction (original, replacement) {
 module.exports = {
   dateNow,
   delayForcedExit,
-  getAssertionCounts,
+  getSnapshotName,
+  getSnapshotNumber,
   getTestError,
   getTestName,
   getTestStatus,
@@ -468,6 +515,7 @@ module.exports = {
   isFileTest,
   isFilteredTest,
   isHook,
+  isSharingSnapshots,
   isSuite,
   isSupportedPrototype,
   isSupportedTest,
@@ -476,7 +524,7 @@ module.exports = {
   releaseSubtestReports,
   replaceFunction,
   resetTest,
-  restoreAssertionCounts,
+  restoreSnapshots,
   settleAttempt,
   suppressFailure,
   takeInitialSnapshot,

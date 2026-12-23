@@ -227,6 +227,14 @@ describe(`node:test ${process.version}`, function () {
       assert.deepEqual(tagValues(named('adds in esm'), 'test.status'), ['pass'])
     })
 
+    it('reports where a helper declares a test', async () => {
+      const { tests } = await runFiles(['declared-by-helper.js'])
+
+      assert.deepEqual(tagValues(tests, 'test.suite'), [fixture('declared-by-helper.js')])
+      assert.deepEqual(tagValues(tests, 'test.source.file'), [fixture('lib/declare.js')])
+      assert.equal(tests[0].metrics['test.source.start'], 6)
+    })
+
     it('reports files that can not be loaded', async () => {
       const { exitCode, suites, sessions, tests } = await runFiles(['load-error.js'])
 
@@ -364,6 +372,15 @@ describe(`node:test ${process.version}`, function () {
       assert.deepEqual(tagValues(named('declared by a helper'), 'test.suite'), [fixture(name)])
     })
 
+    isolationIt('reports files that import another one with the same name', async () => {
+      const name = 'imports-same-name.mjs'
+      fs.writeFileSync(path.join(cwd, name), '')
+      const { exitCode, named } = await run([fixture('programmatic-cwd.js'), 'none', name])
+
+      assert.equal(exitCode, 0)
+      assert.deepEqual(tagValues(named('imports a file with the same name'), 'test.suite'), [fixture(name)])
+    })
+
     isolationIt('reports several run() in the same process', async () => {
       const { exitCode, sessions, suites } = await run([fixture('programmatic-sequential.js')])
 
@@ -390,6 +407,13 @@ describe(`node:test ${process.version}`, function () {
       assert.equal(exitCode, 0)
       assert.equal(sessions.length, 1)
       assert.deepEqual(tagValues(named('leaves a handle open'), 'test.status'), ['pass'])
+    })
+
+    isolationIt('does not fail a forced exit when the tests change Error', async () => {
+      const { exitCode, sessions } = await run(['--test-force-exit', fixture('frozen-error.js')])
+
+      assert.equal(exitCode, 0)
+      assert.deepEqual(tagValues(sessions, 'test.status'), ['pass'])
     })
 
     isolationIt('sends everything before a forced exit', async () => {
@@ -489,6 +513,28 @@ describe(`node:test ${process.version}`, function () {
       assert.equal(exitCode, 0)
       assert.deepEqual(tagValues(named('parent'), 'error.message'), ['flaky', 'flaky', undefined])
       assert.deepEqual(tagValues(named('parent subtest'), 'test.status'), ['pass', 'pass', 'pass'])
+    })
+
+    snapshotIt('does not write the snapshots of discarded attempts', async () => {
+      const file = fixture('discarded-snapshot.js')
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { exitCode } = await run(['--test-update-snapshots', file])
+
+      assert.equal(exitCode, 0)
+      const snapshots = fs.readFileSync(path.join(cwd, `${file}.snapshot`), 'utf8')
+      assert.match(snapshots, /kept/)
+      assert.doesNotMatch(snapshots, /discarded/)
+    })
+
+    snapshotIt('does not change the snapshots of another test with the same name', async () => {
+      const file = fixture('shared-snapshots.js')
+      const { exitCode: updateExitCode } = await run(['--test-update-snapshots', file])
+      assert.equal(updateExitCode, 0)
+
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { named } = await run([file], { env: { IS_FLAKY: '1' } })
+
+      assert.deepEqual(tagValues(named('concurrent same name'), 'error.message'), ['flaky', undefined])
     })
 
     it('does not mix subtests with the same name', async () => {
@@ -767,6 +813,27 @@ describe(`node:test ${process.version}`, function () {
       assert.deepEqual(tagValues(named('quarantined parent is not fixed'), 'test.final_status'), ['fail'])
     })
 
+    it('fails the run when a subtest of a new test is not fixed in any attempt', async () => {
+      receiver.setSettings({
+        known_tests_enabled: true,
+        early_flake_detection: { enabled: true, slow_test_retries: { '5s': 2 }, faulty_session_threshold: 100 },
+        test_management: { enabled: true, attempt_to_fix_retries: 1 },
+      })
+      const file = 'unfixed-subtest-of-new-test.js'
+      const names = ['fails in attempt 1', 'fails in attempt 2']
+      receiver.setKnownTests({ 'node-test': { [fixture(file)]: names.map(name => `${name} subtest`) } })
+      manageTests(file, Object.fromEntries(names.map(name => [`${name} subtest`, { attempt_to_fix: true }])))
+      const { exitCode, output, named } = await runFiles([file], { flags: ['--test-reporter=tap'] })
+
+      assert.equal(exitCode, 1)
+      for (const [index, name] of names.entries()) {
+        assert.equal(named(name).length, index + 1)
+        assert.equal(named(name).at(-1).meta['test.final_status'], 'fail')
+        assert.equal(named(`${name} subtest`).at(-1).meta['test.final_status'], 'fail')
+        assert.match(output, new RegExp(`^ *not ok \\d+ - ${name}$`, 'm'))
+      }
+    })
+
     it('fails the run without the remote setting', async () => {
       receiver.setSettings({ test_management: { enabled: false } })
       manageTests('management.js', { quarantined: { quarantined: true } })
@@ -782,12 +849,17 @@ describe(`node:test ${process.version}`, function () {
         flaky_test_retries_count: 2,
         test_management: { enabled: true },
       })
-      manageTests('annotations.js', { 'must fail': { quarantined: true } })
+      manageTests('annotations.js', {
+        'must fail': { quarantined: true },
+        'no auto retry': { attempt_to_fix: true },
+      })
       const { exitCode, named } = await runFiles(['annotations.js'])
 
       assert.equal(exitCode, 1)
       assert.equal(named('must fail').at(-1).meta['test.final_status'], 'fail')
+      assert.equal(named('must fail').at(-1).meta['test.test_management.is_quarantined'], 'true')
       assert.equal(named('no auto retry').length, 1)
+      assert.equal(named('no auto retry')[0].meta['test.test_management.is_attempt_to_fix'], 'true')
     })
   })
 
