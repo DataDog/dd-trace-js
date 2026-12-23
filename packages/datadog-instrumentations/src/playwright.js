@@ -1306,7 +1306,8 @@ function finishTestSuiteIfDone (testSuiteAbsolutePath, projects) {
   }
 
   const skippedTests = remainingTestsByFile[testSuiteAbsolutePath]
-    .filter(test => test.expectedStatus === 'skipped' && !reportedTestExecutions.has(test))
+    .filter(test => test.expectedStatus === 'skipped' && !reportedTestExecutions.has(test) &&
+      !shouldSkipEfdRetryTest(test))
 
   for (const test of skippedTests) {
     const browserName = getBrowserNameFromProjects(projects, test)
@@ -3533,6 +3534,8 @@ addHook({
 function generateSummaryWrapper (generateSummary) {
   return function (...args) {
     for (const test of this.suite.allTests()) {
+      // Fail-fast can leave surplus clones in the suite without ever reaching the worker budget guard.
+      if (shouldSkipEfdRetryTest(test)) continue
       // https://github.com/microsoft/playwright/blob/bf92ffecff6f30a292b53430dbaee0207e0c61ad/packages/playwright/src/reporters/base.ts#L279
       const shouldReportAsSkipped = test.outcome() === 'skipped' &&
         (disabledTestIds.has(test.id) || !test.results.length || test.expectedStatus !== 'skipped')

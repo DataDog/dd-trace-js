@@ -359,6 +359,38 @@ versions.forEach((version) => {
       }
 
       context('test is not new', () => {
+        it('does not report out-of-budget EFD clones when fail-fast stops dispatch', async (receiver, run) => {
+          receiver.setKnownTests(DEFAULT_IMPACTED_KNOWN_TESTS)
+          receiver.setSettings({
+            impacted_tests_enabled: true,
+            known_tests_enabled: true,
+            // Plan two rounds at discovery, but the original failure earns none.
+            early_flake_detection: { enabled: true, slow_test_retries: { '5s': 0, '5m': 2 } },
+          })
+          const proc = run('./node_modules/.bin/playwright test -c playwright.config.js --workers=1 --max-failures=1', {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              TEST_DIR: path.dirname(IMPACTED_SOURCE),
+              PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+              GITHUB_BASE_REF: '',
+            },
+          })
+          const events = receiver.gatherPayloadsUntilChildExit(proc, ({ url }) => url.endsWith('/api/v2/citestcycle'),
+            payloads => {
+              const attempts = payloads.flatMap(({ payload }) => payload.events)
+                .filter(event => event.type === 'test' && event.content.meta[TEST_NAME] === CHANGED_TEST)
+                .map(event => event.content.meta)
+              assert.strictEqual(attempts.length, 1)
+              assert.strictEqual(attempts[0][TEST_STATUS], 'fail')
+              assert.strictEqual(attempts[0][TEST_FINAL_STATUS], 'fail')
+              assert.strictEqual(attempts[0][TEST_EARLY_FLAKE_ABORT_REASON], 'slow')
+              assert.strictEqual(attempts[0][TEST_IS_RETRY], undefined)
+            })
+          const [[exitCode]] = await Promise.all([once(proc, 'exit'), events])
+          assert.strictEqual(exitCode, 1)
+        })
+
         it('should be detected as impacted', async (receiver) => {
           receiver.setKnownTests(DEFAULT_IMPACTED_KNOWN_TESTS)
           receiver.setSettings({ impacted_tests_enabled: true })
