@@ -43,6 +43,9 @@ const MATCH_CASES = [
   { pattern: '*stuff', subject: 'lots of stuff' },
   { pattern: 'test.?', subject: 'test.1' },
   { pattern: '*a*a*a*a*a*a', subject: 'aaaaaaaarrrrrrraaaraaarararaarararaarararaaa' },
+  { pattern: 'true', subject: true },
+  { pattern: 'TRUE', subject: true },
+  { pattern: 'fals?', subject: false },
 ]
 
 const NONMATCH_CASES = [
@@ -50,6 +53,8 @@ const NONMATCH_CASES = [
   { pattern: 'test.?', subject: 'test.abc' },
   { pattern: '*stuff', subject: 'stuff to think about' },
   { pattern: 'test?test', subject: 'test123test' },
+  { pattern: 'true', subject: false },
+  { pattern: 'false', subject: true },
 ]
 
 describe('util', () => {
