@@ -20,7 +20,7 @@ const {
 } = require('../../../dd-trace/src/plugins/util/test')
 const { fetchConfiguration, getDefaultConfiguration, getSuiteConfiguration, realpath } = require('./configuration')
 const { startFileProcess } = require('./file-process')
-const { getTestError, isFileTest, noop, replaceFunction } = require('./internals')
+const { getTestError, holdReporterEnd, isFileTest, noop, replaceFunction } = require('./internals')
 
 const sessionStartCh = channel('ci:node-test:session:start')
 const sessionFinishCh = channel('ci:node-test:session:finish')
@@ -28,6 +28,7 @@ const testSuiteStartCh = channel('ci:node-test:test-suite:start')
 const testSuiteFinishCh = channel('ci:node-test:test-suite:finish')
 const testSuiteCoverageCh = channel('ci:node-test:test-suite:coverage')
 const coverageReportCh = channel('ci:node-test:coverage-report')
+const logSubmissionFlushCh = channel('ci:log-submission:flush')
 const workerReportTraceCh = channel('ci:node-test:worker-report:trace')
 const workerReportLogsCh = channel('ci:node-test:worker-report:logs')
 const workerReportTelemetryCh = channel('ci:node-test:worker-report:telemetry')
@@ -435,8 +436,6 @@ class SessionHost {
   }
 
   /**
-   * Node.js finishes once the reporters do, so holding them is what gives the session time to be sent.
-   *
    * @param {NodeTest} root
    * @param {() => void} postRun
    */
@@ -445,26 +444,24 @@ class SessionHost {
     if (!session) return postRun()
 
     const { reporter } = root
-    const { end } = reporter
-    let hasEnded = false
     const onCoverage = ({ summary }) => session.setCoveredLines(summary?.totals?.coveredLinePercent)
-
-    reporter.end = () => { hasEnded = true }
+    /** @type {(() => void)|undefined} */
+    let endReporter
     reporter.once('test:coverage', onCoverage)
     try {
-      postRun()
+      endReporter = holdReporterEnd(root, postRun)
     } finally {
-      delete reporter.end
       reporter.off('test:coverage', onCoverage)
     }
-    if (!hasEnded) return
+    if (!endReporter) return
 
-    session.finish().catch(error => {
+    const sessionFinished = session.finish().catch(error => {
       log.error('Could not finish the node:test session', error)
-    }).then(() => {
+    })
+    Promise.all([sessionFinished, getChannelPromise(logSubmissionFlushCh)]).then(() => {
       this.#activeRoot = undefined
       this.#uploadCoverageReportOnExit()
-      end.call(reporter)
+      endReporter()
       session.logSummary()
     })
   }

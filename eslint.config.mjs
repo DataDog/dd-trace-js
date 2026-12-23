@@ -1207,7 +1207,10 @@ export default [
   },
   {
     name: 'dd-trace/test-optimization/node-test-fixtures',
-    files: ['integration-tests/ci-visibility/node-test/**/*.{js,mjs}'],
+    files: [
+      'integration-tests/ci-visibility/automatic-log-submission-node-test/**/*.js',
+      'integration-tests/ci-visibility/node-test/**/*.{js,mjs}',
+    ],
     rules: {
       'jsdoc/valid-types': 'off', // The `@datadog {"unskippable": true}` tag is not a type.
       'n/no-unsupported-features/node-builtins': 'off', // They only run where node:test is supported.

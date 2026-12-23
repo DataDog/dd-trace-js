@@ -8,10 +8,11 @@ const {
   NODE_TEST_WORKER_ERROR_PAYLOAD_CODE,
 } = require('../../../dd-trace/src/plugins/util/test')
 const { startCoverage, takeCoverage } = require('./coverage')
-const { noop } = require('./internals')
+const { holdReporterEnd, noop } = require('./internals')
 
 const workerConfigureCh = channel('ci:node-test:worker:configure')
 const workerFinishCh = channel('ci:node-test:worker:finish')
+const logSubmissionFlushCh = channel('ci:log-submission:flush')
 
 // Node.js delivers messages with this prefix as `internalMessage`, so tests that listen to `message` do not see them.
 const CONFIGURATION_COMMAND = 'NODE_DD_TEST_OPTIMIZATION_CONFIGURATION'
@@ -96,7 +97,12 @@ class Worker {
    * @param {() => void} postRun
    */
   finishRoot (root, postRun) {
-    postRun()
+    if (logSubmissionFlushCh.hasSubscribers) {
+      const endReporter = holdReporterEnd(root, postRun)
+      if (endReporter) getChannelPromise(logSubmissionFlushCh).then(endReporter)
+    } else {
+      postRun()
+    }
     if (this.#isFinished) return
     this.#isFinished = true
 

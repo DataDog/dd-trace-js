@@ -308,6 +308,28 @@ function releaseSubtestReports (test) {
 }
 
 /**
+ * Finishes the root test without ending its reporter. Node.js finishes once the reporters do, even when it is forced to
+ * exit, so this gives what has to be sent the time to do it.
+ *
+ * @param {NodeTest} root
+ * @param {() => void} postRun
+ * @returns {(() => void)|undefined} Ends the reporter. Missing when Node.js did not try to.
+ */
+function holdReporterEnd (root, postRun) {
+  const { reporter } = root
+  const { end } = reporter
+  let hasEnded = false
+
+  reporter.end = () => { hasEnded = true }
+  try {
+    postRun()
+  } finally {
+    delete reporter.end
+  }
+  if (hasEnded) return () => end.call(reporter)
+}
+
+/**
  * Makes Node.js report the failure of a test, and of the subtests that caused it, without failing the run.
  *
  * @param {NodeTest} test
@@ -340,6 +362,7 @@ module.exports = {
   getTestError,
   getTestName,
   getTestStatus,
+  holdReporterEnd,
   holdSubtestReports,
   isFileTest,
   isFilteredTest,
