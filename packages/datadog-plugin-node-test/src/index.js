@@ -63,7 +63,7 @@ class NodeTestPlugin extends CiPlugin {
    * The test that Failed Test Replay is following. Snapshots do not say which test they belong to, so it only follows a
    * test while no other one runs.
    *
-   * @type {{ file: string, line: number, execution: Execution }|undefined}
+   * @type {{ file: string, line: number, probeId: string, execution: Execution }|undefined}
    */
   #replay
   /** @type {Set<Execution>} */
@@ -307,10 +307,19 @@ class NodeTestPlugin extends CiPlugin {
     const probeInformation = this.addDiProbe(error)
     if (!probeInformation) return
 
-    const { file, line, setProbePromise } = probeInformation
-    this.#replay = { file, line, execution }
+    const { file, line, probeId, setProbePromise } = probeInformation
+    this.#replay = { file, line, probeId, execution }
     this.prepareDiBreakpointHitWait()
     return this.waitForDiOperation(setProbePromise)
+  }
+
+  /**
+   * A probe can still report snapshots after it is removed.
+   *
+   * @param {{ snapshot: { probe: { id: string } } }} breakpoint
+   */
+  onDiBreakpointHit (breakpoint) {
+    if (this.#replay?.probeId === breakpoint.snapshot.probe.id) super.onDiBreakpointHit(breakpoint)
   }
 
   #stopReplay () {

@@ -17,6 +17,13 @@ const { realpath } = require('./configuration')
 let session
 
 /**
+ * The files that other processes with the same id left in the directory of the user.
+ *
+ * @type {Set<string>}
+ */
+let previousFiles = new Set()
+
+/**
  * The inspector runs the commands of a session in the same thread before `post` returns.
  *
  * @param {import('node:inspector').Session} session
@@ -36,9 +43,14 @@ function postSync (session, method, params) {
 /** Starts recording which files run. It has to be called before the test file loads. */
 function startCoverage () {
   // V8 only has one set of counters. Node.js already collects them for the user when this is set.
-  if (getEnvironmentVariable('NODE_V8_COVERAGE')) return
+  const userDirectory = getEnvironmentVariable('NODE_V8_COVERAGE')
 
   try {
+    if (userDirectory) {
+      fs.mkdirSync(userDirectory, { recursive: true })
+      previousFiles = new Set(listCoverageFiles(userDirectory))
+      return
+    }
     const { Session } = require('node:inspector')
     session = new Session()
     session.connect()
@@ -59,12 +71,12 @@ function listCoverageFiles (directory) {
 }
 
 /**
+ * The counters start again every time that something takes the coverage, so this needs every file of the process.
+ *
  * @param {string} directory
  * @returns {ScriptCoverage[]}
  */
 function readUserCoverage (directory) {
-  fs.mkdirSync(directory, { recursive: true })
-  const previousFiles = new Set(listCoverageFiles(directory))
   v8.takeCoverage()
 
   const result = []

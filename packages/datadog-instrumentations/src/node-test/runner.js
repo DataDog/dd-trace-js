@@ -7,6 +7,7 @@ const { getTestAnnotations } = require('../../../dd-trace/src/ci-visibility/test
 const log = require('../../../dd-trace/src/log')
 const { DYNAMIC_NAME_RE, logAttemptToFixTestExecution } = require('../../../dd-trace/src/plugins/util/test')
 const {
+  getAssertionCounts,
   getTestError,
   getTestName,
   getTestStatus,
@@ -21,6 +22,7 @@ const {
   releaseSubtestReports,
   replaceFunction,
   resetTest,
+  restoreAssertionCounts,
   settleAttempt,
   suppressFailure,
   takeInitialSnapshot,
@@ -54,6 +56,7 @@ const testSkipCh = channel('ci:node-test:test:skip')
  * @property {(test: NodeTest) => RunnerSuite|undefined} getSuite
  * @property {(test: NodeTest, run: () => Promise<void>) => Promise<void>} runFileTest
  * @property {(root: NodeTest, postRun: () => void) => void} finishRoot
+ * @property {(test: NodeTest) => void} onDeclaration Receives the tests of the root as soon as they are declared.
  * @property {(suite: NodeTest) => void} reportSuiteFailure Receives the suites that fail on their own.
  *
  * @typedef {'atf'|'efd'|'atr'} RetryKind
@@ -85,8 +88,15 @@ function getAncestorExecution (test) {
 /**
  * @param {NodeTest} test
  */
+function isAttemptToFix (test) {
+  return Boolean(executions.get(test)?.isAttemptToFix)
+}
+
+/**
+ * @param {NodeTest} test
+ */
 function mustFailRun (test) {
-  return Boolean(executions.get(test)?.mustFail)
+  return Boolean(executions.get(test)?.mustFail) || isAttemptToFix(test)
 }
 
 /**
@@ -229,6 +239,7 @@ class TestExecution {
 
     this.#replaceTestFunction()
     const initialSnapshot = takeInitialSnapshot(test)
+    const assertionCounts = getAssertionCounts(test)
     const canChangeOutcome = this.#retryCount > 0 || this.isQuarantined
     if (canChangeOutcome) holdSubtestReports(test)
     if (this.isAttemptToFix) {
@@ -250,6 +261,7 @@ class TestExecution {
       if (!willRetry) break
 
       resetTest(test, initialSnapshot)
+      restoreAssertionCounts(test, assertionCounts)
       // `run` counts the test again.
       test.parent.activeSubtests--
     }
@@ -515,10 +527,13 @@ class TestExecution {
     const outcome = hasPassed ? 'pass' : /** @type {'pass'|'fail'|'skip'} */ (this.#statuses.at(-1))
     if (!this.#ancestor?.isProvisional) return [outcome]
 
-    const { name, parent } = this.#test
-    // Names do not have to be unique.
-    const position = parent.subtests.filter(subtest => subtest.name === name).indexOf(this.#test)
-    const key = JSON.stringify([this.testName, position])
+    // Names do not have to be unique at any level.
+    const names = []
+    for (let test = this.#test; test.parent; test = test.parent) {
+      const { name, parent } = test
+      names.push([name, parent.subtests.filter(subtest => subtest.name === name).indexOf(test)])
+    }
+    const key = JSON.stringify(names)
     const outcomesByKey = this.#outermost.#subtestOutcomes
     const outcomes = outcomesByKey.get(key) ?? []
     outcomes.push(outcome)
@@ -556,7 +571,7 @@ class TestExecution {
   /** Whether the failures of the test, and of the subtests in it, do not fail the run. */
   get suppressesFailures () {
     if (this.#hasPassedEarlyFlakeDetection) return true
-    if (this.mustFail) return false
+    if (this.mustFail || this.isAttemptToFix) return false
     return this.#isFailureSuppressed || Boolean(this.#ancestor?.suppressesFailures)
   }
 
@@ -589,10 +604,15 @@ class TestExecution {
     if (test.passed || test.skipped) return
 
     if (this.#hasPassedEarlyFlakeDetection) {
-      test.passed = true
-      test.error = null
       // The failures of its subtests would make the test fail again.
-      for (const subtest of test.subtests) suppressFailure(subtest)
+      let hasUnfixedSubtest = false
+      for (const subtest of test.subtests) {
+        if (suppressFailure(subtest, isAttemptToFix)) hasUnfixedSubtest = true
+      }
+      if (!hasUnfixedSubtest) {
+        test.passed = true
+        test.error = null
+      }
       return
     }
     if (this.#isFailureSuppressed) suppressFailure(test, mustFailRun)
@@ -613,7 +633,7 @@ function isReportableTest (test) {
  * @param {RunnerHost} host
  */
 function patchTestPrototype (prototype, host) {
-  const { run, postRun, createHook, getRunArgs, start } = prototype
+  const { run, postRun, createHook, createSubtest, getRunArgs, start } = prototype
   const originals = { run, postRun }
   /** @type {boolean|undefined} */
   let isSupported
@@ -687,25 +707,26 @@ function patchTestPrototype (prototype, host) {
   }
 
   /**
-   * Waits until the host is ready.
+   * Runs a test once the host is ready. Node.js counts the tests that are running as soon as they start, so nothing can
+   * be asynchronous in between. Otherwise the parent would start more tests than its concurrency allows.
    *
    * @param {NodeTest} test
-   * @returns {Promise<boolean>} Whether the test still has to run.
+   * @param {() => Promise<void>} run
    */
-  async function prepare (test) {
+  async function runWhenReady (test, run) {
     const ready = host.prepare(test)
-    if (!ready) return true
-
-    const { parent } = test
-    // Without this the parent would start more tests than its concurrency allows.
-    parent.activeSubtests++
-    try {
-      await ready
-    } finally {
-      parent.activeSubtests--
+    if (ready) {
+      const { parent } = test
+      parent.activeSubtests++
+      try {
+        await ready
+      } finally {
+        parent.activeSubtests--
+      }
+      // It was cancelled, and reported, while waiting.
+      if (settledTests.has(test)) return
     }
-    // It might have been cancelled, and reported, while waiting.
-    return !settledTests.has(test)
+    return run()
   }
 
   /**
@@ -715,8 +736,9 @@ function patchTestPrototype (prototype, host) {
    */
   function patchSuitePrototype (suitePrototype) {
     const { run } = suitePrototype
-    suitePrototype.run = async function (...args) {
-      if (!canManage(this) || isFilteredTest(this) || await prepare(this)) return run.apply(this, args)
+    suitePrototype.run = function (...args) {
+      if (!canManage(this) || isFilteredTest(this)) return run.apply(this, args)
+      return runWhenReady(this, () => run.apply(this, args))
     }
   }
 
@@ -734,16 +756,17 @@ function patchTestPrototype (prototype, host) {
    * @this {NodeTest}
    * @param {...unknown} args
    */
-  prototype.run = async function (...args) {
+  prototype.run = function (...args) {
     if (!canManage(this)) return run.apply(this, args)
     if (this.parent !== null && isFileTest(this)) {
       return runFileTest(this, () => run.apply(this, args))
     }
     if (!isReportableTest(this) || isFilteredTest(this)) return run.apply(this, args)
-    if (!await prepare(this)) return
 
-    const execution = executions.has(this) ? undefined : createExecution(this)
-    return execution ? execution.run() : run.apply(this, args)
+    return runWhenReady(this, () => {
+      const execution = executions.has(this) ? undefined : createExecution(this)
+      return execution ? execution.run() : run.apply(this, args)
+    })
   }
 
   /**
@@ -768,6 +791,18 @@ function patchTestPrototype (prototype, host) {
     if (args.length > 0 && isReportableTest(this) && !this.filtered && !isFilteredTest(this)) {
       createExecution(this)?.reportCancelled()
     }
+  }
+
+  prototype.createSubtest = function () {
+    const test = createSubtest.apply(this, arguments)
+    if (this.parent === null) {
+      try {
+        host.onDeclaration(test)
+      } catch (error) {
+        log.error('Could not find the file of the node:test test "%s"', test.name, error)
+      }
+    }
+    return test
   }
 
   prototype.getRunArgs = function () {

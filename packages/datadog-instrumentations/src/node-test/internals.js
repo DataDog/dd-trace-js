@@ -3,7 +3,9 @@
 // Everything that depends on the shape of Node.js' internal `Test` class lives here. None of it is public API, so
 // `isSupportedPrototype` and `isSupportedTest` have to accept it before anything else in this file is used.
 
-const PROTOTYPE_METHODS = ['run', 'postRun', 'createHook', 'getRunArgs', 'isClearToSend', 'start']
+const { getCallSites } = require('../../../dd-trace/src/plugins/util/stacktrace')
+
+const PROTOTYPE_METHODS = ['run', 'postRun', 'createHook', 'createSubtest', 'getRunArgs', 'isClearToSend', 'start']
 
 const INSTANCE_FIELDS = [
   'abortController',
@@ -60,6 +62,12 @@ const ATTEMPT_FIELDS = [
 // Node.js 18 and 20 report the tests that a filter excludes as skipped tests.
 const FILTERED_TEST_MESSAGES = new Set(['test name does not match pattern', '\'only\' option not set'])
 
+const TEST_RUNNER_PREFIX = 'node:internal/test_runner/'
+
+// Tests can replace the globals. This file loads before them.
+const dateNow = Date.now
+const realSetImmediate = setImmediate
+
 const noop = () => {}
 
 /**
@@ -95,9 +103,11 @@ const noop = () => {}
  * @property {string} [hookType]
  * @property {string} [reportedType]
  * @property {{ cwd?: string, forceExit?: boolean }} [config]
- * @property {{ success?: boolean, watching?: boolean }} [harness]
+ * @property {{ success?: boolean, watching?: boolean, snapshotManager?: SnapshotManager|null }} [harness]
  * @property {() => boolean} isClearToSend
  * @property {() => object} [getCtx]
+ *
+ * @typedef {{ cache?: Map<string, { nameCounts?: Map<string, number> }> }} SnapshotManager
  *
  * @typedef {Record<string, unknown>} AttemptSnapshot
  */
@@ -227,6 +237,49 @@ function takeInitialSnapshot (test) {
 }
 
 /**
+ * Node.js numbers the snapshot assertions of every test, so an attempt that does not start from the same numbers looks
+ * for snapshots that do not exist.
+ *
+ * @param {NodeTest} test
+ * @returns {Map<string, number>} The numbers for the test and for its subtests.
+ */
+function getAssertionCounts (test) {
+  const counts = new Map()
+  let fullName = test.name
+  for (let ancestor = test.parent; ancestor && ancestor.parent !== null; ancestor = ancestor.parent) {
+    fullName = `${ancestor.name} > ${fullName}`
+  }
+  getNameCounts(test)?.forEach((count, name) => {
+    if (name === fullName || name.startsWith(`${fullName} > `)) counts.set(name, count)
+  })
+  return counts
+}
+
+/**
+ * @param {NodeTest} test
+ */
+function getNameCounts (test) {
+  return test.root.harness?.snapshotManager?.cache?.get(/** @type {string} */ (test.entryFile))?.nameCounts
+}
+
+/**
+ * @param {NodeTest} test
+ * @param {Map<string, number>} initialCounts
+ */
+function restoreAssertionCounts (test, initialCounts) {
+  const nameCounts = getNameCounts(test)
+  if (!nameCounts) return
+  for (const name of getAssertionCounts(test).keys()) {
+    const count = initialCounts.get(name)
+    if (count === undefined) {
+      nameCounts.delete(name)
+    } else {
+      nameCounts.set(name, count)
+    }
+  }
+}
+
+/**
  * Returns the test to the state it had before running. Containers are replaced rather than emptied because the
  * snapshot of the previous attempt still refers to them.
  *
@@ -346,7 +399,7 @@ function delayForcedExit (root, finish) {
    * @param {...(number|string|undefined)} args
    */
   function delayedExit (...args) {
-    const isForcedExit = String(new Error('exit').stack).includes('node:internal/test_runner/')
+    const isForcedExit = getCallSites(delayedExit)[0]?.getFileName()?.startsWith(TEST_RUNNER_PREFIX)
     if (process.exit === delayedExit) process.exit = exit
     if (!isForcedExit) return exit.apply(process, args)
     finish().finally(() => exit.apply(process, args))
@@ -403,7 +456,9 @@ function replaceFunction (original, replacement) {
 }
 
 module.exports = {
+  dateNow,
   delayForcedExit,
+  getAssertionCounts,
   getTestError,
   getTestName,
   getTestStatus,
@@ -417,9 +472,11 @@ module.exports = {
   isSupportedPrototype,
   isSupportedTest,
   noop,
+  realSetImmediate,
   releaseSubtestReports,
   replaceFunction,
   resetTest,
+  restoreAssertionCounts,
   settleAttempt,
   suppressFailure,
   takeInitialSnapshot,

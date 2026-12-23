@@ -88,6 +88,8 @@ class Worker {
     return run()
   }
 
+  onDeclaration () {}
+
   /**
    * @param {import('./internals').NodeTest} suite
    */

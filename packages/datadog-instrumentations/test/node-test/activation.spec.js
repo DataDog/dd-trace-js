@@ -68,7 +68,7 @@ describe('node:test activation', () => {
     return { Test, test: new Suite() }
   }
 
-  const supportedMethods = ['run', 'postRun', 'createHook', 'getRunArgs', 'isClearToSend', 'start']
+  const supportedMethods = ['run', 'postRun', 'createHook', 'createSubtest', 'getRunArgs', 'isClearToSend', 'start']
 
   it('patches the base class of the first test with --test', () => {
     process.execArgv = ['--test']

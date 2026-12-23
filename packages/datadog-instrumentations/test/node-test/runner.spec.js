@@ -21,6 +21,7 @@ describe('node:test runner', () => {
     host = {
       prepare: sinon.stub(),
       getSuite: sinon.stub().returns(suite),
+      onDeclaration: sinon.stub(),
       runFileTest: sinon.stub().callsFake((test, run) => run()),
       finishRoot: sinon.stub().callsFake((root, postRun) => postRun()),
     }
@@ -75,6 +76,7 @@ describe('node:test runner', () => {
       }
 
       createHook () {}
+      createSubtest () {}
       getRunArgs () {}
       isClearToSend () { return true }
       start () {}

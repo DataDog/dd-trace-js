@@ -298,6 +298,20 @@ describe(`node:test ${process.version}`, function () {
         assert.deepEqual(tagValues(named('suite is fast'), 'test.status'), ['pass'])
       })
 
+      it(`does not run more tests at the same time than the concurrency allows ${name}`, async () => {
+        const { exitCode, tests } = await run([...flags, fixture('serial.js')])
+
+        assert.equal(exitCode, 0)
+        assert.deepEqual(tagValues(tests, 'test.status'), Array(6).fill('pass'))
+      })
+
+      it(`does not use a clock that the tests replace ${name}`, async () => {
+        const { suites } = await run([...flags, fixture('mocked-clock.js')])
+
+        assert.equal(suites.length, 1)
+        assert.ok(suites[0].duration > 0, `the suite took ${suites[0].duration}ns`)
+      })
+
       it(`reports suites that can not be declared ${name}`, async () => {
         const { suites, sessions, tests } = await run([...flags, fixture('suite-throws.js')])
 
@@ -322,7 +336,7 @@ describe(`node:test ${process.version}`, function () {
 
     for (const isolation of ['process', 'none']) {
       isolationIt(`reports run() from another directory with isolation ${isolation}`, async () => {
-        const { exitCode, suites, named } = await run([fixture('programmatic-cwd.js'), isolation])
+        const { exitCode, suites, named } = await run([fixture('programmatic-cwd.js'), isolation, 'passing.js'])
 
         assert.equal(exitCode, 0)
         assert.deepEqual(tagValues(suites, 'test.suite'), [fixture('passing.js')])
@@ -337,6 +351,25 @@ describe(`node:test ${process.version}`, function () {
 
       assert.equal(exitCode, 0)
       assert.deepEqual(tagValues(suites, 'test.suite'), [fixture(name)])
+    })
+
+    isolationIt('tells apart files with the same name from different directories', async () => {
+      const name = 'declared-by-helper.js'
+      const otherFile = path.join(fs.realpathSync(cwd), name)
+      fs.writeFileSync(otherFile, `require('./${fixture('lib/declare.js')}')('declared elsewhere')`)
+      const { exitCode, named } = await run([fixture('programmatic-cwd.js'), 'none', otherFile, name])
+
+      assert.equal(exitCode, 0)
+      assert.deepEqual(tagValues(named('declared elsewhere'), 'test.suite'), [name])
+      assert.deepEqual(tagValues(named('declared by a helper'), 'test.suite'), [fixture(name)])
+    })
+
+    isolationIt('reports several run() in the same process', async () => {
+      const { exitCode, sessions, suites } = await run([fixture('programmatic-sequential.js')])
+
+      assert.equal(exitCode, 0)
+      assert.equal(sessions.length, 2)
+      assert.deepEqual(tagValues(suites, 'test.suite'), [fixture('passing.js'), fixture('declared-by-helper.js')])
     })
 
     isolationIt('reports --test-isolation=none', async () => {
@@ -442,6 +475,31 @@ describe(`node:test ${process.version}`, function () {
         assert.deepEqual(tagValues(sessions, 'test.status'), ['pass'])
       })
     }
+
+    const snapshotIt = NODE_MAJOR >= 24 ? it : it.skip
+
+    snapshotIt('repeats the same snapshot assertions', async () => {
+      const file = fixture('retried-snapshot.js')
+      const { exitCode: updateExitCode } = await run(['--test-update-snapshots', file])
+      assert.equal(updateExitCode, 0)
+
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { exitCode, named } = await run([file], { env: { IS_FLAKY: '1' } })
+
+      assert.equal(exitCode, 0)
+      assert.deepEqual(tagValues(named('parent'), 'error.message'), ['flaky', 'flaky', undefined])
+      assert.deepEqual(tagValues(named('parent subtest'), 'test.status'), ['pass', 'pass', 'pass'])
+    })
+
+    it('does not mix subtests with the same name', async () => {
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 1 })
+      const { exitCode, named } = await runFiles(['same-name-subtests.js'])
+
+      assert.equal(exitCode, 1)
+      const finalStatuses = tagValues(named('parent group leaf'), 'test.final_status')
+      assert.ok(finalStatuses.length > 2)
+      assert.deepEqual(finalStatuses.slice(-2), ['pass', 'fail'])
+    })
 
     it('does not repeat a subtest that can not be retried', async () => {
       receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
@@ -674,6 +732,16 @@ describe(`node:test ${process.version}`, function () {
         assert.match(output, /Attempt to fix incomplete: 1 test\(s\)/)
         assert.doesNotMatch(output, /Attempt to fix passed/)
       })
+
+      it(`reports an attempt to fix that fails when another test has the same name ${name}`, async () => {
+        receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 3 } })
+        manageTests('same-name.js', { 'same name': { attempt_to_fix: true } })
+        const { exitCode, output } = await run([...flags, fixture('same-name.js')])
+
+        assert.equal(exitCode, 1)
+        assert.match(output, /Attempt to fix failed: 1 of/)
+        assert.match(output, /Attempt to fix incomplete: 1 test\(s\)/)
+      })
     }
 
     it('fails the run when a protected subtest of a quarantined test fails', async () => {
@@ -684,6 +752,19 @@ describe(`node:test ${process.version}`, function () {
       assert.equal(exitCode, 1)
       assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
       assert.deepEqual(tagValues(named('quarantined parent must fail'), 'test.final_status'), ['fail'])
+    })
+
+    it('fails the run when a subtest of a quarantined test is not fixed', async () => {
+      receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 3 } })
+      manageTests('unfixed-subtest.js', {
+        'quarantined parent': { quarantined: true },
+        'quarantined parent is not fixed': { quarantined: true, attempt_to_fix: true },
+      })
+      const { exitCode, sessions, named } = await runFiles(['unfixed-subtest.js'])
+
+      assert.equal(exitCode, 1)
+      assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
+      assert.deepEqual(tagValues(named('quarantined parent is not fixed'), 'test.final_status'), ['fail'])
     })
 
     it('fails the run without the remote setting', async () => {
@@ -755,6 +836,20 @@ describe(`node:test ${process.version}`, function () {
       }
     })
 
+    it('reports what ran before the tests take the coverage', async () => {
+      receiver.setSettings({ ...settings, tests_skipping: false })
+      const { find } = await runFiles(
+        ['takes-coverage.js'],
+        { env: { NODE_V8_COVERAGE: path.join(cwd, 'v8-coverage') } }
+      )
+
+      const files = find('/api/v2/citestcov')
+        .flatMap(({ payload }) => payload)
+        .flatMap(({ content }) => content?.coverages ?? [])
+        .flatMap(({ files }) => files.map(({ filename }) => filename))
+      assert.deepEqual(files.sort(), [fixture('lib/sum.js'), fixture('takes-coverage.js')])
+    })
+
     it('does not skip suites when skipping is disabled', async () => {
       receiver.setSettings({ ...settings, tests_skipping: false })
       receiver.setSuitesToSkip([{ type: 'suite', attributes: { suite: fixture('passing.js') } }])
@@ -817,7 +912,7 @@ describe(`node:test ${process.version}`, function () {
   const lcovIt = NODE_MAJOR >= 22 ? it : it.skip
   const forceExitIt = NODE_MAJOR >= 24 ? it : it.skip
 
-  for (const [name, { flags, test }] of Object.entries({
+  for (const [name, { flags, test, file = 'passing.js' }] of Object.entries({
     'with --test': { flags: ['--test'], test: lcovIt },
     'without --test': { flags: [], test: lcovIt },
     'with --test and a forced exit': { flags: ['--test', '--test-force-exit'], test: forceExitIt },
@@ -825,6 +920,11 @@ describe(`node:test ${process.version}`, function () {
     'without isolation and a forced exit': {
       flags: ['--test', '--test-isolation=none', '--test-force-exit'],
       test: forceExitIt,
+    },
+    'without stack traces and a forced exit': {
+      flags: ['--test-force-exit'],
+      test: forceExitIt,
+      file: 'no-stack-traces.js',
     },
   })) {
     test(`uploads coverage reports ${name}`, async () => {
@@ -836,7 +936,7 @@ describe(`node:test ${process.version}`, function () {
         '--experimental-test-coverage',
         '--test-reporter=lcov',
         '--test-reporter-destination=coverage/lcov.info',
-        fixture('passing.js'),
+        fixture(file),
       ])
 
       assert.equal(exitCode, 0)

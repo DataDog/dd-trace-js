@@ -26,7 +26,16 @@ const {
 } = require('../../../dd-trace/src/plugins/util/test')
 const { fetchConfiguration, getDefaultConfiguration, getSuiteConfiguration, realpath } = require('./configuration')
 const { startFileProcess } = require('./file-process')
-const { delayForcedExit, getTestError, holdReporterEnd, isFileTest, noop, replaceFunction } = require('./internals')
+const {
+  dateNow,
+  delayForcedExit,
+  getTestError,
+  holdReporterEnd,
+  isFileTest,
+  noop,
+  realSetImmediate,
+  replaceFunction,
+} = require('./internals')
 
 const sessionStartCh = channel('ci:node-test:session:start')
 const sessionFinishCh = channel('ci:node-test:session:finish')
@@ -76,25 +85,24 @@ function getFileTestPath (test) {
 }
 
 /**
+ * The files that `run` loaded into this process from another directory, for the tests that they declare.
+ *
+ * @type {WeakMap<NodeTest, string>}
+ */
+const loadedFiles = new WeakMap()
+
+/**
  * Returns the file that declares a test that runs in this process.
  *
  * @param {NodeTest} test
- * @param {Set<string>} importedFiles
  */
-function getInProcessTestPath (test, importedFiles) {
+function getInProcessTestPath (test) {
   const { entryFile, root } = test
   if (!entryFile) return process.argv[1] || test.loc?.file || process.cwd()
 
-  const cwd = root.config?.cwd
-  if (!cwd || cwd === process.cwd()) return entryFile
-
-  // Node.js resolves it from the directory of this process, even if `run` loaded the file from another one.
-  const loadedFile = path.resolve(cwd, path.relative(process.cwd(), entryFile))
-  if (!importedFiles.has(loadedFile)) return entryFile
-  // Both can be part of the same run.
-  const isLoadedFile = !importedFiles.has(entryFile) ||
-    root.subtests.some(subtest => subtest.entryFile === entryFile && subtest.loc?.file === loadedFile)
-  return isLoadedFile ? loadedFile : entryFile
+  let topLevelTest = test
+  while (topLevelTest.parent && topLevelTest.parent !== root) topLevelTest = topLevelTest.parent
+  return loadedFiles.get(topLevelTest) ?? entryFile
 }
 
 /**
@@ -111,7 +119,6 @@ class Session {
   #pendingSuites = new Set()
   /** @type {NodeTest[]} */
   #failedNodeSuites = []
-  #importedFiles
   #attemptToFixExecutions = new Map()
   #numIncompleteAttemptsToFix = 0
   #newTestsWithDynamicNames = new Set()
@@ -127,11 +134,9 @@ class Session {
 
   /**
    * @param {NodeTest} test The first test that runs.
-   * @param {Set<string>} importedFiles
    */
-  constructor (test, importedFiles) {
+  constructor (test) {
     this.#root = test.root
-    this.#importedFiles = importedFiles
     this.#isCoordinator = isFileTest(test)
     this.ready = this.#start().catch(error => {
       log.error('Could not start the node:test session', error)
@@ -145,10 +150,7 @@ class Session {
     // Node.js creates every file in the same turn, but the first one runs before the rest exist.
     await Promise.resolve()
 
-    /** @param {NodeTest} test */
-    const getPath = test => {
-      return this.#isCoordinator ? getFileTestPath(test) : getInProcessTestPath(test, this.#importedFiles)
-    }
+    const getPath = this.#isCoordinator ? getFileTestPath : getInProcessTestPath
     this.#configuration = await fetchConfiguration({
       frameworkVersion,
       suiteFiles: [...new Set(this.#root.subtests.map(getPath))],
@@ -198,7 +200,7 @@ class Session {
    * @returns {Suite|undefined}
    */
   getInProcessSuite (test) {
-    const filename = getInProcessTestPath(test, this.#importedFiles)
+    const filename = getInProcessTestPath(test)
     let suite = this.#suites.get(filename)
     if (!suite) {
       suite = this.#startSuite(filename)
@@ -219,7 +221,7 @@ class Session {
   #onExecution (suite, report) {
     const { testName, status, finalStatus, isAttemptToFix, isDisabled, isQuarantined } = report
     suite.hasTests = true
-    suite.finishTime = Date.now()
+    suite.finishTime = dateNow()
     if (status !== 'skip') suite.hasExecutedTests = true
     if (finalStatus === 'fail') suite.hasFailedTests = true
 
@@ -241,9 +243,10 @@ class Session {
    * @param {string} testName
    */
   #onIncompleteAttemptToFix (testSuite, testName) {
-    if (this.#attemptToFixExecutions.delete(getTestOptimizationIdentity(testSuite, testName))) {
-      this.#numIncompleteAttemptsToFix++
-    }
+    this.#numIncompleteAttemptsToFix++
+    const identity = getTestOptimizationIdentity(testSuite, testName)
+    // Another test with the same name might have failed.
+    if (this.#attemptToFixExecutions.get(identity)?.failedCount === 0) this.#attemptToFixExecutions.delete(identity)
   }
 
   /**
@@ -479,24 +482,49 @@ class SessionHost {
   #sessions = new WeakMap()
   /** @type {NodeTest|undefined} */
   #activeRoot
-  /** @type {Set<string>} */
+  /**
+   * The files that were imported, starting with the oldest.
+   *
+   * @type {Set<string>}
+   */
   #importedFiles = new Set()
 
   constructor () {
-    moduleImportCh.subscribe(this.#onImport)
+    moduleImportCh.subscribe(message => this.#onImport(message))
   }
 
   /**
    * @param {{ url: string|URL }} message
    */
-  #onImport = ({ url }) => {
+  #onImport ({ url }) {
     const href = String(url)
     if (!href.startsWith('file:')) return
     try {
-      this.#importedFiles.add(fileURLToPath(href))
+      const filename = fileURLToPath(href)
+      this.#importedFiles.delete(filename)
+      this.#importedFiles.add(filename)
     } catch {
       // It is up to Node.js to reject it.
     }
+  }
+
+  /**
+   * Node.js resolves `entryFile` from the directory of this process, even if `run` loads the file from another one. The
+   * same run can have both files, so the one that declares the test is the last one that was imported.
+   *
+   * @param {NodeTest} test
+   */
+  onDeclaration (test) {
+    const { entryFile, root } = test
+    const cwd = root.config?.cwd
+    if (!entryFile || !cwd || cwd === process.cwd()) return
+
+    const otherFile = path.resolve(cwd, path.relative(process.cwd(), entryFile))
+    let loadedFile = entryFile
+    for (const file of this.#importedFiles) {
+      if (file === entryFile || file === otherFile) loadedFile = file
+    }
+    loadedFiles.set(test, loadedFile)
   }
 
   /**
@@ -508,9 +536,7 @@ class SessionHost {
     // The plugin can only follow one session at a time.
     if (!session && !this.#activeRoot && sessionStartCh.hasSubscribers) {
       this.#activeRoot = root
-      // Node.js loads every file before it runs the first test.
-      moduleImportCh.unsubscribe(this.#onImport)
-      session = new Session(test, this.#importedFiles)
+      session = new Session(test)
       this.#sessions.set(root, session)
     }
     return session
@@ -593,7 +619,7 @@ class SessionHost {
     // Without `--test` Node.js finishes the tests in `beforeExit`, when `beforeExitHandlers` have already run.
     process.once('beforeExit', upload)
     // Node.js only emits it again if there was something else to do.
-    setImmediate(noop)
+    realSetImmediate(noop)
   }
 }
 
