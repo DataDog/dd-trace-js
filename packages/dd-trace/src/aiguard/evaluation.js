@@ -397,11 +397,14 @@ class EvaluationReporter {
     /** @type {EvaluationMetaStruct} */
     const metaStruct = {}
     // A copy of the list that the request sends, so a failed evaluation reports it too. Like the request,
-    // it keeps a tool named __proto__. A list that cannot be copied stays out of the span, and the
-    // evaluation continues.
+    // it keeps a tool named __proto__ and rejects circular references so meta_struct stays acyclic. A list
+    // that cannot be copied stays out of the span, and the evaluation continues.
     if (options.mcpServers?.length) {
       try {
-        metaStruct.mcp_servers = structuredClone(options.mcpServers)
+        const cloned = structuredClone(options.mcpServers)
+        // structuredClone preserves cycles; stringify only to reject circular references before encoding.
+        JSON.stringify(cloned)
+        metaStruct.mcp_servers = cloned
       } catch (error) {
         log.warn('AI Guard could not copy the MCP servers for the span', error)
       }
