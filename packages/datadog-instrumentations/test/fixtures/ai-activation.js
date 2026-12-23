@@ -11,6 +11,7 @@ const semver = require('semver')
  * @returns {(count: number, expectedPath?: RegExp) => void}
  */
 function checkActivation (publication) {
+  const bundled = publication === 'dd-trace:bundler:load'
   const setupChannels = [
     'tracing:orchestrion:ai:getTracer:end',
     'tracing:orchestrion:ai:selectTelemetryAttributes:start',
@@ -32,9 +33,9 @@ function checkActivation (publication) {
   }
   channel(publication).subscribe(({ moduleName, package: pkg, result, activate, version, path }) => {
     if (moduleName !== 'ai' && pkg !== 'ai') return
-    // From 7.1.14 dist/index.js only re-exports the chunks that hold the instrumented functions,
-    // so it has nothing to rewrite and reports itself as unsupported.
-    if (result === 'unsupported' && semver.gte(version, '7.1.14')) return
+    // The loader reports an unsupported entry point without a path from 7.1.14,
+    // when dist/index.js only re-exports the instrumented chunks.
+    if (!bundled && path === undefined && result === 'unsupported' && semver.gte(version, '7.1.14')) return
     rewrites.push({ result: result ?? activate, path })
   })
   channel('dd-trace:instrumentation:load').subscribe(({ name }) => {
@@ -42,14 +43,16 @@ function checkActivation (publication) {
   })
 
   return (count, expectedPath) => {
-    const expectedRewrite = publication === 'dd-trace:bundler:load' ? true : 'rewritten'
+    const expectedRewrite = bundled ? true : 'rewritten'
     assert.ok(rewrites.length >= count && rewrites.every(rewrite => rewrite.result === expectedRewrite),
       JSON.stringify(rewrites))
     if (expectedPath) {
       assert.strictEqual(rewrites.length, count)
       assert.match(rewrites[0].path, expectedPath)
+      assert.strictEqual(activations.length, count)
+    } else {
+      assert.ok(activations.length >= count)
     }
-    assert.ok(activations.length >= count)
     for (const activation of activations) assert.deepStrictEqual(activation, [1, 1, 1, 1])
     assert.deepStrictEqual(subscriptions, [1, 1, 1, 1])
   }

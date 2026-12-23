@@ -10,7 +10,9 @@ const ddPlugin = require('../../esbuild')
 
 async function main () {
   const { version } = require('ai/package.json')
-  const coreOwnsAllHooks = semver.gte(version, '7.1.15')
+  // Starting with 7.1.15 the core chunk defines all the instrumented functions.
+  const corePath = /^ai\/dist\/core-[\w-]+\.js$/
+  const activationArgs = semver.gte(version, '7.1.15') ? `1, ${corePath}` : '2'
   const { outputFiles } = await esbuild.build({
     stdin: {
       contents: `
@@ -18,9 +20,9 @@ async function main () {
           '../../packages/datadog-instrumentations/test/fixtures/ai-activation.js'
         const check = checkActivation('dd-trace:bundler:load')
         const ai = await import('ai')
-        // Starting with 7.1.15 the core chunk defines all the instrumented functions.
-        ${coreOwnsAllHooks ? 'check(1, /^ai\\/dist\\/core-[\\w-]+\\.js$/)' : 'check(2)'}
+        check(${activationArgs})
         await checkStream(ai)
+        check(${activationArgs})
       `,
       resolveDir: __dirname,
       sourcefile: 'ai-app.mjs',
