@@ -5,6 +5,18 @@
     "flags": ""
   },
   {
+    "name": "ai",
+    "source": "^dist\\/helpers-[\\w-]+\\.js$",
+    "flags": "",
+    "sourceMatch": "function resolveLanguageModel("
+  },
+  {
+    "name": "ai",
+    "source": "^dist\\/core-[\\w-]+\\.js$",
+    "flags": "",
+    "sourceMatch": "function generateText("
+  },
+  {
     "name": "@modelcontextprotocol/client",
     "source": "^dist\\/index\\.[cm]js$",
     "flags": ""

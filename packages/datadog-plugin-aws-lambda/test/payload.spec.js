@@ -4,9 +4,10 @@
 
 const assert = require('node:assert/strict')
 
-const { describe, it, beforeEach } = require('mocha')
+const { afterEach, describe, it, beforeEach } = require('mocha')
 const sinon = require('sinon')
 
+const log = require('../../dd-trace/src/log')
 const { tagObject } = require('../src/payload')
 describe('tagObject', () => {
   const setTag = sinon.stub()
@@ -129,4 +130,31 @@ describe('tagObject', () => {
       sinon.assert.calledOnceWithExactly(setTag, 'function.request.value', 'x'.repeat(expectedLength))
     })
   }
+  describe('oversized strings', () => {
+    const maxBytes = 1024 * 1024
+    const field = 'a'.repeat(maxBytes - '{"password":"hunter2","field":""}'.length)
+    const body = JSON.stringify({ password: 'hunter2', field })
+    afterEach(() => sinon.restore())
+    it('parses and redacts a JSON string at the byte limit', () => {
+      assert.strictEqual(Buffer.byteLength(body), maxBytes)
+      tagObject({ setTag }, 'function.request.body', body)
+      assert.deepStrictEqual(setTag.args, [
+        ['function.request.body.password', 'redacted'],
+        ['function.request.body.field', field.slice(0, 5000)],
+      ])
+    })
+    it('omits a string one byte over the limit without parsing it', () => {
+      const parse = sinon.spy(JSON, 'parse')
+      const debug = sinon.spy(log, 'debug')
+      tagObject({ setTag }, 'function.request.body', body + ' ')
+      sinon.assert.notCalled(parse)
+      sinon.assert.notCalled(setTag)
+      sinon.assert.calledOnceWithExactly(debug,
+        'Lambda payload string larger than %d bytes, omitting it from span tags', maxBytes)
+    })
+    it('keeps tagging the fields beside an omitted string', () => {
+      tagObject({ setTag }, 'function.request', { body: body + ' ', headers: { authorization: 'Bearer abc' } })
+      assert.deepStrictEqual(setTag.args, [['function.request.headers.authorization', 'redacted']])
+    })
+  })
 })
