@@ -15,6 +15,7 @@ const EXPORTER_MAP = {
   mocha: exporters.MOCHA_WORKER,
   playwright: exporters.PLAYWRIGHT_WORKER,
   vitest: exporters.VITEST_WORKER,
+  'node-test': exporters.NODE_TEST_WORKER,
 }
 
 function isPackageManager () {
@@ -27,6 +28,7 @@ function detectTestWorkerType () {
   if (getEnvironmentVariable('MOCHA_WORKER_ID')) return 'mocha'
   if (getValueFromEnvSources('DD_PLAYWRIGHT_WORKER')) return 'playwright'
   if (getEnvironmentVariable('TINYPOOL_WORKER_ID') || getValueFromEnvSources('DD_VITEST_WORKER')) return 'vitest'
+  if (getValueFromEnvSources('DD_NODE_TEST_WORKER')) return 'node-test'
   return null
 }
 
@@ -92,6 +94,12 @@ if (shouldInitializeTracer) {
   tracer.use('fs', false)
   tracer.use('child_process', false)
   tracer.init(baseOptions)
+
+  // node:test is part of Node.js and `node --test` never loads its public module, so there is no module load to
+  // activate the instrumentation from.
+  if (testWorkerType === null || testWorkerType === 'node-test') {
+    require('../packages/datadog-instrumentations/src/node-test').activate()
+  }
 }
 
 module.exports = tracer

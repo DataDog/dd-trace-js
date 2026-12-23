@@ -355,6 +355,7 @@ interface Plugins {
   "nats": tracer.plugins.nats;
   "net": tracer.plugins.net;
   "next": tracer.plugins.next;
+  "node-test": tracer.plugins.node_test;
   "nyc": tracer.plugins.nyc;
   "openai": tracer.plugins.openai;
   "openai-agents": tracer.plugins.openai_agents;
@@ -3474,6 +3475,12 @@ declare namespace tracer {
      * This plugin integrates with [nyc](https://github.com/istanbuljs/nyc) for CI visibility.
      */
     interface nyc extends Integration {}
+
+    /**
+     * This plugin automatically instruments the
+     * [node:test](https://nodejs.org/api/test.html) module.
+     */
+    interface node_test extends Integration {}
 
     /**
      * This plugin automatically instruments the

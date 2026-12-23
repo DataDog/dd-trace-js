@@ -1,0 +1,628 @@
+'use strict'
+
+const { channel } = require('../helpers/instrument')
+const { getDynamicAtrRetryCount } = require('../../../dd-trace/src/ci-visibility/dynamic-atr-retries')
+const { getEfdRetryCountForDuration } = require('../../../dd-trace/src/ci-visibility/efd-retry-policy')
+const { getTestAnnotations } = require('../../../dd-trace/src/ci-visibility/test-annotations')
+const log = require('../../../dd-trace/src/log')
+const { DYNAMIC_NAME_RE, logAttemptToFixTestExecution } = require('../../../dd-trace/src/plugins/util/test')
+const {
+  getTestError,
+  getTestName,
+  getTestStatus,
+  holdSubtestReports,
+  isFileTest,
+  isFilteredTest,
+  isHook,
+  isSuite,
+  isSupportedTest,
+  noop,
+  releaseSubtestReports,
+  replaceFunction,
+  resetTest,
+  settleAttempt,
+  suppressFailure,
+  takeInitialSnapshot,
+} = require('./internals')
+
+const testStartCh = channel('ci:node-test:test:start')
+const testFnCh = channel('ci:node-test:test:fn')
+const testFinishCh = channel('ci:node-test:test:finish')
+const testSkipCh = channel('ci:node-test:test:skip')
+
+/**
+ * @typedef {import('./internals').NodeTest} NodeTest
+ *
+ * @typedef {object} ExecutionReport
+ * @property {string} testName
+ * @property {'pass'|'fail'|'skip'} status
+ * @property {'pass'|'fail'|'skip'} [finalStatus] Only present in the last execution of a test.
+ * @property {boolean} isAttemptToFix
+ * @property {boolean} isDisabled
+ * @property {boolean} isQuarantined
+ * @property {boolean} hasDynamicName
+ *
+ * @typedef {object} RunnerSuite
+ * @property {import('./configuration').SuiteConfiguration} configuration
+ * @property {object} [currentStore] Store with the span of the suite.
+ * @property {(report: ExecutionReport) => void} onExecution
+ *
+ * @typedef {object} RunnerHost
+ * @property {(test: NodeTest) => Promise<void>|undefined} prepare Resolves once `getSuite` can be used.
+ * @property {(test: NodeTest) => RunnerSuite|undefined} getSuite
+ * @property {(test: NodeTest, run: () => Promise<void>) => Promise<void>} runFileTest
+ * @property {(root: NodeTest, postRun: () => void) => void} finishRoot
+ *
+ * @typedef {'atf'|'efd'|'atr'} RetryKind
+ */
+
+/** @type {WeakMap<NodeTest, TestExecution>} */
+const executions = new WeakMap()
+
+/**
+ * Tests that already told their parent that they finished.
+ *
+ * @type {WeakSet<NodeTest>}
+ */
+const settledTests = new WeakSet()
+
+/** @type {WeakMap<object, NodeTest>} */
+const testByContext = new WeakMap()
+
+/**
+ * @param {NodeTest} test
+ */
+function getAncestorExecution (test) {
+  for (let ancestor = test.parent; ancestor; ancestor = ancestor.parent) {
+    const execution = executions.get(ancestor)
+    if (execution) return execution
+  }
+}
+
+/**
+ * Runs one test as many times as Test Optimization needs, and reports every execution. Node.js only learns about the
+ * last one.
+ */
+class TestExecution {
+  #test
+  #suite
+  #originals
+  #ancestor
+  #annotations
+  #isNew
+  #isModified
+  #hasDynamicName
+  /** @type {RetryKind|undefined} */
+  #retryKind
+  #retryCount = 0
+  /** @type {string|undefined} */
+  #earlyFlakeAbortReason
+  #attempt = 0
+  /** @type {Array<'pass'|'fail'|'skip'>} */
+  #statuses = []
+  /** @type {object|undefined} */
+  #ctx
+  #isDone = false
+  /** @type {Array<(isLastAncestorAttempt: boolean) => void>} */
+  #heldReports = []
+
+  /**
+   * @param {NodeTest} test
+   * @param {RunnerSuite} suite
+   * @param {{ run: Function, postRun: Function }} originals
+   */
+  constructor (test, suite, originals) {
+    const { configuration } = suite
+    this.#test = test
+    this.#suite = suite
+    this.#originals = originals
+    this.#ancestor = getAncestorExecution(test)
+    this.testName = getTestName(test)
+    // This has to read the function of the user, so it can not happen after replacing it.
+    this.#annotations = getTestAnnotations(test.fn)
+
+    const { mustFail, noAutoRetry } = this.#annotations
+    const properties = configuration.managedTests?.[this.testName]?.properties
+    this.isAttemptToFix = Boolean(properties?.attempt_to_fix) && !noAutoRetry
+    this.isDisabled = Boolean(properties?.disabled) && !mustFail
+    this.isQuarantined = Boolean(properties?.quarantined) && !mustFail
+
+    this.#isNew = configuration.knownTests !== undefined && !configuration.knownTests.includes(this.testName)
+    this.#isModified = Boolean(configuration.isModified)
+    this.#hasDynamicName = this.#isNew && DYNAMIC_NAME_RE.test(this.testName)
+    this.#selectRetryKind(noAutoRetry)
+  }
+
+  /**
+   * @param {boolean} noAutoRetry
+   */
+  #selectRetryKind (noAutoRetry) {
+    const { configuration } = this.#suite
+    // Retrying a test that is already part of a retry would multiply the executions.
+    if (noAutoRetry || (this.#ancestor && this.#ancestor.attempt > 1)) return
+
+    if (this.isAttemptToFix) {
+      this.#retryKind = 'atf'
+      this.#retryCount = configuration.testManagementAttemptToFixRetries ?? 0
+    } else if (this.isDisabled) {
+      // It does not run.
+    } else if (configuration.isEarlyFlakeDetectionEnabled && (this.#isNew || this.#isModified)) {
+      this.#retryKind = 'efd'
+      this.#retryCount = configuration.earlyFlakeDetectionRetryPolicy?.schedulingRetryCount ?? 0
+    } else if (configuration.isFlakyTestRetriesEnabled && !this.#ancestor) {
+      this.#retryKind = 'atr'
+      this.#retryCount = configuration.flakyTestRetriesCount ?? 0
+    }
+  }
+
+  get attempt () {
+    return this.#attempt
+  }
+
+  /** Whether the outcome of the current attempt might be replaced by a later one. */
+  get isProvisional () {
+    return this.#retryCount > 0 || Boolean(this.#ancestor?.isProvisional)
+  }
+
+  async run () {
+    try {
+      await this.#run()
+    } catch (error) {
+      // Node.js waits for the test to finish, so an error here would hang the process of the user.
+      log.error('Could not manage the node:test test "%s"', this.testName, error)
+      this.#isDone = true
+      if (Object.hasOwn(this.#test, 'isClearToSend')) releaseSubtestReports(this.#test)
+      this.#settle([])
+    }
+  }
+
+  async #run () {
+    const test = this.#test
+
+    if (this.isDisabled && !this.isAttemptToFix) {
+      test.skipped = true
+      test.fn = noop
+    }
+    if (test.skipped) {
+      this.#reportSkip()
+      this.#isDone = true
+      await this.#originals.run.call(test)
+      return
+    }
+
+    this.#replaceTestFunction()
+    const initialSnapshot = takeInitialSnapshot(test)
+    const canChangeOutcome = this.#retryCount > 0 || this.isQuarantined
+    if (canChangeOutcome) holdSubtestReports(test)
+    if (this.isAttemptToFix) {
+      logAttemptToFixTestExecution(this.#suite.configuration.testSuite, this.testName)
+    }
+
+    while (true) {
+      // Attempts can not overlap.
+      // eslint-disable-next-line no-await-in-loop
+      await this.#runAttempt()
+      if (this.#isDone) return
+
+      settleAttempt(test, this.#originals.postRun)
+      // eslint-disable-next-line no-await-in-loop
+      const willRetry = await this.#judgeAttempt()
+      // The parent might have been cancelled while waiting for Failed Test Replay.
+      if (this.#isDone) return
+      if (!willRetry) break
+
+      resetTest(test, initialSnapshot)
+      // `run` counts the test again.
+      test.parent.activeSubtests--
+    }
+
+    this.#applyOutcome()
+    if (canChangeOutcome) releaseSubtestReports(test)
+    this.#settle([])
+  }
+
+  async #runAttempt () {
+    this.#attempt++
+    this.#start()
+    await testStartCh.runStores(this.#ctx, () => this.#originals.run.call(this.#test))
+  }
+
+  /**
+   * Node.js calls `postRun` without arguments when the test completes, and with one when an ancestor gives up on it.
+   *
+   * @param {unknown[]} args
+   */
+  onPostRun (args) {
+    if (this.#isDone) {
+      this.#settle(args)
+      return
+    }
+    // `run` settles the attempt itself, because the test might have to run again.
+    if (args.length === 0) return
+
+    this.#isDone = true
+    const test = this.#test
+    // Failed Test Replay can hold a test that was already reported.
+    const isReported = this.#statuses.length === this.#attempt
+    if (this.isQuarantined && !this.isAttemptToFix) suppressFailure(test)
+    if (Object.hasOwn(test, 'isClearToSend')) releaseSubtestReports(test)
+    this.#settle(args)
+    if (!isReported) this.#finish({ status: 'fail', isLastAttempt: true })
+  }
+
+  /** Reports a test that was cancelled before it had the chance to run. */
+  reportCancelled () {
+    this.#isDone = true
+    this.#attempt = 1
+    this.#start()
+    this.#finish({ status: getTestStatus(this.#test), isLastAttempt: true })
+  }
+
+  /**
+   * @param {unknown[]} args
+   */
+  #settle (args) {
+    if (settledTests.has(this.#test)) return
+    settledTests.add(this.#test)
+    this.#originals.postRun.apply(this.#test, args)
+  }
+
+  #replaceTestFunction () {
+    const execution = this
+    const { fn } = this.#test
+    this.#test.fn = replaceFunction(fn, function (...args) {
+      return execution.runInContext(() => fn.apply(this, args))
+    })
+  }
+
+  /**
+   * Node.js runs the function in the async context where the test was declared, so the span has to be activated again.
+   *
+   * @template T
+   * @param {() => T} fn
+   * @returns {T}
+   */
+  runInContext (fn) {
+    return this.#ctx ? testFnCh.runStores(this.#ctx, fn) : fn()
+  }
+
+  #getTestInfo () {
+    const { configuration, currentStore } = this.#suite
+    return {
+      testName: this.testName,
+      testSuiteAbsolutePath: configuration.testSuiteAbsolutePath,
+      testStartLine: this.#test.loc?.line,
+      suiteStore: currentStore,
+      annotations: this.#annotations,
+      isNew: this.#isNew,
+      isModified: this.#isModified,
+      hasDynamicName: this.#hasDynamicName,
+      isAttemptToFix: this.isAttemptToFix,
+      isDisabled: this.isDisabled,
+      isQuarantined: this.isQuarantined,
+    }
+  }
+
+  /** @returns {RetryKind|undefined} */
+  get retryReason () {
+    return this.#attempt > 1 ? this.#retryKind : this.#ancestor?.retryReason
+  }
+
+  #start () {
+    const { retryReason } = this
+    this.#ctx = {
+      ...this.#getTestInfo(),
+      isRetry: retryReason !== undefined,
+      retryReason,
+      mightHitProbe: this.#usesFailedTestReplay && this.#attempt > 1,
+    }
+    if (this.#isDone) testStartCh.runStores(this.#ctx, noop)
+  }
+
+  get #usesFailedTestReplay () {
+    return this.#retryKind === 'atr' && this.#retryCount > 0 && Boolean(this.#suite.configuration.isDiEnabled)
+  }
+
+  #reportSkip () {
+    testSkipCh.publish(this.#getTestInfo())
+    this.#recordExecution('skip', 'skip')
+  }
+
+  /**
+   * Reports the attempt that just finished.
+   *
+   * @returns {Promise<boolean>} Whether the test has to run again.
+   */
+  async #judgeAttempt () {
+    const test = this.#test
+    const status = getTestStatus(test)
+    if (this.#attempt === 1) this.#adjustRetryCount(status)
+
+    const willRetry = this.#shouldRetry(status)
+    const promises = this.#finish({ status, isLastAttempt: !willRetry })
+    if (promises.wait) await promises.wait
+    return willRetry
+  }
+
+  /**
+   * How long a test takes decides how many times it is worth repeating.
+   *
+   * @param {'pass'|'fail'|'skip'} status
+   */
+  #adjustRetryCount (status) {
+    const { earlyFlakeDetectionRetryPolicy, isDynamicAtrEnabled, dynamicAtrBuckets } = this.#suite.configuration
+    const durationMs = this.#getDuration()
+
+    if (this.#retryKind === 'efd') {
+      this.#retryCount = getEfdRetryCountForDuration(durationMs, earlyFlakeDetectionRetryPolicy)
+      if (this.#retryCount === 0 && status !== 'skip') this.#earlyFlakeAbortReason = 'slow'
+    } else if (this.#retryKind === 'atr' && isDynamicAtrEnabled && this.#retryCount > 0) {
+      this.#retryCount = getDynamicAtrRetryCount(durationMs, earlyFlakeDetectionRetryPolicy, dynamicAtrBuckets)
+    }
+  }
+
+  #getDuration () {
+    const { startTime, endTime } = this.#test
+    return startTime === null || endTime === null ? 0 : Math.max(Number(endTime - startTime) / 1e6, 0)
+  }
+
+  /**
+   * @param {'pass'|'fail'|'skip'} status
+   */
+  #shouldRetry (status) {
+    // Nothing can run once an ancestor is cancelled.
+    if (status === 'skip' || this.#attempt > this.#retryCount || this.#test.outerSignal?.aborted) return false
+    switch (this.#retryKind) {
+      case 'atf': return status === 'pass'
+      case 'efd': return true
+      case 'atr': return status === 'fail'
+      default: return false
+    }
+  }
+
+  /**
+   * @param {{ status: 'pass'|'fail'|'skip', isLastAttempt: boolean }} attempt
+   * @returns {{ wait?: Promise<void> }}
+   */
+  #finish ({ status, isLastAttempt }) {
+    this.#statuses.push(status)
+
+    const ctx = this.#ctx
+    const statuses = [...this.#statuses]
+    const promises = {}
+    const error = status === 'fail' ? getTestError(this.#test) : undefined
+    const duration = this.#getDuration()
+    const heldReports = this.#heldReports
+    this.#heldReports = []
+
+    /** @param {boolean} isLastAncestorAttempt */
+    const report = (isLastAncestorAttempt) => {
+      const isFinal = isLastAttempt && isLastAncestorAttempt
+      for (const heldReport of heldReports) heldReport(isFinal)
+
+      const finalStatus = isFinal ? this.#getFinalStatus(statuses) : undefined
+      const hasFailed = statuses.includes('fail')
+      const isAttemptToFixResult = this.isAttemptToFix && isLastAttempt && status !== 'skip'
+      testFinishCh.publish({
+        ...ctx.currentStore,
+        status,
+        error,
+        duration,
+        finalStatus,
+        hasFailedAllRetries: isLastAttempt && this.#retryKind !== undefined && statuses.length > 1 &&
+          statuses.every(status => status === 'fail'),
+        attemptToFixPassed: isAttemptToFixResult && !hasFailed,
+        attemptToFixFailed: isAttemptToFixResult && hasFailed,
+        earlyFlakeAbortReason: this.#earlyFlakeAbortReason,
+        shouldSetProbe: this.#usesFailedTestReplay && statuses.length === 1 && !isLastAttempt,
+        mightHitProbe: ctx.mightHitProbe,
+        willRetry: !isLastAttempt,
+        promises,
+      })
+      this.#recordExecution(status, finalStatus)
+    }
+
+    // Whether this is the last execution of a subtest depends on whether the test that contains it runs again.
+    if (this.#ancestor?.isProvisional && !this.#ancestor.isDone) {
+      this.#ancestor.holdReport(report)
+    } else {
+      report(true)
+    }
+    return promises
+  }
+
+  get isDone () {
+    return this.#isDone
+  }
+
+  /**
+   * @param {(isLastAncestorAttempt: boolean) => void} report
+   */
+  holdReport (report) {
+    this.#heldReports.push(report)
+  }
+
+  /**
+   * @param {Array<'pass'|'fail'|'skip'>} statuses
+   * @returns {'pass'|'fail'|'skip'}
+   */
+  #getFinalStatus (statuses) {
+    if (statuses.at(-1) === 'skip') return 'skip'
+    if (this.isAttemptToFix) return statuses.includes('fail') ? 'fail' : 'pass'
+    if (this.isQuarantined || this.isDisabled) return 'skip'
+    if (statuses.includes('pass')) return 'pass'
+    return this.#ancestor?.suppressesFailures ? 'skip' : 'fail'
+  }
+
+  /** Whether the failures of the test, and of the subtests in it, do not fail the run. */
+  get suppressesFailures () {
+    return (this.isQuarantined && !this.isAttemptToFix) || Boolean(this.#ancestor?.suppressesFailures)
+  }
+
+  /**
+   * @param {'pass'|'fail'|'skip'} status
+   * @param {'pass'|'fail'|'skip'} [finalStatus]
+   */
+  #recordExecution (status, finalStatus) {
+    this.#suite.onExecution({
+      testName: this.testName,
+      status,
+      finalStatus,
+      isAttemptToFix: this.isAttemptToFix,
+      isDisabled: this.isDisabled,
+      isQuarantined: this.isQuarantined,
+      hasDynamicName: this.#hasDynamicName,
+    })
+  }
+
+  /** Makes the result that Node.js reports agree with every attempt, not just with the last one. */
+  #applyOutcome () {
+    const test = this.#test
+    if (test.passed || test.skipped) return
+
+    if (this.#retryKind === 'efd' && this.#statuses.includes('pass')) {
+      test.passed = true
+      test.error = null
+      // The failures of its subtests would make the test fail again.
+      for (const subtest of test.subtests) suppressFailure(subtest)
+      return
+    }
+    if (this.isQuarantined || (this.isDisabled && this.isAttemptToFix)) suppressFailure(test)
+  }
+}
+
+/**
+ * @param {NodeTest} test
+ */
+function isReportableTest (test) {
+  return test.parent !== null && !isHook(test) && !isSuite(test) && !isFileTest(test)
+}
+
+/**
+ * Takes over how Node.js runs tests.
+ *
+ * @param {object} prototype The prototype of the internal `Test` class.
+ * @param {RunnerHost} host
+ */
+function patchTestPrototype (prototype, host) {
+  const { run, postRun, createHook, getRunArgs } = prototype
+  const originals = { run, postRun }
+  /** @type {boolean|undefined} */
+  let isSupported
+
+  /**
+   * The fields only exist in instances, so they can not be checked before there is one.
+   *
+   * @param {NodeTest} test
+   */
+  function canManage (test) {
+    if (isSupported === undefined) {
+      isSupported = isSupportedTest(test)
+      if (!isSupported) log.warn('Test Optimization does not support node:test in Node.js %s', process.version)
+    }
+    return isSupported
+  }
+
+  /**
+   * @param {NodeTest} test
+   * @returns {TestExecution|undefined} Missing when the test has to run without Test Optimization.
+   */
+  function createExecution (test) {
+    try {
+      const suite = host.getSuite(test)
+      if (!suite) return
+      const execution = new TestExecution(test, suite, originals)
+      executions.set(test, execution)
+      return execution
+    } catch (error) {
+      log.error('Could not instrument the node:test test "%s"', test.name, error)
+    }
+  }
+
+  /**
+   * @param {NodeTest} test
+   * @param {() => Promise<void>} run
+   */
+  async function runFileTest (test, run) {
+    let hasStarted = false
+    try {
+      await host.runFileTest(test, () => {
+        hasStarted = true
+        return run()
+      })
+    } catch (error) {
+      log.error('Could not instrument the node:test file "%s"', test.name, error)
+      if (!hasStarted) await run()
+    }
+  }
+
+  /**
+   * @this {NodeTest}
+   * @param {...unknown} args
+   */
+  prototype.run = async function (...args) {
+    if (!canManage(this)) return run.apply(this, args)
+    if (this.parent !== null && isFileTest(this)) {
+      return runFileTest(this, () => run.apply(this, args))
+    }
+    if (!isReportableTest(this) || isFilteredTest(this)) return run.apply(this, args)
+
+    const { parent } = this
+    const ready = host.prepare(this)
+    if (ready) {
+      // Without this the parent would start more tests than its concurrency allows.
+      parent.activeSubtests++
+      try {
+        await ready
+      } finally {
+        parent.activeSubtests--
+      }
+      // It was cancelled, and reported, while waiting.
+      if (settledTests.has(this)) return
+    }
+
+    const execution = executions.has(this) ? undefined : createExecution(this)
+    return execution ? execution.run() : run.apply(this, args)
+  }
+
+  /**
+   * @this {NodeTest}
+   * @param {...unknown} args
+   */
+  prototype.postRun = function (...args) {
+    if (!canManage(this)) return postRun.apply(this, args)
+    if (this.parent === null) {
+      return host.finishRoot(this, () => postRun.apply(this, args))
+    }
+
+    const execution = executions.get(this)
+    if (execution) return execution.onPostRun(args)
+    // An ancestor calls this again for every test that is not printed yet, even if it had finished.
+    if (args.length > 0 && settledTests.has(this)) return
+
+    settledTests.add(this)
+    postRun.apply(this, args)
+
+    if (args.length > 0 && isReportableTest(this) && !this.filtered && !isFilteredTest(this)) {
+      createExecution(this)?.reportCancelled()
+    }
+  }
+
+  prototype.getRunArgs = function () {
+    const runArgs = getRunArgs.apply(this, arguments)
+    if (runArgs?.ctx) testByContext.set(runArgs.ctx, this)
+    return runArgs
+  }
+
+  prototype.createHook = function (name, fn, options) {
+    if (typeof fn !== 'function') return createHook.apply(this, arguments)
+
+    const hookFn = replaceFunction(fn, function (...args) {
+      const execution = executions.get(testByContext.get(args[0]))
+      return execution ? execution.runInContext(() => fn.apply(this, args)) : fn.apply(this, args)
+    })
+    return createHook.call(this, name, hookFn, options)
+  }
+}
+
+module.exports = { patchTestPrototype }

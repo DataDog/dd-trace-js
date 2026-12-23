@@ -61,6 +61,7 @@ const TEST_OPTIMIZATION_WORKER_EXPORTERS = new Set([
   exporters.CUCUMBER_WORKER,
   exporters.JEST_WORKER,
   exporters.MOCHA_WORKER,
+  exporters.NODE_TEST_WORKER,
   exporters.PLAYWRIGHT_WORKER,
   exporters.VITEST_WORKER,
 ])

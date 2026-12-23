@@ -25,6 +25,7 @@ module.exports = function getExporter (name) {
     case exporters.MOCHA_WORKER:
     case exporters.PLAYWRIGHT_WORKER:
     case exporters.VITEST_WORKER:
+    case exporters.NODE_TEST_WORKER:
       return require('./ci-visibility/exporters/test-worker')
   }
 

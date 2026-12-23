@@ -134,6 +134,7 @@ export interface GeneratedConfig {
   DD_LOGS_OTEL_ENABLED: boolean;
   DD_METRICS_OTEL_ENABLED: boolean;
   DD_MINI_AGENT_PATH: string | undefined;
+  DD_NODE_TEST_WORKER: string | undefined;
   DD_PIPELINE_EXECUTION_ID: string | undefined;
   DD_PLAYWRIGHT_WORKER: string | undefined;
   DD_PROFILING_ALLOCATION_ENABLED: boolean;
@@ -355,6 +356,7 @@ export interface GeneratedConfig {
   DD_TRACE_NODE_CHILD_PROCESS_ENABLED: boolean;
   DD_TRACE_NODE_REDIS_CLIENT_ENABLED: boolean;
   DD_TRACE_NODE_SERIALIZE_ENABLED: boolean;
+  DD_TRACE_NODE_TEST_ENABLED: boolean;
   DD_TRACE_NYC_ENABLED: boolean;
   DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP: string;
   DD_TRACE_OPENAI_AGENTS_ENABLED: boolean;
@@ -866,6 +868,7 @@ export interface GeneratedEnvVarConfig {
   DD_METRICS_OTEL_ENABLED: boolean;
   DD_MIN_COLD_START_DURATION: number;
   DD_MINI_AGENT_PATH: string | undefined;
+  DD_NODE_TEST_WORKER: string | undefined;
   DD_OPENAI_LOGS_ENABLED: boolean;
   DD_OPENAI_REALTIME_ENABLED: boolean;
   DD_OPENAI_REALTIME_SIDEBAND_AUDIO_RETRIEVAL_ENABLED: boolean;
@@ -1148,6 +1151,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_NODE_CHILD_PROCESS_ENABLED: boolean;
   DD_TRACE_NODE_REDIS_CLIENT_ENABLED: boolean;
   DD_TRACE_NODE_SERIALIZE_ENABLED: boolean;
+  DD_TRACE_NODE_TEST_ENABLED: boolean;
   DD_TRACE_NYC_ENABLED: boolean;
   DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP: string;
   DD_TRACE_OPENAI_AGENTS_ENABLED: boolean;

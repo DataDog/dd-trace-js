@@ -420,6 +420,7 @@ send it to tools whose schemas reject it.
 <h5 id="nats"></h5>
 <h5 id="net"></h5>
 <h5 id="next"></h5>
+<h5 id="node-test"></h5>
 <h5 id="nyc"></h5>
 <h5 id="openai"></h5>
 
@@ -571,6 +572,7 @@ Playback with missing per-response start events remains a live validation gap.
 * [nats](./interfaces/plugins.nats.html)
 * [net](./interfaces/plugins.net.html)
 * [next](./interfaces/plugins.next.html)
+* [node-test](./interfaces/plugins.node_test.html)
 * [nyc](./interfaces/plugins.nyc.html)
 * [openai](./interfaces/plugins.openai.html)
 * [openai-agents](./interfaces/plugins.openai_agents.html)
@@ -1242,6 +1244,12 @@ from `dd-trace/ci/test-annotations` shown below for Jest. Apply them to `it`, `t
 parameterized callbacks, including `only` and `skip` declarations. The annotations are
 preserved in serial and parallel workers. Native Mocha retries remain available when
 `noAutoRetry` excludes Datadog ATR, EFD, and Attempt to Fix.
+
+## node:test test automation exclusions
+
+The Node.js test runner supports the same `preventFailureSuppression` and `noAutoRetry`
+callback annotations from `dd-trace/ci/test-annotations` shown below for Jest. Apply them
+to `test` and `it` callbacks.
 
 ## Cucumber test automation exclusions
 

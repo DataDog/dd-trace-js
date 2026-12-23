@@ -16,6 +16,7 @@ const TEST_OPTIMIZATION_PLUGINS = new Set([
   'vitest',
   'cucumber',
   'mocha',
+  'node-test',
   'playwright',
 ])
 

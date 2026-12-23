@@ -1789,6 +1789,13 @@
         "default": null
       }
     ],
+    "DD_NODE_TEST_WORKER": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
     "DD_OPENAI_LOGS_ENABLED": [
       {
         "implementation": "A",
@@ -3858,6 +3865,13 @@
       }
     ],
     "DD_TRACE_NODE_SERIALIZE_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true"
+      }
+    ],
+    "DD_TRACE_NODE_TEST_ENABLED": [
       {
         "implementation": "A",
         "type": "boolean",

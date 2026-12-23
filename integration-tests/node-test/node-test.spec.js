@@ -1,0 +1,650 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const { execFileSync, spawn } = require('node:child_process')
+const { once } = require('node:events')
+const fs = require('node:fs')
+const path = require('node:path')
+
+const { FakeCiVisIntake } = require('../ci-visibility-intake')
+const {
+  assertObjectContains,
+  getCiVisAgentlessConfig,
+  getCiVisEvpProxyConfig,
+  sandboxCwd,
+  useSandbox,
+} = require('../helpers')
+
+const FIXTURES = 'ci-visibility/node-test'
+const NODE_MAJOR = Number(process.versions.node.split('.')[0])
+const TIMEOUT = 60_000
+
+/**
+ * @typedef {object} Span
+ * @property {string} name
+ * @property {Record<string, string>} meta
+ * @property {Record<string, number>} metrics
+ * @property {object} test_session_id
+ * @property {object} test_module_id
+ * @property {object} test_suite_id
+ */
+
+/**
+ * @param {string} name
+ */
+function fixture (name) {
+  return `${FIXTURES}/${name}`
+}
+
+describe(`node:test ${process.version}`, function () {
+  this.timeout(TIMEOUT)
+
+  /** @type {FakeCiVisIntake} */
+  let receiver
+  /** @type {string} */
+  let cwd
+  /** @type {import('node:child_process').ChildProcess|undefined} */
+  let childProcess
+
+  useSandbox(['mocha@11.7.5'], true)
+
+  before(() => {
+    cwd = sandboxCwd()
+  })
+
+  beforeEach(async () => {
+    receiver = await new FakeCiVisIntake().start()
+  })
+
+  afterEach(async () => {
+    childProcess?.kill()
+    childProcess = undefined
+    await receiver.stop()
+  })
+
+  /**
+   * Runs Node.js until it exits and returns everything that it reported.
+   *
+   * @param {string[]} args
+   * @param {{ env?: Record<string, string|undefined>, config?: typeof process.env }} [options]
+   */
+  async function run (args, { env, config = getCiVisAgentlessConfig(receiver.port) } = {}) {
+    const messages = []
+    const onMessage = message => messages.push(message)
+    receiver.on('message', onMessage)
+
+    let output = ''
+    childProcess = spawn(process.execPath, args, {
+      cwd,
+      // The tests that run this file with `node --test` would otherwise look like the coordinator.
+      env: { ...config, NODE_TEST_CONTEXT: undefined, ...env },
+    })
+    childProcess.stdout.on('data', chunk => { output += chunk })
+    childProcess.stderr.on('data', chunk => { output += chunk })
+    const [exitCode] = await once(childProcess, 'close')
+    receiver.off('message', onMessage)
+
+    const find = suffix => messages.filter(({ url }) => url.endsWith(suffix))
+    const events = find('/api/v2/citestcycle').flatMap(({ payload }) => payload.events)
+    /**
+     * @param {string} type
+     * @returns {Span[]}
+     */
+    const byType = type => events.filter(event => event.type === type).map(event => event.content)
+    const tests = byType('test')
+
+    return {
+      exitCode,
+      output,
+      messages,
+      tests,
+      suites: byType('test_suite_end'),
+      modules: byType('test_module_end'),
+      sessions: byType('test_session_end'),
+      find,
+      /** @param {string} name */
+      named: name => tests.filter(({ meta }) => meta['test.name'] === name),
+    }
+  }
+
+  /**
+   * @param {string[]} files
+   * @param {Parameters<typeof run>[1] & { flags?: string[] }} [options]
+   */
+  function runFiles (files, { flags = [], ...options } = {}) {
+    return run(['--test', ...flags, ...files.map(fixture)], options)
+  }
+
+  /**
+   * @param {Span[]} spans
+   * @param {string} tag
+   */
+  function tagValues (spans, tag) {
+    return spans.map(({ meta }) => meta[tag])
+  }
+
+  /**
+   * @param {string} suite
+   * @param {Record<string, object>} tests
+   */
+  function manageTests (suite, tests) {
+    receiver.setTestManagementTests({
+      'node-test': {
+        suites: {
+          [fixture(suite)]: {
+            tests: Object.fromEntries(Object.entries(tests).map(([name, properties]) => [name, { properties }])),
+          },
+        },
+      },
+    })
+  }
+
+  describe('reporting', () => {
+    const transports = {
+      agentless: getCiVisAgentlessConfig,
+      'evp proxy': getCiVisEvpProxyConfig,
+    }
+
+    for (const [name, getConfig] of Object.entries(transports)) {
+      it(`reports session, module, suites and tests (${name})`, async () => {
+        const { exitCode, find, tests, suites, modules, sessions } = await runFiles(
+          ['reporting.js', 'passing.js'],
+          { config: getConfig(receiver.port) }
+        )
+
+        assert.equal(exitCode, 1)
+        assert.equal(sessions.length, 1)
+        assert.equal(modules.length, 1)
+        assertObjectContains(sessions[0].meta, {
+          'test.framework': 'node-test',
+          'test.framework_version': process.versions.node,
+          'test.status': 'fail',
+          'test.type': 'test',
+        })
+        const [{ payload: { metadata } }] = find('/api/v2/citestcycle')
+        assert.match(metadata.test_levels['test.command'], /--test/)
+        assert.deepEqual(
+          Object.fromEntries(suites.map(({ meta }) => [meta['test.suite'], meta['test.status']])),
+          { [fixture('reporting.js')]: 'fail', [fixture('passing.js')]: 'pass' }
+        )
+
+        const statuses = Object.fromEntries(tests.map(({ meta }) => [meta['test.name'], meta['test.status']]))
+        assert.deepEqual(statuses, {
+          passes: 'pass',
+          fails: 'fail',
+          'is skipped': 'skip',
+          'is todo': 'skip',
+          'uses a callback': 'pass',
+          parent: 'pass',
+          'parent child': 'pass',
+          'suite first': 'pass',
+          'suite second': 'pass',
+          'broken hook does not run': 'fail',
+          adds: 'pass',
+        })
+
+        for (const test of tests) {
+          const suite = suites.find(({ meta }) => meta['test.suite'] === test.meta['test.suite'])
+          assert.deepEqual(test.test_suite_id, suite.test_suite_id)
+          assert.deepEqual(test.test_module_id, modules[0].test_module_id)
+          assert.deepEqual(test.test_session_id, sessions[0].test_session_id)
+          assert.equal(test.meta['test.source.file'], test.meta['test.suite'])
+          assert.equal(test.meta['test.final_status'], test.meta['test.status'])
+        }
+
+        const failed = tests.find(({ meta }) => meta['test.name'] === 'fails')
+        assert.equal(failed.meta['error.type'], 'AssertionError')
+        assert.match(failed.meta['error.stack'], /reporting\.js:8/)
+        assert.equal(failed.metrics['test.source.start'], 7)
+        assert.equal(failed.meta['test.codeowners'], '["@datadog-dd-trace-js"]')
+        const broken = tests.find(({ meta }) => meta['test.name'] === 'broken hook does not run')
+        assert.match(broken.meta['error.message'], /hook failed/)
+      })
+    }
+
+    it('does not change what Node.js prints', async () => {
+      const files = ['reporting.js', 'passing.js', 'load-error.js', 'exits.js']
+      const normalize = output => output
+        .split('\n')
+        .filter(line => /^ *(not )?ok |^# (tests|suites|pass|fail|cancelled|skipped|todo) /.test(line))
+      const flags = ['--test-reporter=tap']
+
+      const plain = await runFiles(files, { flags, env: { NODE_OPTIONS: '' } })
+      const traced = await runFiles(files, { flags })
+
+      assert.equal(plain.sessions.length, 0)
+      assert.equal(traced.sessions.length, 1)
+      assert.equal(traced.exitCode, plain.exitCode)
+      assert.notEqual(normalize(plain.output).length, 0)
+      assert.deepEqual(normalize(traced.output), normalize(plain.output))
+    })
+
+    it('reports ES modules', async () => {
+      const { exitCode, named } = await runFiles(['esm.mjs'])
+
+      assert.equal(exitCode, 0)
+      assert.deepEqual(tagValues(named('adds in esm'), 'test.status'), ['pass'])
+    })
+
+    it('reports files that can not be loaded', async () => {
+      const { exitCode, suites, sessions, tests } = await runFiles(['load-error.js'])
+
+      assert.equal(exitCode, 1)
+      assert.equal(tests.length, 0)
+      assert.deepEqual(tagValues(suites, 'test.status'), ['fail'])
+      assert.equal(suites[0].meta['error.message'], 'could not load')
+      assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
+    })
+
+    it('reports what finished before a test exits the process', async () => {
+      const { exitCode, suites, named } = await runFiles(['exits.js'])
+
+      assert.equal(exitCode, 1)
+      assert.deepEqual(tagValues(named('finishes'), 'test.status'), ['pass'])
+      assert.deepEqual(tagValues(suites, 'test.status'), ['fail'])
+    })
+
+    it('reports files that run without --test', async () => {
+      const { exitCode, suites, sessions, named } = await run([fixture('passing.js')])
+
+      assert.equal(exitCode, 0)
+      assert.equal(sessions.length, 1)
+      assert.deepEqual(tagValues(suites, 'test.suite'), [fixture('passing.js')])
+      assert.deepEqual(tagValues(named('adds'), 'test.status'), ['pass'])
+    })
+
+    it('reports run()', async () => {
+      const { exitCode, suites, sessions, named } = await run([fixture('programmatic.js')])
+
+      assert.equal(exitCode, 0)
+      assert.equal(sessions.length, 1)
+      assert.deepEqual(tagValues(suites, 'test.suite'), [fixture('passing.js')])
+      assert.deepEqual(tagValues(named('adds'), 'test.status'), ['pass'])
+    })
+
+    const isolationIt = NODE_MAJOR >= 24 ? it : it.skip
+
+    isolationIt('reports --test-isolation=none', async () => {
+      const { exitCode, suites, sessions, tests } = await runFiles(
+        ['passing.js', 'esm.mjs'],
+        { flags: ['--test-isolation=none'] }
+      )
+
+      assert.equal(exitCode, 0)
+      assert.equal(sessions.length, 1)
+      assert.deepEqual(tagValues(suites, 'test.suite').sort(), [fixture('esm.mjs'), fixture('passing.js')])
+      assert.equal(tests.length, 2)
+    })
+
+    isolationIt('reports --test-force-exit', async () => {
+      const { exitCode, sessions, named } = await runFiles(['open-handle.js'], { flags: ['--test-force-exit'] })
+
+      assert.equal(exitCode, 0)
+      assert.equal(sessions.length, 1)
+      assert.deepEqual(tagValues(named('leaves a handle open'), 'test.status'), ['pass'])
+    })
+
+    it('only reports the tests that --test-name-pattern selects', async () => {
+      const { tests } = await runFiles(['reporting.js'], { flags: ['--test-name-pattern=^passes$'] })
+
+      assert.deepEqual(tagValues(tests, 'test.name'), ['passes'])
+    })
+
+    it('does nothing when it is disabled', async () => {
+      const { exitCode, sessions, tests } = await runFiles(
+        ['passing.js'],
+        { env: { DD_TRACE_NODE_TEST_ENABLED: 'false' } }
+      )
+
+      assert.equal(exitCode, 0)
+      assert.equal(sessions.length, 0)
+      assert.equal(tests.length, 0)
+    })
+
+    it('leaves the session to other frameworks', async () => {
+      const { exitCode, sessions, tests } = await run(['node_modules/mocha/bin/mocha.js', fixture('inside-mocha.js')])
+
+      assert.equal(exitCode, 0)
+      assert.deepEqual(tagValues(sessions, 'test.framework'), ['mocha'])
+      assert.deepEqual(tagValues(tests, 'test.framework'), ['mocha'])
+    })
+
+    it('runs the tests when the backend fails', async () => {
+      receiver.setSettingsResponseCode(500)
+      const { exitCode, sessions, named } = await runFiles(['passing.js'])
+
+      assert.equal(exitCode, 0)
+      assert.equal(sessions.length, 1)
+      assert.deepEqual(tagValues(named('adds'), 'test.status'), ['pass'])
+    })
+
+    it('sends telemetry', async () => {
+      const { find } = await runFiles(['passing.js'], { env: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'true' } })
+
+      const series = find('/api/v2/apmtelemetry').flatMap(({ payload }) => payload.payload.series ?? [])
+      const finished = series
+        .filter(({ metric }) => metric === 'event_finished')
+        .flatMap(({ tags }) => tags.filter(tag => tag.startsWith('event_type:')))
+      assert.ok(series.some(({ metric }) => metric === 'test_session'))
+      for (const type of ['session', 'module', 'suite', 'test']) {
+        assert.ok(finished.includes(`event_type:${type}`), `missing ${type} in ${finished}`)
+      }
+    })
+  })
+
+  describe('auto test retries', () => {
+    it('retries failed tests', async () => {
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { exitCode, named } = await runFiles(['retries.js'])
+
+      assert.equal(exitCode, 0)
+      const flaky = named('eventually passes')
+      assert.deepEqual(tagValues(flaky, 'test.status'), ['fail', 'fail', 'pass'])
+      assert.deepEqual(tagValues(flaky, 'test.is_retry'), [undefined, 'true', 'true'])
+      assert.deepEqual(tagValues(flaky, 'test.retry_reason'), [undefined, 'auto_test_retry', 'auto_test_retry'])
+      assert.deepEqual(tagValues(flaky, 'test.final_status'), [undefined, undefined, 'pass'])
+      assert.deepEqual(tagValues(named('retries its subtests subtest'), 'test.status'), ['fail', 'pass'])
+      assert.deepEqual(tagValues(named('times out once'), 'test.status'), ['fail', 'pass'])
+      assert.deepEqual(tagValues(named('concurrent flaky'), 'test.status'), ['fail', 'pass'])
+      assert.deepEqual(tagValues(named('concurrent stable'), 'test.status'), ['pass'])
+    })
+
+    it('stops at the retry limit', async () => {
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { exitCode, named } = await runFiles(
+        ['never-passes.js'],
+        { env: { DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '2' } }
+      )
+
+      assert.equal(exitCode, 1)
+      const attempts = named('never passes')
+      assert.deepEqual(tagValues(attempts, 'test.status'), ['fail', 'fail', 'fail'])
+      assert.deepEqual(tagValues(attempts, 'test.has_failed_all_retries'), [undefined, undefined, 'true'])
+      assert.deepEqual(tagValues(attempts, 'test.final_status'), [undefined, undefined, 'fail'])
+    })
+
+    it('uses the dynamic retry buckets', async () => {
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { named } = await runFiles(['never-passes.js'], {
+        env: {
+          DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+          DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '3,1,1,1,1',
+        },
+      })
+
+      assert.equal(named('never passes').length, 4)
+    })
+
+    it('can be disabled locally', async () => {
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { named } = await runFiles(
+        ['never-passes.js'],
+        { env: { DD_CIVISIBILITY_FLAKY_RETRY_ENABLED: 'false' } }
+      )
+
+      assert.equal(named('never passes').length, 1)
+    })
+  })
+
+  describe('early flake detection', () => {
+    /**
+     * @param {number} retries
+     * @param {number} [faultyThreshold]
+     */
+    function enable (retries, faultyThreshold = 100) {
+      receiver.setSettings({
+        known_tests_enabled: true,
+        early_flake_detection: {
+          enabled: true,
+          slow_test_retries: { '5s': retries },
+          faulty_session_threshold: faultyThreshold,
+        },
+      })
+    }
+
+    it('retries new tests and passes if any attempt does', async () => {
+      enable(2)
+      receiver.setKnownTests({ 'node-test': { [fixture('efd.js')]: ['known'] } })
+      const { exitCode, sessions, tests, named, output } = await runFiles(['efd.js'])
+
+      assert.equal(exitCode, 1)
+      assert.equal(sessions[0].meta['test.early_flake.enabled'], 'true')
+      assert.deepEqual(tagValues(named('known'), 'test.is_new'), [undefined])
+      assert.deepEqual(tagValues(named('new'), 'test.is_new'), ['true', 'true', 'true'])
+      assert.deepEqual(tagValues(named('new'), 'test.retry_reason'), [
+        undefined, 'early_flake_detection', 'early_flake_detection',
+      ])
+      assert.deepEqual(tagValues(named('new and flaky'), 'test.status'), ['fail', 'pass', 'pass'])
+      assert.equal(named('new and flaky').at(-1).meta['test.final_status'], 'pass')
+      assert.equal(named('new and broken').at(-1).meta['test.has_failed_all_retries'], 'true')
+      assert.equal(named('new and broken').at(-1).meta['test.final_status'], 'fail')
+
+      const dynamic = tests.filter(({ meta }) => meta['test.name'].startsWith('new with a dynamic name'))
+      assert.deepEqual(tagValues(dynamic, '_dd.has_dynamic_name'), ['true', 'true', 'true'])
+      assert.match(output, /new with a dynamic name/)
+    })
+
+    it('does not retry tests that are too slow', async () => {
+      enable(0)
+      receiver.setKnownTests({ 'node-test': { [fixture('efd.js')]: ['known'] } })
+      const { named } = await runFiles(['efd.js'])
+
+      assert.deepEqual(tagValues(named('new'), 'test.early_flake.abort_reason'), ['slow'])
+    })
+
+    it('is disabled when too many tests are new', async () => {
+      enable(2, 0)
+      receiver.setKnownTests({ 'node-test': { 'other-suite.js': ['known'] } })
+      const { sessions, named } = await runFiles(['efd.js'])
+
+      assert.equal(sessions[0].meta['test.early_flake.abort_reason'], 'faulty')
+      assert.deepEqual(tagValues(named('new'), 'test.is_new'), [undefined])
+    })
+
+    it('is disabled when known tests can not be fetched', async () => {
+      enable(2)
+      receiver.setKnownTestsResponseCode(500)
+      const { named } = await runFiles(['efd.js'])
+
+      assert.deepEqual(tagValues(named('new'), 'test.is_new'), [undefined])
+    })
+  })
+
+  describe('impacted tests', () => {
+    const git = (...args) => execFileSync('git', args, { cwd, stdio: 'ignore' })
+
+    before(() => {
+      git('checkout', '-b', 'node-test-feature')
+      fs.appendFileSync(path.join(cwd, fixture('passing.js')), '\n// Modified\n')
+      git('add', fixture('passing.js'))
+      git('commit', '-m', 'modify passing.js')
+    })
+
+    after(() => {
+      git('checkout', '-')
+      git('branch', '-D', 'node-test-feature')
+    })
+
+    it('retries the tests of modified files', async () => {
+      receiver.setSettings({
+        impacted_tests_enabled: true,
+        known_tests_enabled: true,
+        early_flake_detection: { enabled: true, slow_test_retries: { '5s': 2 }, faulty_session_threshold: 100 },
+      })
+      receiver.setKnownTests({
+        'node-test': { [fixture('passing.js')]: ['adds'], [fixture('esm.mjs')]: ['adds in esm'] },
+      })
+      const { named } = await runFiles(['passing.js', 'esm.mjs'], { env: { GITHUB_BASE_REF: '' } })
+
+      assert.deepEqual(tagValues(named('adds'), 'test.is_modified'), ['true', 'true', 'true'])
+      assert.deepEqual(tagValues(named('adds'), 'test.is_new'), [undefined, undefined, undefined])
+      assert.deepEqual(tagValues(named('adds in esm'), 'test.is_modified'), [undefined])
+    })
+  })
+
+  describe('test management', () => {
+    it('quarantines, disables and attempts to fix tests', async () => {
+      receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 3 } })
+      manageTests('management.js', {
+        quarantined: { quarantined: true },
+        'quarantined parent': { quarantined: true },
+        disabled: { disabled: true },
+        fixed: { attempt_to_fix: true, quarantined: true },
+        'not fixed': { attempt_to_fix: true, disabled: true },
+      })
+      const { exitCode, output, sessions, named } = await runFiles(['management.js'])
+
+      assert.equal(exitCode, 0)
+      assert.equal(sessions[0].meta['test.test_management.enabled'], 'true')
+
+      const [quarantined] = named('quarantined')
+      assertObjectContains(quarantined.meta, {
+        'test.status': 'fail',
+        'test.final_status': 'skip',
+        'test.test_management.is_quarantined': 'true',
+      })
+      assert.equal(named('quarantined parent child')[0].meta['test.final_status'], 'skip')
+
+      const [disabled] = named('disabled')
+      assertObjectContains(disabled.meta, {
+        'test.status': 'skip',
+        'test.test_management.is_test_disabled': 'true',
+      })
+      assert.doesNotMatch(output, /DISABLED TEST RAN/)
+
+      const fixed = named('fixed')
+      assert.deepEqual(tagValues(fixed, 'test.status'), ['pass', 'pass', 'pass', 'pass'])
+      assert.equal(fixed[1].meta['test.retry_reason'], 'attempt_to_fix')
+      assert.equal(fixed.at(-1).meta['test.test_management.attempt_to_fix_passed'], 'true')
+
+      const notFixed = named('not fixed')
+      assert.deepEqual(tagValues(notFixed, 'test.status'), ['pass', 'fail'])
+      assert.equal(notFixed.at(-1).meta['test.test_management.attempt_to_fix_passed'], 'false')
+      assert.match(output, /attempt.to.fix/i)
+    })
+
+    it('fails the run without the remote setting', async () => {
+      receiver.setSettings({ test_management: { enabled: false } })
+      manageTests('management.js', { quarantined: { quarantined: true } })
+      const { exitCode, named } = await runFiles(['management.js'])
+
+      assert.equal(exitCode, 1)
+      assert.equal(named('quarantined')[0].meta['test.test_management.is_quarantined'], undefined)
+    })
+
+    it('honors the annotations', async () => {
+      receiver.setSettings({
+        flaky_test_retries_enabled: true,
+        flaky_test_retries_count: 2,
+        test_management: { enabled: true },
+      })
+      manageTests('annotations.js', { 'must fail': { quarantined: true } })
+      const { exitCode, named } = await runFiles(['annotations.js'])
+
+      assert.equal(exitCode, 1)
+      assert.equal(named('must fail').at(-1).meta['test.final_status'], 'fail')
+      assert.equal(named('no auto retry').length, 1)
+    })
+  })
+
+  describe('test impact analysis', () => {
+    const settings = { itr_enabled: true, code_coverage: true, tests_skipping: true }
+
+    it('skips suites and reports the coverage of the others', async () => {
+      receiver.setSettings(settings)
+      receiver.setSuitesToSkip([
+        { type: 'suite', attributes: { suite: fixture('never-passes.js') } },
+        { type: 'suite', attributes: { suite: fixture('unskippable.js') } },
+      ])
+      const { exitCode, find, sessions, suites, tests } = await runFiles(
+        ['never-passes.js', 'unskippable.js', 'passing.js', 'esm.mjs']
+      )
+
+      assert.equal(exitCode, 0)
+      assertObjectContains(sessions[0], {
+        meta: {
+          'test.itr.tests_skipping.enabled': 'true',
+          '_dd.ci.itr.tests_skipped': 'true',
+          'test.itr.unskippable': 'true',
+          'test.itr.forced_run': 'true',
+        },
+        metrics: { 'test.itr.tests_skipping.count': 1 },
+      })
+      const bySuite = Object.fromEntries(suites.map(suite => [suite.meta['test.suite'], suite]))
+      assertObjectContains(bySuite[fixture('never-passes.js')].meta, {
+        'test.status': 'skip',
+        'test.skipped_by_itr': 'true',
+      })
+      assertObjectContains(bySuite[fixture('unskippable.js')].meta, {
+        'test.status': 'pass',
+        'test.itr.unskippable': 'true',
+        'test.itr.forced_run': 'true',
+      })
+      assert.ok(tests.every(({ meta }) => meta['test.suite'] !== fixture('never-passes.js')))
+
+      const coverages = find('/api/v2/citestcov')
+        .flatMap(({ payload }) => payload)
+        .flatMap(({ content }) => content?.coverages ?? [])
+        .map(({ files }) => files.map(({ filename }) => filename).sort())
+      for (const name of ['passing.js', 'esm.mjs']) {
+        const coverage = coverages.find(files => files.includes(fixture(name)))
+        assert.deepEqual(coverage, [fixture('lib/sum.js'), fixture(name)].sort())
+      }
+    })
+
+    it('does not skip suites when skipping is disabled', async () => {
+      receiver.setSettings({ ...settings, tests_skipping: false })
+      receiver.setSuitesToSkip([{ type: 'suite', attributes: { suite: fixture('passing.js') } }])
+      const { named, sessions } = await runFiles(['passing.js'])
+
+      assert.equal(named('adds').length, 1)
+      assert.equal(sessions[0].meta['test.itr.tests_skipping.enabled'], 'false')
+    })
+  })
+
+  describe('failed test replay', () => {
+    const settings = { flaky_test_retries_enabled: true, flaky_test_retries_count: 3, di_enabled: true }
+
+    it('captures the variables of the retried test', async () => {
+      receiver.setSettings(settings)
+      const { exitCode, find, named } = await runFiles(['replay.js'])
+
+      assert.equal(exitCode, 0)
+      const replayed = named('is replayed')
+      assert.deepEqual(tagValues(replayed, 'error.debug_info_captured'), [undefined, 'true', undefined])
+      const [log] = find('/api/v2/logs').flatMap(({ logMessage }) => logMessage)
+      assert.match(replayed[1].meta['_dd.debug.error.0.file'], /ci-visibility\/node-test\/lib\/sum\.js$/)
+      const [{ locals }] = Object.values(log.debugger.snapshot.captures.lines)
+      assert.deepEqual(locals.local, { type: 'number', value: '2' })
+    })
+
+    it('can be disabled locally', async () => {
+      receiver.setSettings(settings)
+      const { find, named } = await runFiles(
+        ['replay.js'],
+        { env: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: 'false' } }
+      )
+
+      assert.equal(named('is replayed').length, 3)
+      assert.equal(find('/api/v2/logs').length, 0)
+    })
+  })
+
+  const lcovIt = NODE_MAJOR >= 22 ? it : it.skip
+
+  lcovIt('uploads coverage reports', async () => {
+    receiver.setSettings({ coverage_report_upload_enabled: true })
+    fs.mkdirSync(path.join(cwd, 'coverage'), { recursive: true })
+    const { exitCode, find, sessions } = await runFiles(['passing.js'], {
+      flags: [
+        '--experimental-test-coverage',
+        '--test-reporter=lcov',
+        '--test-reporter-destination=coverage/lcov.info',
+      ],
+    })
+
+    assert.equal(exitCode, 0)
+    assert.equal(find('/api/v2/cicovreprt').length, 1)
+    assert.ok(sessions[0].metrics['test.code_coverage.lines_pct'] > 0)
+  })
+})

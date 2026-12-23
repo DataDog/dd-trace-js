@@ -1,0 +1,357 @@
+'use strict'
+
+// Everything that depends on the shape of Node.js' internal `Test` class lives here. None of it is public API, so
+// `isSupportedPrototype` and `isSupportedTest` have to accept it before anything else in this file is used.
+
+const PROTOTYPE_METHODS = ['run', 'postRun', 'createHook', 'getRunArgs', 'isClearToSend', 'start']
+
+const INSTANCE_FIELDS = [
+  'abortController',
+  'activeSubtests',
+  'diagnostics',
+  'endTime',
+  'error',
+  'fn',
+  'hooks',
+  'isTodo',
+  'name',
+  'parent',
+  'passed',
+  'pendingSubtests',
+  'readySubtests',
+  'reporter',
+  'root',
+  'signal',
+  'skipped',
+  'startTime',
+  'subtests',
+  'waitingOn',
+]
+
+// State that one execution of a test leaves behind. Not every Node.js version has all of it.
+const ATTEMPT_FIELDS = [
+  'abortController',
+  'activeSubtests',
+  'cancelled',
+  'diagnostics',
+  'endTime',
+  'error',
+  'finished',
+  'hooks',
+  'isTodo',
+  'message',
+  'mock',
+  'nextReportOrder',
+  'outputSubtestCount',
+  'passed',
+  'pendingSubtests',
+  'pendingSubtestsScheduled',
+  'plan',
+  'readySubtests',
+  'signal',
+  'skipped',
+  'startTime',
+  'subtests',
+  'subtestsPromise',
+  'unfinishedSubtests',
+  'waitingOn',
+]
+
+// Node.js 18 and 20 report the tests that a filter excludes as skipped tests.
+const FILTERED_TEST_MESSAGES = new Set(['test name does not match pattern', '\'only\' option not set'])
+
+const noop = () => {}
+
+/**
+ * The parts of Node.js' internal `Test` class that the instrumentation uses.
+ *
+ * @typedef {object} NodeTest
+ * @property {string} name
+ * @property {NodeTest|null} parent
+ * @property {NodeTest} root
+ * @property {Function} fn
+ * @property {boolean} passed
+ * @property {boolean} skipped
+ * @property {boolean} [isTodo]
+ * @property {boolean} [finished]
+ * @property {boolean} [filtered]
+ * @property {string[]} diagnostics
+ * @property {object[]} pendingSubtests
+ * @property {string|null} [message]
+ * @property {(Error & { code?: string, cause?: unknown, failureType?: string })|null} error
+ * @property {bigint|null} startTime
+ * @property {bigint|null} endTime
+ * @property {number} activeSubtests
+ * @property {NodeTest[]} subtests
+ * @property {Record<string, object[]|number>} hooks
+ * @property {Map<number, NodeTest>} readySubtests
+ * @property {Set<NodeTest>} [unfinishedSubtests]
+ * @property {AbortController} abortController
+ * @property {AbortSignal} signal
+ * @property {AbortSignal} [outerSignal]
+ * @property {import('node:events').EventEmitter & { end: () => void }} reporter
+ * @property {{ line: number, column: number, file: string }} [loc]
+ * @property {string} [entryFile]
+ * @property {string} [hookType]
+ * @property {string} [reportedType]
+ * @property {{ cwd?: string }} [config]
+ * @property {{ success?: boolean, watching?: boolean }} [harness]
+ * @property {() => boolean} isClearToSend
+ * @property {() => object} [getCtx]
+ *
+ * @typedef {Record<string, unknown>} AttemptSnapshot
+ */
+
+/**
+ * @param {object} prototype
+ */
+function isSupportedPrototype (prototype) {
+  return PROTOTYPE_METHODS.every(method => typeof prototype[method] === 'function')
+}
+
+/**
+ * @param {NodeTest} test
+ */
+function isSupportedTest (test) {
+  return INSTANCE_FIELDS.every(field => Object.hasOwn(test, field)) &&
+    Array.isArray(test.subtests) &&
+    Array.isArray(test.hooks?.beforeEach) &&
+    typeof test.root?.reporter?.end === 'function'
+}
+
+/**
+ * @param {NodeTest} test
+ */
+function isFileTest (test) {
+  return test.constructor.name === 'FileTest'
+}
+
+/**
+ * @param {NodeTest} test
+ */
+function isSuite (test) {
+  return test.reportedType === 'suite'
+}
+
+/**
+ * @param {NodeTest} test
+ */
+function isHook (test) {
+  return test.hookType !== undefined
+}
+
+/**
+ * @param {NodeTest} test
+ */
+function isFilteredTest (test) {
+  return test.skipped && FILTERED_TEST_MESSAGES.has(test.message)
+}
+
+/**
+ * Returns the test name including its ancestors, as `--test-name-pattern` sees it.
+ *
+ * @param {NodeTest} test
+ */
+function getTestName (test) {
+  let { name } = test
+  for (let ancestor = test.parent; ancestor && ancestor.parent !== null; ancestor = ancestor.parent) {
+    name = `${ancestor.name} ${name}`
+  }
+  return name
+}
+
+/**
+ * Returns what made the test fail, instead of the error that Node.js wraps it with.
+ *
+ * @param {NodeTest} test
+ * @returns {Error|undefined}
+ */
+function getTestError (test) {
+  let { error } = test
+  // The tests of a suite that could not be set up are cancelled, which does not say what went wrong.
+  if (error?.failureType === 'cancelledByParent' && test.parent && isSuite(test.parent) && test.parent.error) {
+    error = test.parent.error
+  }
+  if (!error) return
+  const { cause } = error
+  return error.code === 'ERR_TEST_FAILURE' && cause !== null && typeof cause === 'object' && 'message' in cause
+    ? /** @type {Error} */ (cause)
+    : error
+}
+
+/**
+ * @param {NodeTest} test
+ * @returns {'pass'|'fail'|'skip'}
+ */
+function getTestStatus (test) {
+  if (test.skipped || test.isTodo) return 'skip'
+  return test.passed ? 'pass' : 'fail'
+}
+
+/**
+ * @param {NodeTest['hooks']} hooks
+ * @returns {NodeTest['hooks']}
+ */
+function copyHooks (hooks) {
+  const copy = Object.create(null)
+  for (const name of Object.keys(hooks)) {
+    const value = hooks[name]
+    copy[name] = Array.isArray(value) ? [...value] : value
+  }
+  return copy
+}
+
+/**
+ * @param {NodeTest} test
+ * @returns {AttemptSnapshot}
+ */
+function takeSnapshot (test) {
+  const snapshot = {}
+  for (const field of ATTEMPT_FIELDS) {
+    if (Object.hasOwn(test, field)) snapshot[field] = test[field]
+  }
+  return snapshot
+}
+
+/**
+ * Takes the snapshot that later attempts start from. It has to be taken before the test runs.
+ *
+ * @param {NodeTest} test
+ * @returns {AttemptSnapshot}
+ */
+function takeInitialSnapshot (test) {
+  const snapshot = takeSnapshot(test)
+  snapshot.hooks = copyHooks(test.hooks)
+  snapshot.diagnostics = [...snapshot.diagnostics]
+  return snapshot
+}
+
+/**
+ * Returns the test to the state it had before running. Containers are replaced rather than emptied because the
+ * snapshot of the previous attempt still refers to them.
+ *
+ * @param {NodeTest} test
+ * @param {AttemptSnapshot} initialSnapshot
+ */
+function resetTest (test, initialSnapshot) {
+  const { readySubtests, unfinishedSubtests } = test
+  Object.assign(test, initialSnapshot)
+
+  test.hooks = copyHooks(test.hooks)
+  test.diagnostics = [...test.diagnostics]
+  test.subtests = []
+  test.pendingSubtests = []
+  const { constructor: ReadySubtests } = readySubtests
+  test.readySubtests = new ReadySubtests()
+  if (unfinishedSubtests) {
+    const { constructor: UnfinishedSubtests } = unfinishedSubtests
+    test.unfinishedSubtests = new UnfinishedSubtests()
+  }
+  test.startTime = null
+  test.abortController = new AbortController()
+  test.signal = test.abortController.signal
+
+  // Newer versions reuse the test context, and its assertions keep counting towards the plan of the first attempt.
+  if (typeof test.getCtx === 'function') {
+    const TestContext = test.getCtx().constructor
+    const context = new TestContext(test)
+    test.getCtx = () => context
+  }
+}
+
+/**
+ * Ends an attempt the way Node.js would, without telling the parent of the test. This cancels the subtests that are
+ * still running and fails the test if any subtest failed.
+ *
+ * @param {NodeTest} test
+ * @param {(this: NodeTest) => void} postRun
+ */
+function settleAttempt (test, postRun) {
+  const { parent, reporter, outerSignal } = test
+  // Inheriting keeps whatever else Node.js reads from them working, and it only writes to the copies.
+  const parentCopy = Object.create(parent, {
+    activeSubtests: { value: 0, writable: true },
+    outputSubtestCount: { value: 0, writable: true },
+    addReadySubtest: { value: noop },
+    processPendingSubtests: { value: noop },
+    processReadySubtestRange: { value: noop },
+  })
+  // Node.js walks up the ancestors until it finds the one that is its own root.
+  if (parent.root === parent) Object.defineProperty(parentCopy, 'root', { value: parentCopy })
+  test.parent = parentCopy
+  test.reporter = Object.create(reporter, { complete: { value: noop } })
+  // Keep listening for cancellations, because the test may run again.
+  test.outerSignal = undefined
+  try {
+    postRun.call(test)
+  } finally {
+    test.parent = parent
+    test.reporter = reporter
+    test.outerSignal = outerSignal
+  }
+}
+
+/**
+ * Keeps Node.js from printing the subtests of an attempt that might be discarded.
+ *
+ * @param {NodeTest} test
+ */
+function holdSubtestReports (test) {
+  test.isClearToSend = () => false
+}
+
+/**
+ * @param {NodeTest} test
+ */
+function releaseSubtestReports (test) {
+  delete test.isClearToSend
+}
+
+/**
+ * Makes Node.js report the failure of a test, and of the subtests that caused it, without failing the run.
+ *
+ * @param {NodeTest} test
+ */
+function suppressFailure (test) {
+  if (test.passed) return
+  test.isTodo = true
+  for (const subtest of test.subtests) {
+    suppressFailure(subtest)
+  }
+}
+
+/**
+ * Replaces a function that Node.js calls. Node.js checks the number of parameters to detect callbacks.
+ *
+ * @template {Function} T
+ * @param {T} original
+ * @param {(this: unknown, ...args: unknown[]) => unknown} replacement
+ * @returns {T}
+ */
+function replaceFunction (original, replacement) {
+  Object.defineProperties(replacement, {
+    length: { value: original.length, configurable: true },
+    name: { value: original.name, configurable: true },
+  })
+  return /** @type {T} */ (/** @type {unknown} */ (replacement))
+}
+
+module.exports = {
+  getTestError,
+  getTestName,
+  getTestStatus,
+  holdSubtestReports,
+  isFileTest,
+  isFilteredTest,
+  isHook,
+  isSuite,
+  isSupportedPrototype,
+  isSupportedTest,
+  noop,
+  releaseSubtestReports,
+  replaceFunction,
+  resetTest,
+  settleAttempt,
+  suppressFailure,
+  takeInitialSnapshot,
+}
