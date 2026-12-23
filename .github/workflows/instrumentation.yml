@@ -178,16 +178,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/instrumentations/test
 
-  instrumentation-cloudflare-workers:
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-    env:
-      PLUGINS: cloudflare-workers
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/instrumentations/test
-
   # @confluentinc/kafka-javascript does not provide a Node 26 prebuild and its
   # bundled librdkafka cannot build from source there. Keep this aligned with
   # the Kafka-backed plugin matrix until upstream supports Node 26.

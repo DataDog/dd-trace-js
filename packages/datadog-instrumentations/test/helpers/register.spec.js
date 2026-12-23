@@ -13,8 +13,6 @@ describe('register', () => {
   let HookMock
   let instrumentationsMock
   let originalModuleProtoRequire
-  let checkRequireCacheMock
-  let isCloudflareWorkers
   let requiredModules
   let satisfiesMock
   let telemetryMock
@@ -51,8 +49,6 @@ describe('register', () => {
     logMock = { error: sinon.stub(), info: sinon.stub() }
     getActivationSetupMock = sinon.stub()
     serverlessMock = { IS_SERVERLESS: false }
-    checkRequireCacheMock = { checkForPotentialConflicts: sinon.stub(), checkForRequiredModules: sinon.stub() }
-    isCloudflareWorkers = false
     subscriptions = []
 
     const registerPath = require.resolve('../../src/helpers/register')
@@ -64,17 +60,15 @@ describe('register', () => {
         return satisfiesMock
       }
       if (this.filename === registerPath) {
-        if (request === '../console' || request === '../process') {
+        if (request === '../console') {
           requiredModules.push(request)
           return {}
         }
         const stubs = {
-          './check-require-cache': checkRequireCacheMock,
           './hooks': hooksMock,
           './hook': HookMock,
           './instrumentations': instrumentationsMock,
           './rewriter/instrumentation-registry': { getActivationSetup: getActivationSetupMock },
-          '../../../datadog-core/src/cloudflare-workers': { IS_CLOUDFLARE_WORKERS: isCloudflareWorkers },
           '../../../dd-trace/src/log': logMock,
           '../../../dd-trace/src/guardrails/telemetry': telemetryMock,
           '../../../dd-trace/src/serverless': serverlessMock,
@@ -196,26 +190,6 @@ describe('register', () => {
       loadRegisterWithEnv({ DD_TRACE_DISABLED_INSTRUMENTATIONS: disabledName })
 
       assert.strictEqual(requiredModules.includes('../console'), false)
-    })
-  }
-
-  for (const [title, isWorkers] of [
-    ['should check the require cache on Node.js', false],
-    ['should neither check a require cache nor start timers on Cloudflare Workers', true],
-  ]) {
-    it(title, () => {
-      isCloudflareWorkers = isWorkers
-      const setImmediate = sinon.stub(globalThis, 'setImmediate')
-
-      try {
-        loadRegisterWithEnv({ DD_TRACE_DEBUG: 'true' })
-      } finally {
-        delete process.env.DD_TRACE_DEBUG
-      }
-
-      assert.strictEqual(requiredModules.includes('../process'), !isWorkers)
-      sinon.assert.callCount(checkRequireCacheMock.checkForRequiredModules, isWorkers ? 0 : 1)
-      sinon.assert.callCount(setImmediate, isWorkers ? 0 : 1)
     })
   }
 

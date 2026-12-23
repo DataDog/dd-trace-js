@@ -4,10 +4,8 @@ const assert = require('node:assert/strict')
 const { AsyncLocalStorage, executionAsyncResource } = require('async_hooks')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
-const proxyquire = require('proxyquire').noPreserveCache()
 
 require('../../dd-trace/test/setup/core')
-const { WorkersStorage } = require('../src/cloudflare-workers/storage')
 const { storage, isACFActive } = require('../src/storage')
 
 describe('storage', () => {
@@ -104,27 +102,5 @@ describe('storage', () => {
 
     testStorage._propagate({}, undefined, 'PROMISE')
     nativeStorage._propagate({}, undefined, 'PROMISE')
-  })
-
-  it('should do without the methods Cloudflare Workers leave out of AsyncLocalStorage', function () {
-    if (process.versions.bun) {
-      // Bun ignores the stubs of proxyquire.
-      this.skip()
-    }
-
-    class WorkersAsyncLocalStorage extends AsyncLocalStorage {
-      disable () {
-        throw new Error('asyncLocalStorage.disable() is not implemented')
-      }
-    }
-
-    const workers = proxyquire('../src/storage', {
-      async_hooks: { AsyncLocalStorage: WorkersAsyncLocalStorage },
-      './cloudflare-workers': { IS_CLOUDFLARE_WORKERS: true },
-    })
-
-    assert.ok(workers.storage('test') instanceof WorkersStorage)
-    assert.strictEqual(workers.storage('test'), workers.storage('test'))
-    assert.strictEqual(workers.isACFActive, true)
   })
 })

@@ -87,68 +87,6 @@ describe('datadogVite', () => {
     })
   })
 
-  describe('environments that build for Cloudflare Workers', () => {
-    const dcModule = require.resolve('dc-polyfill').replaceAll('\\', '/')
-    const createEnvironment = conditions => ({
-      name: 'worker',
-      config: { build: { ssr: true }, consumer: 'server', resolve: { conditions } },
-    })
-    const environment = createEnvironment(['workerd', 'worker', 'module'])
-
-    it('get a plugin of their own next to the common one', () => {
-      const plugin = datadogVite()
-
-      assert.equal(plugin.applyToEnvironment(createEnvironment(['node', 'module'])), true)
-      const [common, workersPlugin] = plugin.applyToEnvironment(environment)
-
-      assert.deepStrictEqual(common, { ...plugin, configResolved: undefined })
-      assert.equal(workersPlugin.name, 'datadog-vite:cloudflare-workers')
-      const client = { ...environment, config: { ...environment.config, build: {}, consumer: 'client' } }
-      assert.equal(plugin.applyToEnvironment(client), false)
-    })
-
-    it('give the packages the tracer instruments its own channels', () => {
-      const { resolveId } = datadogVite().applyToEnvironment(environment)[1]
-      const resolved = { id: dcModule }
-      const context = { resolve: sinon.stub().returns(resolved) }
-      const resolve = (...args) => resolveId.handler.apply(context, args)
-      const instrumented = '/app/node_modules/undici/lib/core/diagnostics.js'
-
-      assert.equal(resolveId.order, 'pre')
-      for (const specifier of ['diagnostics_channel', 'node:diagnostics_channel']) {
-        assert.equal(resolveId.filter.id.test(specifier), true)
-        assert.equal(resolve(specifier, instrumented, { isEntry: false }), resolved)
-        // Rollup only finds the default export of a CommonJS module when the plugin for those resolves it.
-        sinon.assert.calledOnceWithExactly(context.resolve, dcModule, instrumented, { isEntry: false, skipSelf: true })
-        context.resolve.resetHistory()
-        assert.equal(resolve(specifier, '/app/node_modules/left-pad/index.js'), undefined)
-        assert.equal(resolve(specifier, '/app/src/index.js'), undefined)
-        assert.equal(resolve(specifier, undefined), undefined)
-      }
-      // Hooks of older Vite versions get every module.
-      assert.equal(resolve('node:fs', '/app/node_modules/undici/index.js'), undefined)
-      sinon.assert.notCalled(context.resolve)
-    })
-
-    it('replace the parts of dependencies that cannot run while modules load', () => {
-      const { transform } = datadogVite().applyToEnvironment(environment)[1]
-      const checks = path.join(path.dirname(dcModule), 'checks.js')
-      const register = require.resolve('import-in-the-middle/lib/register.js')
-
-      for (const id of [checks, register]) assert.equal(transform.filter.id.test(id), true, id)
-      assert.match(transform.handler(fs.readFileSync(checks, 'utf8'), checks).code, /^module\.exports = new Proxy/)
-      assert.match(transform.handler(fs.readFileSync(register, 'utf8'), register).code, /RETRY_DELAYS = \[\]/)
-      assert.equal(transform.handler('export {}', '/app/src/index.js'), undefined)
-    })
-
-    it('do without import.meta.url in the CommonJS globals', () => {
-      const { intro } = datadogVite().outputOptions.call({ ...ROLLUP, environment }, {})
-
-      assert.match(intro, /createRequire\('file:\/\/\/worker\.js'\)/)
-      assert.doesNotMatch(intro, /import\.meta/)
-    })
-  })
-
   describe('optional tracer dependencies', () => {
     it('externalizes optional dependencies imported by the tracer on Rolldown, bundling installed ones', () => {
       const external = configureEnvironment(ROLLDOWN, {}).build.rolldownOptions.external

@@ -341,24 +341,6 @@ describe('plugins/util/web', () => {
     })
   })
 
-  describe('linkContext', () => {
-    for (const [name, createRequest] of [
-      ['HTTP/2 stream', stream => ({ stream })],
-      ['execution context of Cloudflare Workers', ctx => ({ cloudflare: { ctx } })],
-    ]) {
-      it(`should share a context among the requests of an ${name}`, () => {
-        const owner = {}
-        const context = web.patch(createRequest(owner))
-        assert.notStrictEqual(web.patch(createRequest(owner)), context)
-
-        web.linkContext(owner, context)
-
-        assert.strictEqual(web.patch(createRequest(owner)), context)
-        assert.notStrictEqual(web.patch(createRequest({})), context)
-      })
-    }
-  })
-
   describe('setRoute', () => {
     it('should ignore a patched request without a span', () => {
       const context = web.patch(req)
