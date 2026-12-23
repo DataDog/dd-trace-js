@@ -190,7 +190,7 @@ describe('dogstatsd', () => {
     })
   }
 
-  function createCustomMetrics (CustomMetricsCtor = CustomMetrics) {
+  function createCustomMetrics (CustomMetricsCtor = CustomMetrics, flushIntervalMs = 10_000) {
     return new CustomMetricsCtor({
       agent: {
         DD_TRACE_AGENT_URL: undefined,
@@ -198,6 +198,7 @@ describe('dogstatsd', () => {
       dogstatsd: {
         DD_DOGSTATSD_HOST: '127.0.0.1',
         DD_DOGSTATSD_PORT: 8125,
+        DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS: flushIntervalMs,
       },
       lookup: dns.lookup,
       runtimeMetrics: {
@@ -1297,6 +1298,34 @@ describe('dogstatsd', () => {
       }
     })
 
+    it('should flush via the configured interval', () => {
+      const clock = sinon.useFakeTimers({
+        toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+      })
+
+      try {
+        client = createCustomMetrics(CustomMetrics, 1000)
+
+        client.distribution('test.dist', 10)
+        clock.tick(999)
+
+        sinon.assert.notCalled(udp4.send)
+
+        clock.tick(1)
+
+        sinon.assert.calledOnce(udp4.send)
+        assert.strictEqual(udp4.send.firstCall.args[0].toString(), 'test.dist:10|d\n')
+
+        client.distribution('test.dist', 20)
+        clock.tick(1000)
+
+        sinon.assert.calledTwice(udp4.send)
+        assert.strictEqual(udp4.send.secondCall.args[0].toString(), 'test.dist:20|d\n')
+      } finally {
+        clock.restore()
+      }
+    })
+
     it('should send the Docker entity ID when available', () => {
       docker.entityId = 'ci-1234'
 
@@ -1321,6 +1350,7 @@ describe('dogstatsd', () => {
         dogstatsd: {
           DD_DOGSTATSD_HOST: '127.0.0.1',
           DD_DOGSTATSD_PORT: 8125,
+          DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS: 10_000,
         },
         lookup: dns.lookup,
         runtimeMetrics: {
@@ -1358,6 +1388,7 @@ describe('dogstatsd', () => {
         dogstatsd: {
           DD_DOGSTATSD_HOST: '127.0.0.1',
           DD_DOGSTATSD_PORT: 8125,
+          DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS: 10_000,
         },
         lookup: dns.lookup,
         runtimeMetrics: {

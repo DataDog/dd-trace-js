@@ -136,7 +136,8 @@ tracer.init({
   port: 7777,
   dogstatsd: {
     hostname: 'dsd-agent',
-    port: 8888
+    port: 8888,
+    flushIntervalMs: 1000
   },
   flushInterval: 1000,
   flushMinSpans: 500,
