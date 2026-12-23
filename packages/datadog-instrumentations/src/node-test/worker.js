@@ -30,6 +30,8 @@ class Worker {
   /** @type {Promise<void>|undefined} */
   #ready
   #isFinished = false
+  /** @type {Array<Promise<void>>} */
+  #errorsSent = []
   #mode
 
   /**
@@ -105,14 +107,14 @@ class Worker {
     if (this.#isFinished) return endReporter()
     this.#isFinished = true
 
-    const pending = [getChannelPromise(workerFinishCh), getChannelPromise(logSubmissionFlushCh)]
+    const pending = [
+      getChannelPromise(workerFinishCh),
+      getChannelPromise(logSubmissionFlushCh),
+      ...this.#errorsSent,
+    ]
     if (this.#mode === COVERAGE_MODE && this.#suite) {
       const files = takeCoverage(this.#suite.configuration.repositoryRoot)
-      if (files) {
-        pending.push(new Promise(resolve => {
-          this.#send(NODE_TEST_WORKER_COVERAGE_PAYLOAD_CODE, files, () => resolve())
-        }))
-      }
+      if (files) pending.push(this.#send(NODE_TEST_WORKER_COVERAGE_PAYLOAD_CODE, files))
     }
     Promise.all(pending).then(endReporter)
   }
@@ -122,30 +124,29 @@ class Worker {
    * @param {boolean} isSuiteFailure
    */
   #sendError (error, isSuiteFailure) {
-    this.#send(NODE_TEST_WORKER_ERROR_PAYLOAD_CODE, {
+    this.#errorsSent.push(this.#send(NODE_TEST_WORKER_ERROR_PAYLOAD_CODE, {
       isSuiteFailure,
       name: error?.name,
       message: error?.message ?? String(error),
       stack: error?.stack,
-    })
+    }))
   }
 
   /**
    * @param {number} code
    * @param {unknown} payload
-   * @param {() => void} [onDone]
+   * @returns {Promise<void>} Resolves once it is sent, or once it is clear that it can not be.
    */
-  #send (code, payload, onDone = noop) {
-    if (!process.connected || !process.send) {
-      onDone()
-      return
-    }
-    try {
-      process.send([code, payload], onDone)
-    } catch (error) {
-      log.error('Could not send node:test data to the coordinator', error)
-      onDone()
-    }
+  #send (code, payload) {
+    return new Promise(resolve => {
+      if (!process.connected || !process.send) return resolve()
+      try {
+        process.send([code, payload], () => resolve())
+      } catch (error) {
+        log.error('Could not send node:test data to the coordinator', error)
+        resolve()
+      }
+    })
   }
 }
 

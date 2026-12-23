@@ -39,6 +39,7 @@ const testSkipCh = channel('ci:node-test:test:skip')
  * @property {'pass'|'fail'|'skip'} status
  * @property {'pass'|'fail'|'skip'} [finalStatus] Only present in the last execution of a test.
  * @property {boolean} isAttemptToFix
+ * @property {boolean} isAttemptToFixIncomplete Whether the test passed, but could not run as many times as needed.
  * @property {boolean} isDisabled
  * @property {boolean} isQuarantined
  * @property {boolean} hasDynamicName
@@ -126,6 +127,13 @@ class TestExecution {
   #isRetryPrevented = false
   /** @type {Array<(isLastAncestorAttempt: boolean) => void>} */
   #heldReports = []
+  /**
+   * The outcomes that each subtest had in the attempts of the tests that contain it. Only the outermost test uses it,
+   * because the others start from scratch in every attempt.
+   *
+   * @type {Map<string, Array<'pass'|'fail'|'skip'>>}
+   */
+  #subtestOutcomes = new Map()
 
   /**
    * @param {NodeTest} test
@@ -432,6 +440,7 @@ class TestExecution {
     const promises = {}
     const error = status === 'fail' ? getTestError(this.#test) : undefined
     const duration = this.#getDuration()
+    const outcomes = isLastAttempt ? this.#recordOutcome() : []
     const heldReports = this.#heldReports
     this.#heldReports = []
 
@@ -440,9 +449,10 @@ class TestExecution {
       const isFinal = isLastAttempt && isLastAncestorAttempt
       for (const heldReport of heldReports) heldReport(isFinal)
 
-      const finalStatus = isFinal ? this.#getFinalStatus(statuses) : undefined
+      const finalStatus = isFinal ? this.#getFinalStatus(status, outcomes) : undefined
       const hasFailed = statuses.includes('fail')
       const isAttemptToFixResult = this.isAttemptToFix && isLastAttempt && status !== 'skip'
+      const isAttemptToFixIncomplete = isAttemptToFixResult && !hasFailed && this.#isRetryPrevented
       testFinishCh.publish({
         ...ctx.currentStore,
         execution: this,
@@ -452,8 +462,7 @@ class TestExecution {
         finalStatus,
         hasFailedAllRetries: isLastAttempt && this.#retryKind !== undefined && statuses.length > 1 &&
           statuses.every(status => status === 'fail'),
-        // One execution does not say whether the test is fixed.
-        attemptToFixPassed: isAttemptToFixResult && !hasFailed && !this.#isRetryPrevented,
+        attemptToFixPassed: isAttemptToFixResult && !hasFailed && !isAttemptToFixIncomplete,
         attemptToFixFailed: isAttemptToFixResult && hasFailed,
         earlyFlakeAbortReason: this.#earlyFlakeAbortReason,
         shouldSetProbe: this.#usesFailedTestReplay && statuses.length === 1 && !isLastAttempt,
@@ -461,12 +470,11 @@ class TestExecution {
         willRetry: !isLastAttempt,
         promises,
       })
-      this.#recordExecution(status, finalStatus)
+      this.#recordExecution(status, finalStatus, isAttemptToFixIncomplete)
     }
 
-    // Whether this is the last execution of a subtest depends on whether the test that contains it runs again.
-    if (this.#ancestor?.isProvisional && !this.#ancestor.isDone) {
-      this.#ancestor.holdReport(report)
+    if (this.#ancestor) {
+      this.#ancestor.reportInside(report)
     } else {
       report(true)
     }
@@ -478,22 +486,66 @@ class TestExecution {
   }
 
   /**
-   * @param {(isLastAncestorAttempt: boolean) => void} report
+   * @param {TestExecution} execution
    */
-  holdReport (report) {
-    this.#heldReports.push(report)
+  isInside (execution) {
+    return this === execution || Boolean(this.#ancestor?.isInside(execution))
   }
 
   /**
-   * @param {Array<'pass'|'fail'|'skip'>} statuses
+   * Reports something that happened inside the test. Whether it is final depends on whether the test runs again.
+   *
+   * @param {(isLastAncestorAttempt: boolean) => void} report
+   */
+  reportInside (report) {
+    if (this.isProvisional && !this.#isDone) {
+      this.#heldReports.push(report)
+    } else {
+      report(true)
+    }
+  }
+
+  /**
+   * Adds the outcome of all the attempts to the ones from earlier attempts of the tests that contain this one.
+   *
+   * @returns {Array<'pass'|'fail'|'skip'>}
+   */
+  #recordOutcome () {
+    const hasPassed = !this.isAttemptToFix && this.#statuses.includes('pass')
+    const outcome = hasPassed ? 'pass' : /** @type {'pass'|'fail'|'skip'} */ (this.#statuses.at(-1))
+    if (!this.#ancestor?.isProvisional) return [outcome]
+
+    const { name, parent } = this.#test
+    // Names do not have to be unique.
+    const position = parent.subtests.filter(subtest => subtest.name === name).indexOf(this.#test)
+    const key = JSON.stringify([this.testName, position])
+    const outcomesByKey = this.#outermost.#subtestOutcomes
+    const outcomes = outcomesByKey.get(key) ?? []
+    outcomes.push(outcome)
+    outcomesByKey.set(key, outcomes)
+    return outcomes
+  }
+
+  /** @returns {TestExecution} */
+  get #outermost () {
+    return this.#ancestor ? this.#ancestor.#outermost : this
+  }
+
+  /** Whether one failure is enough for the test to fail, no matter how many times it passes. */
+  get #hasToPassAlways () {
+    return this.isAttemptToFix || Boolean(this.#ancestor?.#hasToPassAlways)
+  }
+
+  /**
+   * @param {'pass'|'fail'|'skip'} status
+   * @param {Array<'pass'|'fail'|'skip'>} outcomes
    * @returns {'pass'|'fail'|'skip'}
    */
-  #getFinalStatus (statuses) {
-    if (statuses.at(-1) === 'skip') return 'skip'
-    if (this.isAttemptToFix) return statuses.includes('fail') ? 'fail' : 'pass'
-    if (this.isQuarantined || this.isDisabled) return 'skip'
-    if (statuses.includes('pass')) return 'pass'
-    return this.suppressesFailures ? 'skip' : 'fail'
+  #getFinalStatus (status, outcomes) {
+    if (status === 'skip') return 'skip'
+    if (!this.isAttemptToFix && (this.isQuarantined || this.isDisabled)) return 'skip'
+    if (this.#hasToPassAlways ? !outcomes.includes('fail') : outcomes.includes('pass')) return 'pass'
+    return !this.isAttemptToFix && this.suppressesFailures ? 'skip' : 'fail'
   }
 
   /** Attempt to fix takes precedence, because what matters is whether the test still fails. */
@@ -503,20 +555,28 @@ class TestExecution {
 
   /** Whether the failures of the test, and of the subtests in it, do not fail the run. */
   get suppressesFailures () {
+    if (this.#hasPassedEarlyFlakeDetection) return true
     if (this.mustFail) return false
     return this.#isFailureSuppressed || Boolean(this.#ancestor?.suppressesFailures)
+  }
+
+  /** One attempt that passes is enough. */
+  get #hasPassedEarlyFlakeDetection () {
+    return this.#retryKind === 'efd' && this.#statuses.includes('pass')
   }
 
   /**
    * @param {'pass'|'fail'|'skip'} status
    * @param {'pass'|'fail'|'skip'} [finalStatus]
+   * @param {boolean} [isAttemptToFixIncomplete]
    */
-  #recordExecution (status, finalStatus) {
+  #recordExecution (status, finalStatus, isAttemptToFixIncomplete = false) {
     this.#suite.onExecution({
       testName: this.testName,
       status,
       finalStatus,
       isAttemptToFix: this.isAttemptToFix,
+      isAttemptToFixIncomplete,
       isDisabled: this.isDisabled,
       isQuarantined: this.isQuarantined,
       hasDynamicName: this.#hasDynamicName,
@@ -528,7 +588,7 @@ class TestExecution {
     const test = this.#test
     if (test.passed || test.skipped) return
 
-    if (this.#retryKind === 'efd' && this.#statuses.includes('pass')) {
+    if (this.#hasPassedEarlyFlakeDetection) {
       test.passed = true
       test.error = null
       // The failures of its subtests would make the test fail again.
@@ -553,10 +613,11 @@ function isReportableTest (test) {
  * @param {RunnerHost} host
  */
 function patchTestPrototype (prototype, host) {
-  const { run, postRun, createHook, getRunArgs } = prototype
+  const { run, postRun, createHook, getRunArgs, start } = prototype
   const originals = { run, postRun }
   /** @type {boolean|undefined} */
   let isSupported
+  let isSuitePatched = false
 
   /**
    * The fields only exist in instances, so they can not be checked before there is one.
@@ -608,11 +669,65 @@ function patchTestPrototype (prototype, host) {
    * @param {NodeTest} suite
    */
   function reportSuiteFailure (suite) {
-    try {
-      host.reportSuiteFailure(suite)
-    } catch (error) {
-      log.error('Could not report the failure of the node:test suite "%s"', suite.name, error)
+    const execution = getAncestorExecution(suite)
+    /** @param {boolean} isFinal */
+    const report = (isFinal) => {
+      if (!isFinal || execution?.suppressesFailures) return
+      try {
+        host.reportSuiteFailure(suite)
+      } catch (error) {
+        log.error('Could not report the failure of the node:test suite "%s"', suite.name, error)
+      }
     }
+    if (execution) {
+      execution.reportInside(report)
+    } else {
+      report(true)
+    }
+  }
+
+  /**
+   * Waits until the host is ready.
+   *
+   * @param {NodeTest} test
+   * @returns {Promise<boolean>} Whether the test still has to run.
+   */
+  async function prepare (test) {
+    const ready = host.prepare(test)
+    if (!ready) return true
+
+    const { parent } = test
+    // Without this the parent would start more tests than its concurrency allows.
+    parent.activeSubtests++
+    try {
+      await ready
+    } finally {
+      parent.activeSubtests--
+    }
+    // It might have been cancelled, and reported, while waiting.
+    return !settledTests.has(test)
+  }
+
+  /**
+   * Suites have their own `run`. They have to wait before they start, so that it does not count towards their timeout.
+   *
+   * @param {{ run: (this: NodeTest, ...args: unknown[]) => Promise<void> }} suitePrototype
+   */
+  function patchSuitePrototype (suitePrototype) {
+    const { run } = suitePrototype
+    suitePrototype.run = async function (...args) {
+      if (!canManage(this) || isFilteredTest(this) || await prepare(this)) return run.apply(this, args)
+    }
+  }
+
+  /** @this {NodeTest} */
+  prototype.start = function () {
+    if (!isSuitePatched && isSuite(this)) {
+      isSuitePatched = true
+      const suitePrototype = Object.getPrototypeOf(this)
+      if (Object.hasOwn(suitePrototype, 'run') && suitePrototype !== prototype) patchSuitePrototype(suitePrototype)
+    }
+    return start.apply(this, arguments)
   }
 
   /**
@@ -625,20 +740,7 @@ function patchTestPrototype (prototype, host) {
       return runFileTest(this, () => run.apply(this, args))
     }
     if (!isReportableTest(this) || isFilteredTest(this)) return run.apply(this, args)
-
-    const { parent } = this
-    const ready = host.prepare(this)
-    if (ready) {
-      // Without this the parent would start more tests than its concurrency allows.
-      parent.activeSubtests++
-      try {
-        await ready
-      } finally {
-        parent.activeSubtests--
-      }
-      // It was cancelled, and reported, while waiting.
-      if (settledTests.has(this)) return
-    }
+    if (!await prepare(this)) return
 
     const execution = executions.has(this) ? undefined : createExecution(this)
     return execution ? execution.run() : run.apply(this, args)

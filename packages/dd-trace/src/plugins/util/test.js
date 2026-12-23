@@ -594,6 +594,7 @@ module.exports = {
   getTestParentSpan,
   isMarkedAsUnskippable,
   getTestSuitePath,
+  getTestOptimizationIdentity,
   getCodeOwnersFileEntries,
   getCodeOwnersForFilename,
   assignTestCommonTags,

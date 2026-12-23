@@ -94,7 +94,7 @@ const noop = () => {}
  * @property {string} [entryFile]
  * @property {string} [hookType]
  * @property {string} [reportedType]
- * @property {{ cwd?: string }} [config]
+ * @property {{ cwd?: string, forceExit?: boolean }} [config]
  * @property {{ success?: boolean, watching?: boolean }} [harness]
  * @property {() => boolean} isClearToSend
  * @property {() => object} [getCtx]
@@ -331,6 +331,30 @@ function holdReporterEnd (root, postRun) {
 }
 
 /**
+ * When it is forced to exit, Node.js does it as soon as the reporters have written their files, without emitting
+ * `beforeExit`. This gives something that needs those files the time to finish. It does not affect the application when
+ * it exits by itself.
+ *
+ * @param {NodeTest} root
+ * @param {() => Promise<void>} finish
+ */
+function delayForcedExit (root, finish) {
+  if (!root.config?.forceExit) return
+
+  const { exit } = process
+  /**
+   * @param {...(number|string|undefined)} args
+   */
+  function delayedExit (...args) {
+    const isForcedExit = String(new Error('exit').stack).includes('node:internal/test_runner/')
+    if (process.exit === delayedExit) process.exit = exit
+    if (!isForcedExit) return exit.apply(process, args)
+    finish().finally(() => exit.apply(process, args))
+  }
+  process.exit = /** @type {typeof process.exit} */ (delayedExit)
+}
+
+/**
  * Makes Node.js report the failure of a test, and of the subtests that caused it, without failing the run. Returns
  * whether there is a protected failure in it, which still fails the run.
  *
@@ -355,8 +379,11 @@ function suppressFailure (test, isProtected) {
  * @param {NodeTest} test
  */
 function hasOwnFailure (test) {
-  return Boolean(test.error) && !test.passed && !test.isTodo && !test.skipped &&
-    test.error?.failureType !== 'subtestsFailed'
+  if (!test.error || test.passed || test.isTodo || test.skipped) return false
+  const { failureType } = test.error
+  // The parent says why it was cancelled, unless it is the root test.
+  if (failureType === 'cancelledByParent') return test.parent === test.root
+  return failureType !== 'subtestsFailed'
 }
 
 /**
@@ -376,6 +403,7 @@ function replaceFunction (original, replacement) {
 }
 
 module.exports = {
+  delayForcedExit,
   getTestError,
   getTestName,
   getTestStatus,

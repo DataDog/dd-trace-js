@@ -1,7 +1,7 @@
 'use strict'
 
-const fs = require('node:fs')
 const path = require('node:path')
+const { fileURLToPath } = require('node:url')
 
 const { getChannelPromise } = require('../helpers/channel')
 const { channel } = require('../helpers/instrument')
@@ -12,8 +12,13 @@ const {
   NODE_TEST_WORKER_LOGS_PAYLOAD_CODE,
   NODE_TEST_WORKER_TELEMETRY_PAYLOAD_CODE,
   NODE_TEST_WORKER_TRACE_PAYLOAD_CODE,
+  TEST_FINAL_STATUS,
+  TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED,
+  TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX,
+  TEST_NAME,
   TEST_STATUS,
   collectTestOptimizationSummariesFromTraces,
+  getTestOptimizationIdentity,
   isMarkedAsUnskippable,
   logTestOptimizationSummary,
   recordAttemptToFixExecution,
@@ -21,7 +26,7 @@ const {
 } = require('../../../dd-trace/src/plugins/util/test')
 const { fetchConfiguration, getDefaultConfiguration, getSuiteConfiguration, realpath } = require('./configuration')
 const { startFileProcess } = require('./file-process')
-const { getTestError, holdReporterEnd, isFileTest, noop, replaceFunction } = require('./internals')
+const { delayForcedExit, getTestError, holdReporterEnd, isFileTest, noop, replaceFunction } = require('./internals')
 
 const sessionStartCh = channel('ci:node-test:session:start')
 const sessionFinishCh = channel('ci:node-test:session:finish')
@@ -33,6 +38,8 @@ const logSubmissionFlushCh = channel('ci:log-submission:flush')
 const workerReportTraceCh = channel('ci:node-test:worker-report:trace')
 const workerReportLogsCh = channel('ci:node-test:worker-report:logs')
 const workerReportTelemetryCh = channel('ci:node-test:worker-report:telemetry')
+// Node.js publishes it for every `import()`, which is also how it loads test files into its own process.
+const moduleImportCh = channel('tracing:module.import:start')
 
 const SKIPPED_BY_TIA_MESSAGE = 'Skipped by Datadog Test Impact Analysis'
 
@@ -45,11 +52,11 @@ const frameworkVersion = process.versions.node
  *   currentStore: { testSuiteSpan?: object },
  *   finishTime?: number,
  *   hasExecutedTests: boolean,
- *   hasFailedNodeSuite?: boolean,
  *   hasFailedTests: boolean,
  *   hasTests: boolean,
  *   placeholder?: NodeTest,
- *   error?: Error
+ *   nodeSuiteError?: Error,
+ *   processError?: Error
  * }} Suite
  */
 
@@ -72,8 +79,9 @@ function getFileTestPath (test) {
  * Returns the file that declares a test that runs in this process.
  *
  * @param {NodeTest} test
+ * @param {Set<string>} importedFiles
  */
-function getInProcessTestPath (test) {
+function getInProcessTestPath (test, importedFiles) {
   const { entryFile, root } = test
   if (!entryFile) return process.argv[1] || test.loc?.file || process.cwd()
 
@@ -82,7 +90,9 @@ function getInProcessTestPath (test) {
 
   // Node.js resolves it from the directory of this process, even if `run` loaded the file from another one.
   const loadedFile = path.resolve(cwd, path.relative(process.cwd(), entryFile))
-  const isLoadedFile = !fs.existsSync(entryFile) ||
+  if (!importedFiles.has(loadedFile)) return entryFile
+  // Both can be part of the same run.
+  const isLoadedFile = !importedFiles.has(entryFile) ||
     root.subtests.some(subtest => subtest.entryFile === entryFile && subtest.loc?.file === loadedFile)
   return isLoadedFile ? loadedFile : entryFile
 }
@@ -101,7 +111,9 @@ class Session {
   #pendingSuites = new Set()
   /** @type {NodeTest[]} */
   #failedNodeSuites = []
+  #importedFiles
   #attemptToFixExecutions = new Map()
+  #numIncompleteAttemptsToFix = 0
   #newTestsWithDynamicNames = new Set()
   #numSkippedSuites = 0
   #hasUnskippableSuites = false
@@ -115,9 +127,11 @@ class Session {
 
   /**
    * @param {NodeTest} test The first test that runs.
+   * @param {Set<string>} importedFiles
    */
-  constructor (test) {
+  constructor (test, importedFiles) {
     this.#root = test.root
+    this.#importedFiles = importedFiles
     this.#isCoordinator = isFileTest(test)
     this.ready = this.#start().catch(error => {
       log.error('Could not start the node:test session', error)
@@ -131,7 +145,10 @@ class Session {
     // Node.js creates every file in the same turn, but the first one runs before the rest exist.
     await Promise.resolve()
 
-    const getPath = this.#isCoordinator ? getFileTestPath : getInProcessTestPath
+    /** @param {NodeTest} test */
+    const getPath = test => {
+      return this.#isCoordinator ? getFileTestPath(test) : getInProcessTestPath(test, this.#importedFiles)
+    }
     this.#configuration = await fetchConfiguration({
       frameworkVersion,
       suiteFiles: [...new Set(this.#root.subtests.map(getPath))],
@@ -181,7 +198,7 @@ class Session {
    * @returns {Suite|undefined}
    */
   getInProcessSuite (test) {
-    const filename = getInProcessTestPath(test)
+    const filename = getInProcessTestPath(test, this.#importedFiles)
     let suite = this.#suites.get(filename)
     if (!suite) {
       suite = this.#startSuite(filename)
@@ -211,8 +228,21 @@ class Session {
     }
     recordTestManagementExecution(execution)
     if (isAttemptToFix) recordAttemptToFixExecution(this.#attemptToFixExecutions, execution)
+    if (report.isAttemptToFixIncomplete) this.#onIncompleteAttemptToFix(suite.configuration.testSuite, testName)
     if (report.hasDynamicName) {
       this.#newTestsWithDynamicNames.add(`${suite.configuration.testSuite} › ${testName}`)
+    }
+  }
+
+  /**
+   * The summary would say that the test is fixed.
+   *
+   * @param {string} testSuite
+   * @param {string} testName
+   */
+  #onIncompleteAttemptToFix (testSuite, testName) {
+    if (this.#attemptToFixExecutions.delete(getTestOptimizationIdentity(testSuite, testName))) {
+      this.#numIncompleteAttemptsToFix++
     }
   }
 
@@ -283,12 +313,11 @@ class Session {
    */
   #finishFileTest (test, suite) {
     // The process exits successfully in some versions of Node.js if only a `describe` or its hooks failed.
-    if (test.passed && !suite.hasFailedNodeSuite) {
+    if (test.passed && !suite.nodeSuiteError) {
       this.#finishSuite(suite, suite.hasTests && !suite.hasExecutedTests ? 'skip' : 'pass')
       return
     }
-    // Failures of tests are in their own events.
-    this.#finishSuite(suite, 'fail', suite.hasFailedTests ? undefined : suite.error ?? getTestError(test))
+    this.#finishSuite(suite, 'fail', getSuiteError(suite) ?? (suite.hasFailedTests ? undefined : getTestError(test)))
   }
 
   /**
@@ -317,8 +346,7 @@ class Session {
         break
       case NODE_TEST_WORKER_ERROR_PAYLOAD_CODE: {
         const { isSuiteFailure, ...error } = payload
-        suite.error ??= Object.assign(new Error(error.message), error)
-        if (isSuiteFailure) suite.hasFailedNodeSuite = true
+        suite[isSuiteFailure ? 'nodeSuiteError' : 'processError'] ??= Object.assign(new Error(error.message), error)
       }
     }
   }
@@ -329,18 +357,27 @@ class Session {
    */
   #onWorkerTraces (suite, traces) {
     if (!Array.isArray(traces)) return
+    /** @type {string[]} */
+    const incompleteAttemptsToFix = []
     for (const trace of traces) {
       for (const { type, meta } of trace) {
         if (type !== 'test') continue
         suite.hasTests = true
         if (meta?.[TEST_STATUS] !== 'skip') suite.hasExecutedTests = true
         if (meta?.[TEST_STATUS] === 'fail') suite.hasFailedTests = true
+        if (meta?.[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX] === 'true' && meta[TEST_FINAL_STATUS] === 'pass' &&
+          meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED] === undefined) {
+          incompleteAttemptsToFix.push(meta[TEST_NAME])
+        }
       }
     }
     collectTestOptimizationSummariesFromTraces(traces, {
       attemptToFixExecutions: this.#attemptToFixExecutions,
       newTestsWithDynamicNames: this.#newTestsWithDynamicNames,
     })
+    for (const testName of incompleteAttemptsToFix) {
+      this.#onIncompleteAttemptToFix(suite.configuration.testSuite, testName)
+    }
     workerReportTraceCh.publish({ traces })
   }
 
@@ -365,14 +402,13 @@ class Session {
 
     for (const nodeSuite of this.#failedNodeSuites) {
       const suite = this.getInProcessSuite(nodeSuite)
-      if (suite) suite.error ??= getTestError(nodeSuite)
+      if (suite) suite.nodeSuiteError ??= getTestError(nodeSuite)
     }
     for (const suite of this.#suites.values()) {
       const { placeholder } = suite
-      if (placeholder?.passed === false) suite.error ??= getTestError(placeholder)
-      if (suite.hasFailedTests || suite.error) {
-        // Failures of tests are in their own events.
-        this.#finishSuite(suite, 'fail', suite.hasFailedTests ? undefined : suite.error)
+      if (placeholder?.passed === false) suite.nodeSuiteError ??= getTestError(placeholder)
+      if (suite.hasFailedTests || suite.nodeSuiteError) {
+        this.#finishSuite(suite, 'fail', getSuiteError(suite))
       } else {
         this.#finishSuite(suite, suite.hasTests && !suite.hasExecutedTests ? 'skip' : 'pass')
       }
@@ -402,11 +438,25 @@ class Session {
   }
 
   logSummary () {
+    const extraSections = this.#numIncompleteAttemptsToFix > 0
+      ? [`Attempt to fix incomplete: ${this.#numIncompleteAttemptsToFix} test(s) passed but could not be repeated, ` +
+          'because they have subtests that can not be retried.']
+      : []
     logTestOptimizationSummary({
+      extraSections,
       attemptToFixExecutions: this.#attemptToFixExecutions,
       newTestsWithDynamicNames: this.#newTestsWithDynamicNames,
     })
   }
+}
+
+/**
+ * Failures of tests are in their own events, and they are also what makes the process fail.
+ *
+ * @param {Suite} suite
+ */
+function getSuiteError (suite) {
+  return suite.nodeSuiteError ?? (suite.hasFailedTests ? undefined : suite.processError)
 }
 
 /**
@@ -429,6 +479,25 @@ class SessionHost {
   #sessions = new WeakMap()
   /** @type {NodeTest|undefined} */
   #activeRoot
+  /** @type {Set<string>} */
+  #importedFiles = new Set()
+
+  constructor () {
+    moduleImportCh.subscribe(this.#onImport)
+  }
+
+  /**
+   * @param {{ url: string|URL }} message
+   */
+  #onImport = ({ url }) => {
+    const href = String(url)
+    if (!href.startsWith('file:')) return
+    try {
+      this.#importedFiles.add(fileURLToPath(href))
+    } catch {
+      // It is up to Node.js to reject it.
+    }
+  }
 
   /**
    * @param {NodeTest} test
@@ -439,7 +508,9 @@ class SessionHost {
     // The plugin can only follow one session at a time.
     if (!session && !this.#activeRoot && sessionStartCh.hasSubscribers) {
       this.#activeRoot = root
-      session = new Session(test)
+      // Node.js loads every file before it runs the first test.
+      moduleImportCh.unsubscribe(this.#onImport)
+      session = new Session(test, this.#importedFiles)
       this.#sessions.set(root, session)
     }
     return session
@@ -500,18 +571,27 @@ class SessionHost {
     })
     Promise.all([sessionFinished, getChannelPromise(logSubmissionFlushCh)]).then(() => {
       this.#activeRoot = undefined
-      this.#uploadCoverageReportOnExit()
+      this.#uploadCoverageReportOnExit(root)
       endReporter()
       session.logSummary()
     })
   }
 
-  /** Reporters write their files after they end, which is the last thing that happens in the process. */
-  #uploadCoverageReportOnExit () {
+  /**
+   * Reporters write their files after they end, which is the last thing that happens in the process.
+   *
+   * @param {NodeTest} root
+   */
+  #uploadCoverageReportOnExit (root) {
+    /** @type {Promise<void>|undefined} */
+    let uploaded
+    const upload = () => {
+      uploaded ??= getChannelPromise(coverageReportCh, { rootDir: realpath(process.cwd()) })
+      return uploaded
+    }
+    delayForcedExit(root, upload)
     // Without `--test` Node.js finishes the tests in `beforeExit`, when `beforeExitHandlers` have already run.
-    process.once('beforeExit', () => {
-      getChannelPromise(coverageReportCh, { rootDir: realpath(process.cwd()) })
-    })
+    process.once('beforeExit', upload)
     // Node.js only emits it again if there was something else to do.
     setImmediate(noop)
   }
