@@ -394,23 +394,16 @@ function handleUnwrappedAPIPromise (apiProm, state, hasMappedChatStreams) {
         return Promise.resolve(interceptCtx?.onResult ? interceptCtx.onResult(body) : body).then(streamBody => {
           if (!tracing) return streamBody
 
-          let target = streamBody
-          /** @type {string | symbol} */
-          let iterator = Symbol.asyncIterator
           // Before 7.80, tee() uses the private iterator even on streams with an own async iterator.
-          if (!hasMappedChatStreams || !Object.hasOwn(streamBody, iterator)) {
-            if (streamBody.iterator) {
-              iterator = 'iterator'
-            } else {
-              target = streamBody.response.body
-            }
-          }
-
+          const usePublicIterator = hasMappedChatStreams && Object.hasOwn(streamBody, Symbol.asyncIterator)
+          const usePrivateIterator = !usePublicIterator && streamBody.iterator
+          const target = usePublicIterator || usePrivateIterator ? streamBody : streamBody.response.body
           if (target == null) return streamBody
 
           // Awaiting the APIPromise again can return the same stream.
           const wrappedStreams = state.wrappedStreams ??= new WeakSet()
           if (!wrappedStreams.has(target)) {
+            const iterator = usePrivateIterator ? 'iterator' : Symbol.asyncIterator
             shimmer.wrap(target, iterator, wrapStreamIterator(response, options, ctx))
             wrappedStreams.add(target)
           }
