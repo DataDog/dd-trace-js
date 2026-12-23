@@ -51,7 +51,7 @@ describe('integrations', () => {
   describe('openai', () => {
     const { getEvents } = useLlmObs({ plugin: 'openai' })
 
-    withVersions('openai', 'openai', '>=4', version => {
+    withVersions('openai', 'openai', '>=4', (version, _, resolvedVersion) => {
       const moduleRequirePath = `../../../../../../versions/openai@${version}`
       let realVersion
 
@@ -418,10 +418,225 @@ describe('integrations', () => {
       })
 
       describe('stream', function () {
+        const model = 'gpt-4o-mini'
+
+        function chatChunk (delta, finishReason = null) {
+          return {
+            id: 'chatcmpl-test',
+            object: 'chat.completion.chunk',
+            created: 1,
+            model,
+            choices: [{ index: 0, delta, finish_reason: finishReason }],
+          }
+        }
+
+        function requestChatStream (chunks) {
+          const sse = chunks.map(part => `data: ${JSON.stringify(part)}\n\n`).join('') + 'data: [DONE]\n\n'
+          const { constructor: OpenAI } = openai
+          const client = new OpenAI({
+            apiKey: 'test',
+            fetch: async () => new Response(sse, { headers: { 'content-type': 'text/event-stream' } }),
+          })
+
+          return client.chat.completions.create({
+            model: 'test-model-alias',
+            messages: [{ role: 'user', content: 'Hi' }],
+            stream: true,
+          })
+        }
+
+        async function readChunks (stream) {
+          const chunks = []
+          for await (const chunk of stream) {
+            chunks.push(chunk)
+          }
+          return chunks
+        }
+
         beforeEach(function () {
           if (semifies(realVersion, '<=4.1.0')) {
             this.skip()
           }
+        })
+
+        // Older SDKs can use the mutated flag to decode their already-dispatched response.
+        if (semifies(resolvedVersion, '>=7.80.0')) {
+          it('tags the response when the caller reuses the request options after dispatch', async () => {
+            const request = { model, messages: [{ role: 'user', content: 'Hi' }], stream: false }
+            const { constructor: OpenAI } = openai
+            const message = { role: 'assistant', content: 'Hello' }
+            const client = new OpenAI({
+              apiKey: 'test',
+              fetch: async (_url, options) => {
+                assert.strictEqual(JSON.parse(options.body).stream, false)
+                request.stream = true
+                return new Response(JSON.stringify({
+                  model,
+                  choices: [{ index: 0, message, finish_reason: 'stop' }],
+                }), { headers: { 'content-type': 'application/json' } })
+              },
+            })
+
+            const response = await client.chat.completions.create(request)
+            assert.deepStrictEqual(response.choices[0].message, message)
+            const { llmobsSpans } = await getEvents()
+            assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [message])
+          })
+        }
+
+        it('aggregates a chat stream once when the request is awaited twice', async () => {
+          const request = requestChatStream([
+            chatChunk({ role: 'assistant', content: 'Hello' }),
+            chatChunk({ content: ' world' }, 'stop'),
+          ])
+          const [stream, { data }] = await Promise.all([request, request.withResponse()])
+          assert.strictEqual(data, stream)
+          await readChunks(stream)
+
+          const { apmSpans, llmobsSpans } = await getEvents()
+          assert.strictEqual(apmSpans.filter(span => span.name === 'openai.request').length, 1)
+          assert.strictEqual(llmobsSpans.length, 1)
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [{ role: 'assistant', content: 'Hello world' }])
+        })
+
+        it('preserves chat chunks buffered for the slower tee branch', async () => {
+          const chunks = [
+            chatChunk({
+              role: 'assistant',
+              content: 'Hello',
+              tool_calls: [{
+                index: 2, id: 'call_other', type: 'function', function: { name: 'other', arguments: '{}' },
+              }, {
+                index: 0, id: '', type: 'function',
+              }],
+            }),
+            chatChunk({ tool_calls: [{ index: 0, id: 'call_test', function: { name: '', arguments: '{' } }] }),
+            chatChunk({ tool_calls: [{ index: 0, function: { arguments: { toString: 'invalid' } } }] }),
+            chatChunk({ tool_calls: [{ index: '0', function: { name: 'ignore', arguments: '{}' } }] }),
+            chatChunk({
+              content: ' world',
+              tool_calls: [{ index: 0, function: { name: 'lookup', arguments: '}' } }],
+            }, 'tool_calls'),
+          ]
+          const stream = await requestChatStream(chunks)
+          const [fast, slow] = stream.tee()
+          const fastChunks = await readChunks(fast)
+          const slowChunks = await readChunks(slow)
+
+          const { llmobsSpans } = await getEvents()
+          assert.deepStrictEqual(fastChunks, chunks)
+          assert.deepStrictEqual(slowChunks, chunks)
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [{
+            role: 'assistant',
+            content: 'Hello world',
+            tool_calls: [
+              { name: 'lookup', arguments: {}, type: 'function', tool_id: 'call_test' },
+              { name: 'other', arguments: {}, type: 'function', tool_id: 'call_other' },
+            ],
+          }])
+        })
+
+        it('passes through opaque chat stream records and still finishes the span', async () => {
+          const chunks = [{ type: 'ping' }, chatChunk({ role: 'assistant', content: 'Hello' }, 'stop')]
+          const stream = await requestChatStream(chunks)
+          assert.deepStrictEqual(await readChunks(stream), chunks)
+
+          const { llmobsSpans } = await getEvents()
+          assert.strictEqual(llmobsSpans[0].meta.model_name, model)
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [{ role: 'assistant', content: 'Hello' }])
+        })
+
+        it('records token usage from a chat stream with no choices', async () => {
+          const usage = { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 }
+          const chunks = [{ type: 'ping' }, { ...chatChunk({}), choices: [], usage }]
+          const stream = await requestChatStream(chunks)
+          assert.deepStrictEqual(await readChunks(stream), chunks)
+
+          const { llmobsSpans } = await getEvents()
+          assert.strictEqual(llmobsSpans[0].metrics.input_tokens, 7)
+          assert.strictEqual(llmobsSpans[0].metrics.output_tokens, 0)
+          assert.strictEqual(llmobsSpans[0].metrics.total_tokens, 7)
+        })
+
+        it('keeps token usage from an opaque stream record', async () => {
+          const usage = {
+            prompt_tokens: 7,
+            completion_tokens: 3,
+            total_tokens: 10,
+            prompt_tokens_details: { cached_tokens: 2, cache_write_tokens: { toString: 'invalid' } },
+          }
+          const chunks = [
+            { choices: [], usage },
+            { usage: {} },
+            { usage: { total_tokens: null } },
+            { usage: { prompt_tokens: { toString: 'invalid' }, completion_tokens: 1 } },
+            chatChunk({ role: 'assistant', content: 'Hello' }, 'stop'),
+          ]
+          const stream = await requestChatStream(chunks)
+          assert.deepStrictEqual(await readChunks(stream), chunks)
+
+          const { llmobsSpans } = await getEvents()
+          assert.strictEqual(llmobsSpans[0].metrics.total_tokens, 10)
+          assert.strictEqual(llmobsSpans[0].metrics.cache_read_input_tokens, 2)
+          assert.strictEqual(llmobsSpans[0].metrics.cache_write_input_tokens, undefined)
+          assert.strictEqual(llmobsSpans[0].meta.model_name, model)
+        })
+
+        it('aggregates valid sparse chat choices without coercing malformed data', async () => {
+          const first = chatChunk({ role: 'assistant', content: 'Hello' })
+          const withoutDelta = chatChunk(false)
+          withoutDelta.model = { toString: 'invalid' }
+          withoutDelta.choices[0].message = { tool_calls: {} }
+          const malformed = chatChunk({ content: { toString: 'invalid' } })
+          const last = {
+            ...first,
+            choices: [
+              { index: 'length', delta: { content: 'ignore' }, finish_reason: null },
+              { index: 1_000_000_000, delta: { role: 'assistant', content: 'Far' }, finish_reason: 'stop' },
+              { index: 1_000_000_001, message: { role: 'assistant', content: 'Fallback' }, finish_reason: null },
+            ],
+          }
+          const terminal = {
+            ...first,
+            choices: [{ index: 1_000_000_001, delta: { audio: { expires_at: 123 } }, finish_reason: 'stop' }],
+          }
+          const chunks = [
+            { ...first, model: 'empty-record-model', choices: [] }, withoutDelta, first, malformed, last, terminal,
+          ]
+          const stream = await requestChatStream(chunks)
+          assert.deepStrictEqual(await readChunks(stream), chunks)
+
+          const { apmSpans, llmobsSpans } = await getEvents()
+          assert.strictEqual(apmSpans[0].meta['openai.response.model'], model)
+          assert.strictEqual(llmobsSpans[0].meta.model_name, model)
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [
+            { role: 'assistant', content: 'Hello' },
+            { role: 'assistant', content: 'Far' },
+            { role: 'assistant', content: 'Fallback' },
+          ])
+        })
+
+        it('passes through custom or malformed chat tool fragments and still finishes the span', async () => {
+          const chunks = [
+            chatChunk({
+              role: 'assistant',
+              content: 'Hello',
+              tool_calls: [
+                { index: 0, id: 'call_custom', type: 'custom', custom: { name: 'lookup', input: 'Pa' } },
+                null,
+                { index: 1, id: 'call_partial', type: 'function', function: { name: 'partial' } },
+              ],
+            }),
+            chatChunk({ tool_calls: [{ index: 0, custom: { input: 'ris' } }] }, 'tool_calls'),
+          ]
+          const stream = await requestChatStream(chunks)
+          assert.deepStrictEqual(await readChunks(stream), chunks)
+          const { llmobsSpans } = await getEvents()
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [{
+            role: 'assistant',
+            content: 'Hello',
+            tool_calls: [{ name: 'partial', type: 'function', tool_id: 'call_partial' }],
+          }])
         })
 
         it('submits a streamed completion span', async () => {

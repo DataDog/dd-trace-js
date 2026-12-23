@@ -149,6 +149,20 @@ describe('openai interception', () => {
       applyShim(hookCallbacks, 'resources/chat/completions', 'Completions', Completions)
     })
 
+    it('leaves the SDK to handle a stream with no response body', async () => {
+      const body = { response: { body: null } }
+      const completions = new Completions()
+      completions._nextApiPromise = new FakeAPIPromise(body)
+      const handlers = { start () {} }
+      const request = tracingChannel('apm:openai:request')
+      request.subscribe(handlers)
+      try {
+        assert.strictEqual(await completions.create({ stream: true }), body)
+      } finally {
+        request.unsubscribe(handlers)
+      }
+    })
+
     it('calls original directly when nothing is subscribed', () => {
       const assistant = { role: 'assistant', content: 'Hello!' }
       const completions = new Completions()

@@ -1520,7 +1520,28 @@ describe('Plugin', () => {
                   object: 'chat.completion.chunk',
                   created: 1,
                   model: 'gpt-4o-mini',
-                  choices: [{ index: 0, delta: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' }],
+                  choices: [{
+                    index: 0,
+                    delta: {
+                      role: 'assistant',
+                      content: null,
+                      tool_calls: [{
+                        index: 0, id: 'call_test', type: 'custom', custom: { name: 'lookup', input: 'Paris' },
+                      }, {
+                        index: 1,
+                        id: 'call_partial',
+                        type: 'function',
+                        extra_content: { google: { thought_signature: 'test' } },
+                      }],
+                    },
+                    finish_reason: 'stop',
+                    logprobs: { content: [{ token: 'Hello', logprob: -0.1, bytes: null, top_logprobs: [] }] },
+                  }, {
+                    index: 1,
+                    delta: { tool_calls: [] },
+                    finish_reason: 'stop',
+                    content_filter_results: { hate: { filtered: false, severity: 'safe' } },
+                  }],
                 }
                 const terminalEvent = rejects ? JSON.stringify({ error: { message: errorMessage } }) : '[DONE]'
                 const { constructor: OpenAI } = openai
@@ -1550,6 +1571,9 @@ describe('Plugin', () => {
                   assert.deepStrictEqual(await iterator.next(), { value: undefined, done: true })
                 }
                 await checkTraces
+                if (!rejects) {
+                  sinon.assert.calledWithMatch(externalLoggerStub, { choices: chunk.choices })
+                }
               })
             }
           }
