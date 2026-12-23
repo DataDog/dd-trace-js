@@ -7,9 +7,7 @@ const { AUTO_KEEP } = require('../../../../ext/priority')
 const TRACE_ID_128 = '_dd.p.tid'
 
 class DatadogSpanContext {
-  constructor (props) {
-    props ||= {}
-
+  constructor (props = {}) {
     this._traceId = props.traceId
     this._spanId = props.spanId
     this._isRemote = props.isRemote ?? true

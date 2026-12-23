@@ -5,12 +5,12 @@ const fs = require('fs')
 const { getEnvironmentVariable } = require('./helper')
 
 class StableConfig {
-  constructor () {
-    this.warnings = [] // Logger hasn't been initialized yet, so we can't use log.warn
-    this.localEntries = {}
-    this.fleetEntries = {}
-    this.wasm_loaded = false
+  warnings = [] // Logger hasn't been initialized yet, so we can't use log.warn
+  localEntries = {}
+  fleetEntries = {}
+  wasm_loaded = false
 
+  constructor () {
     const { localConfigPath, fleetConfigPath } = this.#getStableConfigPaths()
 
     const localConfig = this.#readConfigFromPath(localConfigPath)

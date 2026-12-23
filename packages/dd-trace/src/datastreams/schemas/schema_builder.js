@@ -84,9 +84,7 @@ OpenApiSchema.PROPERTY = class {
 }
 
 class OpenApiComponents {
-  constructor () {
-    this.schemas = {}
-  }
+  schemas = {}
 }
 
 // This adds a single whitespace between entries without adding newlines.

@@ -81,11 +81,11 @@ function getMaxSamples (flushInterval, samplingInterval) {
 // Decorators add the labels of an event type's samples. Labels that many samples share are cached:
 // visitors don't modify labels.
 class GCDecorator {
-  constructor () {
-    this.kindLabels = []
-    this.reasonLabels = []
-    this.flagObj = {}
+  kindLabels = []
+  reasonLabels = []
+  flagObj = {}
 
+  constructor () {
     // Create labels for all GC performance flags and kinds of GC
     for (const [key, value] of Object.entries(constants)) {
       if (key.startsWith('NODE_PERFORMANCE_GC_FLAGS_')) {
@@ -241,10 +241,11 @@ const decoratorTypes = {
 class EventSerializer {
   #sampleCount = 0
 
+  /** @type {TimelineSample[]} */
+  samples = []
+  decorators = {}
+
   constructor (maxSamples) {
-    /** @type {TimelineSample[]} */
-    this.samples = []
-    this.decorators = {}
     this.maxSamples = maxSamples
   }
 

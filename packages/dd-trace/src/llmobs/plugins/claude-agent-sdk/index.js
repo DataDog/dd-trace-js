@@ -298,8 +298,7 @@ class ToolLlmObsPlugin extends LLMObsPlugin {
     const span = ctx.currentStore?.span
     if (!span) return
 
-    if (subagentToolIds.has(ctx.id)) {
-      subagentToolIds.delete(ctx.id)
+    if (subagentToolIds.delete(ctx.id)) {
       const description = ctx.input?.description
       this._tagger.changeKind(span, 'agent')
       if (description) this._tagger._setTag(span, NAME, `${ctx.name} (${description})`)

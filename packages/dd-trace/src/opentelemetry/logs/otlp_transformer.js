@@ -46,7 +46,7 @@ const NANOSECONDS_PER_SECOND = 1_000_000_000n
  * @param {import('@opentelemetry/api').HrTime} hrTime
  */
 function encodeHrTime (hrTime) {
-  return (BigInt(hrTime[0]) * NANOSECONDS_PER_SECOND + BigInt(hrTime[1])).toString()
+  return String(BigInt(hrTime[0]) * NANOSECONDS_PER_SECOND + BigInt(hrTime[1]))
 }
 
 /**
