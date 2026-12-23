@@ -31,8 +31,13 @@ describe('Span', () => {
   let id
   let tagger
   let log
+  let telemetryMetrics
+  let tracerMetrics
 
   beforeEach(() => {
+    tracerMetrics = { count: sinon.stub().returns({ inc: sinon.spy() }) }
+    telemetryMetrics = { manager: { namespace: sinon.stub().returns(tracerMetrics) } }
+
     sinon.stub(Date, 'now').returns(1500000000000)
 
     now = sinon.stub().returns(0)
@@ -69,6 +74,7 @@ describe('Span', () => {
       '../id': id,
       '../log': log,
       '../tagger': tagger,
+      '../telemetry/metrics': telemetryMetrics,
     })
   })
 
@@ -82,6 +88,35 @@ describe('Span', () => {
     assert.deepStrictEqual(span.context()._traceId, '123')
     assert.deepStrictEqual(span.context()._spanId, '123')
     assert.deepStrictEqual(span.context()._isRemote, false)
+  })
+
+  describe('trace segments created telemetry', () => {
+    it('should count a new segment for a local root without a parent', () => {
+      span = new Span(tracer, processor, prioritySampler, { operationName: 'operation' })
+
+      sinon.assert.calledWithExactly(tracerMetrics.count, 'trace_segments_created', ['new_continued:new'])
+    })
+
+    it('should count a continued segment for a local root with an extracted remote parent', () => {
+      const parent = new TextMapPropagator(getConfig()).extract({
+        'x-datadog-trace-id': '1234',
+        'x-datadog-parent-id': '5678',
+      })
+      tracerMetrics.count.resetHistory()
+
+      span = new Span(tracer, processor, prioritySampler, { operationName: 'operation', parent })
+
+      sinon.assert.calledWithExactly(tracerMetrics.count, 'trace_segments_created', ['new_continued:continued'])
+    })
+
+    it('should not count child spans of a local parent', () => {
+      const parent = new Span(tracer, processor, prioritySampler, { operationName: 'parent' })
+      tracerMetrics.count.resetHistory()
+
+      span = new Span(tracer, processor, prioritySampler, { operationName: 'child', parent: parent.context() })
+
+      sinon.assert.neverCalledWith(tracerMetrics.count, 'trace_segments_created')
+    })
   })
 
   it('should add itself to the context trace started spans', () => {
