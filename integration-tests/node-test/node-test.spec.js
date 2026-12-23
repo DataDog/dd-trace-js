@@ -537,6 +537,27 @@ describe(`node:test ${process.version}`, function () {
       assert.deepEqual(tagValues(named('concurrent same name'), 'error.message'), ['flaky', undefined])
     })
 
+    snapshotIt('keeps the snapshots of a finished test with the same name', async () => {
+      const file = fixture('finished-namesake-snapshot.js')
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { exitCode, named } = await run(['--test-update-snapshots', file])
+
+      assert.equal(exitCode, 1)
+      assert.equal(named('concurrent same name').length, 2)
+      const snapshots = fs.readFileSync(path.join(cwd, `${file}.snapshot`), 'utf8')
+      assert.match(snapshots, /of the flaky test/)
+      assert.match(snapshots, /of the finished test/)
+    })
+
+    snapshotIt('retries a test without snapshots while another one with the same name runs', async () => {
+      const file = fixture('namesake-without-snapshots.js')
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { exitCode, named } = await run(['--test-update-snapshots', file])
+
+      assert.equal(exitCode, 0)
+      assert.equal(named('concurrent same name').length, 3)
+    })
+
     it('does not mix subtests with the same name', async () => {
       receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 1 })
       const { exitCode, named } = await runFiles(['same-name-subtests.js'])

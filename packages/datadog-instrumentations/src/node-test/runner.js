@@ -12,12 +12,13 @@ const {
   getTestError,
   getTestName,
   getTestStatus,
+  hasOverlappingNamesake,
   hasOwnFailure,
+  hasUsedSnapshots,
   holdSubtestReports,
   isFileTest,
   isFilteredTest,
   isHook,
-  isSharingSnapshots,
   isSuite,
   isSupportedTest,
   noop,
@@ -137,6 +138,8 @@ class TestExecution {
   #assignedProperties
   /** @type {number|undefined} */
   #initialSnapshotNumber
+  /** @type {bigint|undefined} When the first attempt started. */
+  #startTime
   /** @type {Array<(isLastAncestorAttempt: boolean) => void>} */
   #heldReports = []
   /**
@@ -263,7 +266,6 @@ class TestExecution {
       if (this.#isDone) return
       if (!willRetry) break
 
-      restoreSnapshots(test, this.#getInitialSnapshotNumbers(test))
       resetTest(test, initialSnapshot)
       // `run` counts the test again.
       test.parent.activeSubtests--
@@ -404,9 +406,12 @@ class TestExecution {
   async #judgeAttempt () {
     const test = this.#test
     const status = getTestStatus(test)
+    this.#startTime ??= test.startTime ?? undefined
     if (this.#attempt === 1) this.#adjustRetryCount(status)
 
     const willRetry = this.#shouldRetry(status)
+    // Other tests can make snapshot assertions while this one waits.
+    if (willRetry) restoreSnapshots(test, this.#getInitialSnapshotNumbers(test))
     const promises = this.#finish({ status, isLastAttempt: !willRetry })
     if (promises.wait) await promises.wait
     return willRetry
@@ -439,9 +444,17 @@ class TestExecution {
    */
   #shouldRetry (status) {
     if (!this.#needsRetry(status)) return false
-    // Repeating the snapshot assertions would change the numbers of the other test.
-    this.#isRetryPrevented = hasUnretryableSubtest(this.#test) || isSharingSnapshots(this.#test)
+    this.#isRetryPrevented = hasUnretryableSubtest(this.#test) || this.#isSharingSnapshots()
     return !this.#isRetryPrevented
+  }
+
+  /**
+   * Whether repeating the snapshot assertions could change the ones of another test.
+   */
+  #isSharingSnapshots () {
+    const test = this.#test
+    return this.#startTime !== undefined && hasUsedSnapshots(test, this.#getInitialSnapshotNumbers(test)) &&
+      hasOverlappingNamesake(test, this.#startTime)
   }
 
   /**

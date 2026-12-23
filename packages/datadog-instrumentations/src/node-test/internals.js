@@ -304,20 +304,38 @@ function escapeSnapshotKey (key) {
 }
 
 /**
- * Whether a test that is running takes its snapshot numbers from the same place, because it has the same name.
+ * Whether the tests with these names have made snapshot assertions.
  *
  * @param {NodeTest} test
+ * @param {Map<string, number|undefined>} initialNumbers By snapshot name.
  */
-function isSharingSnapshots (test) {
-  if (!getSnapshotFile(test)) return false
-  for (let current = test; current.parent; current = current.parent) {
-    const { name, parent } = current
-    const isShared = parent.subtests.some(other => {
-      return other !== current && other.name === name && other.startTime !== null && other.endTime === null
-    })
-    if (isShared) return true
+function hasUsedSnapshots (test, initialNumbers) {
+  const nameCounts = getSnapshotFile(test)?.nameCounts
+  if (!nameCounts) return false
+  for (const [name, initialNumber] of initialNumbers) {
+    if (nameCounts.get(name) !== initialNumber) return true
   }
   return false
+}
+
+/**
+ * Whether another test with the same full name has been running at some point since the given time. Node.js numbers the
+ * snapshots of both together.
+ *
+ * @param {NodeTest} test
+ * @param {bigint} since
+ */
+function hasOverlappingNamesake (test, since) {
+  const names = []
+  for (let current = test; current.parent; current = current.parent) names.push(current.name)
+
+  let namesakes = [test.root]
+  for (const name of names.reverse()) {
+    namesakes = namesakes.flatMap(({ subtests }) => subtests.filter(subtest => subtest.name === name))
+  }
+  return namesakes.some(other => {
+    return other !== test && other.startTime !== null && (other.endTime === null || other.endTime >= since)
+  })
 }
 
 /**
@@ -509,13 +527,14 @@ module.exports = {
   getTestError,
   getTestName,
   getTestStatus,
+  hasOverlappingNamesake,
   hasOwnFailure,
+  hasUsedSnapshots,
   holdReporterEnd,
   holdSubtestReports,
   isFileTest,
   isFilteredTest,
   isHook,
-  isSharingSnapshots,
   isSuite,
   isSupportedPrototype,
   isSupportedTest,
