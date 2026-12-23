@@ -636,6 +636,70 @@ versions.forEach((version) => {
       assert.strictEqual(code, 0)
     })
 
+    // No-worker setup requires Vitest >=3.2.6.
+    for (const [mode, run] of [['worker', it], ['no-worker-init', newerVitestIt]]) {
+      run(`retries only modified and new tests in a changed file with EFD (${mode})`, async () => {
+        const suite = 'ci-visibility/vitest-tests/concurrent-impacted-test.mjs'
+        const modified = 'concurrent impacted test can mark first concurrent impacted test'
+        const unchanged = 'concurrent impacted test can mark second concurrent impacted test'
+        const newTest = 'concurrent impacted test can mark a non-concurrent impacted test in the same suite'
+        receiver.setKnownTests({ vitest: { [suite]: [modified, unchanged] } })
+        receiver.setSettings({
+          impacted_tests_enabled: true,
+          known_tests_enabled: true,
+          early_flake_detection: { enabled: true, slow_test_retries: { '5s': 2 }, faulty_session_threshold: 100 },
+        })
+
+        const branch = `vitest-impact-${process.pid}`
+        execSync(`git checkout -b ${branch}`, { cwd, stdio: 'ignore' })
+        try {
+          const file = path.join(cwd, suite)
+          fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('expect(1 + 2)', 'expect(2 + 1)'))
+          execSync(`git commit -m "change one test body" -- ${suite}`, { cwd, stdio: 'ignore' })
+
+          childProcess = exec('./node_modules/.bin/vitest run', {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              NODE_OPTIONS: '--import dd-trace/register.js -r dd-trace/ci/init',
+              TEST_DIR: suite,
+              GITHUB_BASE_REF: '',
+              DD_EXPERIMENTAL_TEST_OPT_VITEST_NO_WORKER_INIT: String(mode === 'no-worker-init'),
+            },
+          })
+          childProcess.stdout.on('data', data => { testOutput += data })
+          childProcess.stderr.on('data', data => { testOutput += data })
+          const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+            childProcess,
+            ({ url }) => url === '/api/v2/citestcycle',
+            payloads => {
+              const events = payloads.flatMap(({ payload }) => payload.events)
+              const { tests } = assertCompleteTestSessionTrace(events, testOutput)
+              for (const name of [modified, unchanged, newTest]) {
+                const attempts = tests.filter(test => test.meta[TEST_NAME] === name)
+                const retries = attempts.filter(test => test.meta[TEST_IS_RETRY] === 'true')
+                assert.strictEqual(attempts.length - retries.length, 1, name)
+                assert.strictEqual(retries.length, name === unchanged ? 0 : 2, name)
+                for (const { meta } of attempts) {
+                  assert.strictEqual(meta[TEST_STATUS], 'pass', name)
+                  assert.strictEqual(meta[TEST_IS_MODIFIED], name === modified ? 'true' : undefined, name)
+                  assert.strictEqual(meta[TEST_IS_NEW], name === newTest ? 'true' : undefined, name)
+                }
+                for (const { meta } of retries) {
+                  assert.strictEqual(meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.efd, name)
+                }
+              }
+            }
+          )
+          const [[code]] = await Promise.all([once(childProcess, 'exit'), eventsPromise])
+          assert.strictEqual(code, 0, testOutput)
+        } finally {
+          execSync('git checkout -', { cwd, stdio: 'ignore' })
+          execSync(`git branch -D ${branch}`, { cwd, stdio: 'ignore' })
+        }
+      })
+    }
+
     typecheckIt('can report typecheck tests', async () => {
       const eventsPromise = receiver
         .gatherPayloadsMaxTimeout(({ url }) => url === '/api/v2/citestcycle', (payloads) => {

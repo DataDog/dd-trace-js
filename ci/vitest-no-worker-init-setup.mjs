@@ -25,7 +25,6 @@ export function setup () {
   const isEfdSuiteAdmissionEnabled = providedContext.isEfdSuiteAdmissionEnabled === true
   const isEarlyFlakeDetectionEnabled = providedContext.isEarlyFlakeDetectionEnabled === true
   const knownTests = providedContext.knownTests || {}
-  const modifiedFiles = providedContext.modifiedFiles || {}
   const quarantinedTests = providedContext.quarantinedTests || {}
   const isRumCorrelationEnabled = providedContext.isRumCorrelationEnabled !== false
   const rumTestExecutionIdCookieName = providedContext.rumTestExecutionIdCookieName
@@ -252,7 +251,7 @@ export function setup () {
         } else if (disabledTests[testSuite]?.[testName] && !annotations.mustFail) {
           task.mode = 'skip'
         } else if (!annotations.noAutoRetry && isEfdSuiteAdmissionAllowed &&
-          isEarlyFlakeDetectionTest(testSuite, testName)) {
+          isEarlyFlakeDetectionTest(task, testSuite, testName)) {
           task.retry = 0
           task.repeats = earlyFlakeDetectionRetries
           task.meta.__ddTestOptEfdRetries = earlyFlakeDetectionRetries
@@ -746,11 +745,10 @@ export function setup () {
     setVitestTaskFn(task, noopTest)
   }
 
-  function isEarlyFlakeDetectionTest (testSuite, testName) {
+  function isEarlyFlakeDetectionTest (task, testSuite, testName) {
     if (!isEarlyFlakeDetectionEnabled || earlyFlakeDetectionRetries <= 0) return false
-    if (isModifiedTest(testSuite)) return true
-    const testsForSuite = knownTests[testSuite] || []
-    return !testsForSuite.includes(testName)
+    const impact = getFileProperties(task)?.impact
+    return (Boolean(impact) && impact[task.location?.line] !== false) || isNewTest(testSuite, testName)
   }
 
   /**
@@ -783,7 +781,7 @@ export function setup () {
         annotations.noAutoRetry ||
         attemptToFixTests[testSuite]?.[testName] ||
         (disabledTests[testSuite]?.[testName] && !annotations.mustFail) ||
-        !isEarlyFlakeDetectionTest(testSuite, testName)
+        !isEarlyFlakeDetectionTest(task, testSuite, testName)
       ) {
         continue
       }
@@ -807,15 +805,14 @@ export function setup () {
     return !(knownTests[testSuite] || []).includes(testName)
   }
 
-  function isModifiedTest (testSuite) {
-    return modifiedFiles[testSuite]?.length > 0
+  /** @param {{ file: { filepath: string } }} task */
+  function getFileProperties (task) {
+    const filepath = task.file.filepath
+    return testPropertiesByFilepath[filepath] || testPropertiesByFilepath[normalizePath(filepath)]
   }
 
   function getTestSuite (task) {
-    const filepath = task.file.filepath
-    return testPropertiesByFilepath[filepath]?.testSuite ||
-      testPropertiesByFilepath[normalizePath(filepath)]?.testSuite ||
-      normalizePath(filepath)
+    return getFileProperties(task)?.testSuite || normalizePath(task.file.filepath)
   }
 
   function getIsNoWorkerInitActive () {

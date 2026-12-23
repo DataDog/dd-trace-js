@@ -6,6 +6,7 @@ const { storage } = require('../../datadog-core')
 const id = require('../../dd-trace/src/id')
 const CiPlugin = require('../../dd-trace/src/plugins/ci_plugin')
 const getConfig = require('../../dd-trace/src/config')
+const { isTestImpacted } = require('../../dd-trace/src/ci-visibility/test-source')
 const {
   SCREENSHOT_UPLOAD_RESULT_ERROR,
   SCREENSHOT_UPLOAD_RESULT_UPLOADED,
@@ -26,7 +27,6 @@ const {
   getTestSourceEnd,
   getTestSuiteCommonTags,
   getTestSuitePath,
-  isModifiedTest,
   setRumTestCorrelation,
   TEST_BROWSER_NAME,
   TEST_CODE_OWNERS,
@@ -124,12 +124,18 @@ class PlaywrightPlugin extends CiPlugin {
 
     this.addSub('ci:playwright:test:is-modified', ({
       filePath,
+      location,
       modifiedFiles,
       onDone,
     }) => {
-      const testSuite = getTestSuitePath(filePath, this.repositoryRoot)
-      const isModified = isModifiedTest(testSuite, 0, 0, modifiedFiles, this.constructor.id)
-      onDone(isModified)
+      // Imported tests have coordinates in the declaration file, but share setup in the loading suite.
+      const sourceFile = location?.file || filePath
+      if (sourceFile !== filePath) {
+        const suitePath = this.#getCachedRelativePath(filePath, this.repositoryRoot, false)
+        if (modifiedFiles?.[suitePath]?.length) return onDone(true)
+      }
+      const sourcePath = this.#getCachedRelativePath(sourceFile, this.repositoryRoot, false)
+      onDone(isTestImpacted(sourceFile, modifiedFiles?.[sourcePath], location))
     })
 
     this.addSub('ci:playwright:session:start', ({

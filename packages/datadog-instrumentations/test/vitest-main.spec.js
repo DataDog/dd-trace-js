@@ -756,7 +756,9 @@ describe('vitest main instrumentation', () => {
       const configureCalls = []
       const deactivateCalls = []
       const libraryConfigurationRequests = []
+      const modifiedFilesRequests = []
       const testSessionFinishPayloads = []
+      const testStartPayloads = []
       const testSuiteStartPayloads = []
       const testSuiteFinishPayloads = []
       const warnCalls = []
@@ -804,7 +806,7 @@ describe('vitest main instrumentation', () => {
           libraryConfig: typeof libraryConfig === 'function' ? libraryConfig() : libraryConfig,
           requestErrorTags: {},
         })),
-        modifiedFilesCh: noopChannel,
+        modifiedFilesCh: createChannel(modifiedFilesRequests, () => ({ modifiedFiles: options.modifiedFiles })),
         setProvidedContext (ctx, values) {
           providedContexts.set(ctx, { ...(providedContexts.get(ctx) || {}), ...values })
         },
@@ -819,7 +821,7 @@ describe('vitest main instrumentation', () => {
         })),
         testSessionFinishCh: createChannel(testSessionFinishPayloads),
         testSkipCh: noopChannel,
-        testStartCh: noopChannel,
+        testStartCh: createChannel(testStartPayloads),
         testSuiteErrorCh: noopChannel,
         testSuiteFinishCh: createChannel(testSuiteFinishPayloads),
         testSuiteStartCh: createChannel(testSuiteStartPayloads),
@@ -848,6 +850,9 @@ describe('vitest main instrumentation', () => {
           }
 
       proxyquire('../src/vitest-main', {
+        '../../dd-trace/src/ci-visibility/test-source': {
+          getTestImpact: options.getTestImpact,
+        },
         './helpers/instrument': {
           addHook (target, hook) {
             hooks.push({ target, hook })
@@ -890,9 +895,11 @@ describe('vitest main instrumentation', () => {
         createVitestContext,
         deactivateCalls,
         libraryConfigurationRequests,
+        modifiedFilesRequests,
         noWorkerInit: noWorkerInitTarget,
         providedContexts,
         testSessionFinishPayloads,
+        testStartPayloads,
         testSuiteFinishPayloads,
         testSuiteStartPayloads,
         tinyPoolHook,
@@ -1160,6 +1167,51 @@ describe('vitest main instrumentation', () => {
       await forksCtx.close()
       assert.strictEqual(harness.testSessionFinishPayloads[0].isVitestNoWorkerInitActive, true)
       assert.strictEqual(harness.testSessionFinishPayloads[1].isVitestNoWorkerInitActive, false)
+    })
+
+    it('reports per-test impact for typecheck tasks, falling back when a declaration is unknown', async () => {
+      const inspected = []
+      const harness = createVitestMainHarness({
+        libraryConfig: { isImpactedTestsEnabled: true },
+        modifiedFiles: { 'types.test-d.ts': [4], 'other.ts': [1] },
+        getTestImpact (file, lines) {
+          inspected.push([file, lines])
+          return { 3: true, 7: false }
+        },
+      })
+      class Typechecker {
+        async prepareResults () {
+          return {
+            files: [{
+              filepath: '/repo/types.test-d.ts',
+              tasks: [
+                { type: 'test', name: 'changed', location: { line: 3 } },
+                { type: 'test', name: 'unchanged', location: { line: 7 } },
+                { type: 'test', name: 'unknown declaration', location: { line: 10 } },
+                { type: 'test', name: 'missing location' },
+              ],
+            }, {
+              filepath: '/repo/untouched.test-d.ts',
+              tasks: [{ type: 'test', name: 'unchanged file' }],
+            }],
+          }
+        }
+      }
+      harness.typecheckerHook({ Typechecker }, '4.0.0')
+      const typechecker = new Typechecker()
+      typechecker.ctx = harness.createVitestContext()
+      await typechecker.prepareResults()
+
+      const [request] = harness.modifiedFilesRequests
+      assert.deepStrictEqual(request.candidateFiles, ['types.test-d.ts', 'untouched.test-d.ts'])
+      assert.deepStrictEqual(inspected, [['/repo/types.test-d.ts', [4]]])
+      assert.deepStrictEqual(harness.testStartPayloads.map(({ testName, isModified }) => [testName, isModified]), [
+        ['changed', true],
+        ['unchanged', false],
+        ['unknown declaration', true],
+        ['missing location', true],
+        ['unchanged file', false],
+      ])
     })
 
     it('preserves mixed-pool setup state when typecheck reports mid-run', async () => {

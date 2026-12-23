@@ -10,11 +10,67 @@ describe('Test Optimization declaration ranges', () => {
   /** @param {string} source */
   function lookup (source) {
     const readFileSync = sinon.stub().returns(source)
-    const { getTestSourceEnd, clearTestSourceCache } = proxyquire('../../src/ci-visibility/test-source', {
+    const sourceLookup = proxyquire('../../src/ci-visibility/test-source', {
       'node:fs': { readFileSync },
     })
-    return { getTestSourceEnd, clearTestSourceCache, readFileSync }
+    return { ...sourceLookup, readFileSync }
   }
+
+  it('limits changes to matching declarations and shares the index with source reporting', () => {
+    const { getTestImpact, isTestImpacted, getTestSourceEnd, readFileSync } = lookup([
+      'describe("group", () => {',
+      '  it("one", () => {',
+      '    work()',
+      '  })',
+      '  test.concurrent.each([',
+      '    [1], [2]',
+      '  ])("row %d", n => {',
+      '    check(n)',
+      '  })',
+      '  specify("last", shared)',
+      '})',
+    ].join('\n'))
+    const lines = [4, 10]
+    assert.strictEqual(isTestImpacted('spec.js', undefined, { line: 2 }), false)
+    assert.strictEqual(isTestImpacted('spec.js', [], undefined), false)
+    sinon.assert.notCalled(readFileSync)
+    const impact = getTestImpact('spec.js', lines)
+    assert.deepStrictEqual(impact, { 2: true, 5: false, 7: false, 10: true })
+    assert.strictEqual(isTestImpacted('spec.js', lines, { line: 5 }), false)
+    assert.strictEqual(isTestImpacted('spec.js', lines, { line: 7 }), false)
+    assert.strictEqual(isTestImpacted('spec.js', lines, { line: 2 }), true)
+    assert.strictEqual(isTestImpacted('spec.js', lines, undefined), true)
+    assert.strictEqual(isTestImpacted('spec.js', lines, { line: 100 }), true)
+    assert.strictEqual(getTestSourceEnd('spec.js', 2), 4)
+    for (const line of [5, 6, 8, 9]) {
+      assert.deepStrictEqual(getTestImpact('spec.js', [line]), { 2: false, 5: true, 7: true, 10: false })
+    }
+    sinon.assert.calledOnce(readFileSync)
+  })
+
+  it('keeps file-wide impact for shared edits, even when a test also changed', () => {
+    const { isTestImpacted } = lookup([
+      'import { test } from "vitest"',
+      'test.describe("suite", () => {',
+      '  test("one", () => {})',
+      '  test.beforeEach(() => setup())',
+      '  test("two", () => {})',
+      '})',
+      'function setup () {}',
+    ].join('\n'))
+    for (const lines of [[0], [1], [2], [3, 4], [4], [5, 7]]) {
+      assert.strictEqual(isTestImpacted('spec.js', lines, { line: 3 }), true)
+      assert.strictEqual(isTestImpacted('spec.js', lines, { line: 5 }), true)
+    }
+  })
+
+  it('does not rule tests out when the declaration is unknown or parsing fails', () => {
+    for (const source of ['custom("one", fn)\nit("two", fn)', 'invalid syntax']) {
+      const { isTestImpacted } = lookup(source)
+      assert.strictEqual(isTestImpacted('spec.js', [1], { line: 2 }), true)
+      assert.strictEqual(isTestImpacted('spec.js', [2], { line: 1 }), true)
+    }
+  })
 
   it('indexes the full declaration once, even with a multiline title, a timeout and reused callbacks', () => {
     const { getTestSourceEnd, readFileSync } = lookup([

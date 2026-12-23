@@ -1779,6 +1779,76 @@ describe('Cypress test span reconciliation', () => {
     }
   }
 
+  it('distinguishes impact by runnable ID and keeps unresolved declarations eligible', () => {
+    const CypressPlugin = require('../../datadog-plugin-cypress/src/cypress-plugin').constructor
+    const plugin = new CypressPlugin()
+    const testSuite = 'cypress/e2e/impacted-test-order.js'
+    const testSuiteAbsolutePath = require.resolve(`../../../integration-tests/${testSuite}`)
+    plugin.repositoryRoot = join(__dirname, '../../../integration-tests')
+    plugin.cypressConfig = { isTextTerminal: true }
+    plugin.getTestSuiteSpan = () => createSpan()
+    plugin.isImpactedTestsEnabled = true
+    plugin.modifiedFiles = { [testSuite]: [7] }
+    const start = plugin.getTasks()['dd:testSuiteStart']
+    const testAnnotations = [
+      { testId: 'a', testName: 'duplicate', testSourceLine: 4 },
+      { testId: 'b', testName: 'duplicate', testSourceLine: 10 },
+      { testId: 'c', testName: 'unresolved' },
+      { testId: 'd', testName: 'suite first test', testItTitle: 'first test', testSourceLine: 10 },
+      { testId: 'e', testName: 'suite second test', testItTitle: 'second test', testSourceLine: 1000 },
+    ]
+    const args = { testSuite, testSuiteAbsolutePath, testAnnotations }
+    assert.deepStrictEqual(start(args).testImpactById, { b: false, e: false })
+
+    plugin.modifiedFiles = { [testSuite]: [3] }
+    const shared = start(args)
+    assert.strictEqual(shared.isModifiedTest, true)
+    assert.deepStrictEqual(shared.testImpactById, {})
+
+    plugin.modifiedFiles = {}
+    const unchanged = start(args)
+    assert.strictEqual(unchanged.isModifiedTest, false)
+    assert.strictEqual(unchanged.testImpactById, undefined)
+  })
+
+  it('resolves Cypress impact in the original TypeScript spec without trusting generated lines', function () {
+    try {
+      require('oxc-parser')
+    } catch {
+      // The optional TypeScript parser is unavailable on some supported Node versions.
+      this.skip()
+    }
+    const CypressPlugin = require('../../datadog-plugin-cypress/src/cypress-plugin').constructor
+    const plugin = new CypressPlugin()
+    const root = fs.mkdtempSync(join(tmpdir(), 'dd-cypress-impact-'))
+    try {
+      const file = join(root, 'spec.js')
+      fs.writeFileSync(`${file}.map`, JSON.stringify({ version: 3, sources: ['spec.ts'], mappings: 'AACA' }))
+      fs.writeFileSync(join(root, 'spec.ts'), [
+        'type Name = string',
+        'it("unchanged", () => {})',
+        'specify("changed", () => {})',
+        'it("duplicate", () => {})',
+        'it("duplicate", () => {})',
+      ].join('\n'))
+      plugin.repositoryRoot = root
+      plugin.cypressConfig = { isTextTerminal: true }
+      plugin.getTestSuiteSpan = () => createSpan()
+      plugin.isImpactedTestsEnabled = true
+      plugin.modifiedFiles = { 'spec.ts': [3] }
+      const result = plugin.getTasks()['dd:testSuiteStart']({
+        testSuite: 'spec.js',
+        testSuiteAbsolutePath: file,
+        testAnnotations: ['unchanged', 'changed', 'duplicate'].map(testItTitle => ({
+          testId: testItTitle, testName: `suite ${testItTitle}`, testItTitle, testSourceLine: 2,
+        })),
+      })
+      assert.deepStrictEqual(result.testImpactById, { unchanged: false })
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('reports declaration ranges for a completed test and a skipped test without afterEach', async () => {
     const CypressPlugin = require('../../datadog-plugin-cypress/src/cypress-plugin').constructor
     const plugin = new CypressPlugin()

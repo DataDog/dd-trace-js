@@ -1160,14 +1160,7 @@ function shouldFinishTestSuite (testSuiteAbsolutePath) {
 }
 
 function testBeginHandler (test, browserName, shouldCreateTestSpan) {
-  const {
-    _requireFile: testSuiteAbsolutePath,
-    location: {
-      file: testSourceFileAbsolutePath,
-      line: testSourceLine,
-    },
-    _type,
-  } = test
+  const { _requireFile: testSuiteAbsolutePath, location, _type } = test
 
   if (_type === 'beforeAll' || _type === 'afterAll') {
     return
@@ -1193,7 +1186,7 @@ function testBeginHandler (test, browserName, shouldCreateTestSpan) {
 
   if (isNewTestSuite) {
     startedSuites.push(testSuiteAbsolutePath)
-    const testSuiteCtx = { testSuiteAbsolutePath, testSourceFileAbsolutePath }
+    const testSuiteCtx = { testSuiteAbsolutePath, testSourceFileAbsolutePath: location?.file }
     testSuiteToCtx.set(testSuiteAbsolutePath, testSuiteCtx)
     testSuiteStartCh.runStores(testSuiteCtx, () => {})
   }
@@ -1215,9 +1208,9 @@ function testBeginHandler (test, browserName, shouldCreateTestSpan) {
       extraTags: getExclusionTags(test),
       testName,
       testSuiteAbsolutePath,
-      testSourceFileAbsolutePath,
-      testSourceLine,
-      testSourceColumn: test.location.column,
+      testSourceFileAbsolutePath: location?.file,
+      testSourceLine: location?.line,
+      testSourceColumn: location?.column,
       browserName,
       isDisabled: test._ddIsDisabled,
     }
@@ -1268,9 +1261,9 @@ function finishTestSuiteIfDone (testSuiteAbsolutePath, projects) {
       extraTags: getExclusionTags(test),
       testName: getTestFullname(test),
       testSuiteAbsolutePath,
-      testSourceFileAbsolutePath: test.location.file,
-      testSourceLine: test.location.line,
-      testSourceColumn: test.location.column,
+      testSourceFileAbsolutePath: test.location?.file,
+      testSourceLine: test.location?.line,
+      testSourceColumn: test.location?.column,
       browserName,
       isNew: test._ddIsNew,
       isAttemptToFix: test._ddIsAttemptToFix,
@@ -2882,6 +2875,7 @@ function processRootSuite (createRootSuiteReturnValue) {
       let isImpacted = false
       isModifiedCh.publish({
         filePath: test._requireFile,
+        location: test.location,
         modifiedFiles,
         onDone: (isModified) => { isImpacted = isModified },
       })
@@ -2903,10 +2897,9 @@ function processRootSuite (createRootSuiteReturnValue) {
         }
       }
     }
-    // If something changes in the file, all tests in the file are impacted, except attempt-to-fix tests managed above.
     applyRetriesToTests(
       fileSuitesWithImpactedTestsToProjects,
-      (test) => !test._ddIsAttemptToFix && !test._ddIsAutomaticRetryExcluded,
+      (test) => test._ddIsModified && test._ddIsEfdManagedTest,
       [
         '_ddIsModified',
         '_ddIsEfdRetry',
@@ -2954,7 +2947,8 @@ function processRootSuite (createRootSuiteReturnValue) {
 
       applyRetriesToTests(
         fileSuitesWithNewTestsToProjects,
-        (test) => !test._ddIsAttemptToFix && !test._ddIsAutomaticRetryExcluded && isNewTest(test),
+        // A new test that was also modified already has its retries in the same file suite.
+        (test) => !test._ddIsModified && test._ddIsEfdManagedTest,
         [
           '_ddIsNew',
           '_ddIsEfdRetry',
@@ -3231,13 +3225,7 @@ function instrumentWorkerMainMethods (workerMain) {
     steps = []
     activeRumPages.clear()
 
-    const {
-      _requireFile: testSuiteAbsolutePath,
-      location: {
-        file: testSourceFileAbsolutePath,
-        line: testSourceLine,
-      },
-    } = test
+    const { _requireFile: testSuiteAbsolutePath, location } = test
     let res
 
     let testInfo
@@ -3251,9 +3239,9 @@ function instrumentWorkerMainMethods (workerMain) {
       extraTags: getExclusionTags(test),
       testName,
       testSuiteAbsolutePath,
-      testSourceFileAbsolutePath,
-      testSourceLine,
-      testSourceColumn: test.location.column,
+      testSourceFileAbsolutePath: location?.file,
+      testSourceLine: location?.line,
+      testSourceColumn: location?.column,
       browserName,
     }
     testToCtx.set(test, testCtx)
@@ -3310,7 +3298,7 @@ function instrumentWorkerMainMethods (workerMain) {
             type: 'afterEach',
             fn: cleanupRumPages,
             title: 'afterEach hook',
-            location: test.location,
+            location: location || test.parent.location,
             _ddHook: true,
           })
         }
@@ -3464,10 +3452,7 @@ function generateSummaryWrapper (generateSummary) {
         testsReportedInGenerateSummary.add(test)
         const {
           _requireFile: testSuiteAbsolutePath,
-          location: {
-            file: testSourceFileAbsolutePath,
-            line: testSourceLine,
-          },
+          location,
           _ddIsNew: isNew,
           _ddIsAttemptToFix: isAttemptToFix,
           _ddIsDisabled: isDisabled,
@@ -3481,9 +3466,9 @@ function generateSummaryWrapper (generateSummary) {
           extraTags: getExclusionTags(test),
           testName: getTestFullname(test),
           testSuiteAbsolutePath,
-          testSourceFileAbsolutePath,
-          testSourceLine,
-          testSourceColumn: test.location.column,
+          testSourceFileAbsolutePath: location?.file,
+          testSourceLine: location?.line,
+          testSourceColumn: location?.column,
           browserName,
           isNew,
           isAttemptToFix,

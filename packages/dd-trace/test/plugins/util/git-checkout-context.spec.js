@@ -955,7 +955,6 @@ describe('selected checkout context', () => {
         'git.pull_request.base_branch': 'main',
       },
       gitRoot: shallowCheckout,
-      testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     })
     assert.deepStrictEqual(fileLevel, { 'pr-test.js': [1] })
@@ -1020,7 +1019,7 @@ describe('selected checkout context', () => {
       testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     })
-    assert.deepStrictEqual(stagedModified, { 'file.txt': [1] })
+    assert.deepStrictEqual(stagedModified, { 'file.txt': [1, 2] })
   })
 
   it('diffs unpushed commits on main against origin/main and excludes pushed release/1.0 (attached and detached)',
@@ -1195,7 +1194,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'file',
+          'line',
           null,
         ])
         cacheFilePaths.push(getCachePath(expectedKey))
@@ -1217,7 +1216,7 @@ describe('selected checkout context', () => {
         const trackedFile = path.join(repo, 'file.txt')
         const originalContent = fs.readFileSync(trackedFile, 'utf8')
         fs.writeFileSync(trackedFile, originalContent + '\nmodified\n')
-        assert.deepStrictEqual(await getModifiedFilesForCheckout(callOptions), { 'file.txt': [1] })
+        assert.deepStrictEqual(await getModifiedFilesForCheckout(callOptions), { 'file.txt': [1, 2] })
 
         // Revert back to clean: must immediately reflect empty diff again.
         fs.writeFileSync(trackedFile, originalContent)
@@ -1242,7 +1241,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'file',
+          'line',
           null,
         ])
         cacheFilePaths.push(getCachePath(newExpectedKey))

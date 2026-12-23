@@ -236,16 +236,40 @@ function templateBodyToRegExp (templateBody) {
 }
 
 /**
- * Count 1-indexed line number for a character index in `content`.
  * @param {string} content
- * @param {number} endIndex
+ * @yields {{ title: string, line: number, template: boolean }} A declaration in source order.
  */
-function lineNumberForIndex (content, endIndex) {
+function * testDeclarations (content) {
   let line = 1
-  for (let i = 0; i < endIndex; i++) {
-    if (content.charCodeAt(i) === 10) line++
+  let cursor = 0
+  for (const match of content.matchAll(TEST_DECLARATION_RE)) {
+    const title = match[1] ?? match[2] ?? match[3]
+    if (!title) continue
+    while (cursor < match.index) {
+      if (content.charCodeAt(cursor++) === 10) line++
+    }
+    yield { title, line, template: match[3] !== undefined }
   }
-  return line
+}
+
+/**
+ * Index a bundled spec's original declarations once before the browser schedules retries.
+ * Repeated and computed titles cannot uniquely identify a declaration.
+ * @param {string} absoluteFilePath
+ */
+function getTestDeclarationLines (absoluteFilePath) {
+  const lines = new Map()
+  let content
+  try {
+    content = fs.readFileSync(absoluteFilePath, 'utf8')
+  } catch {
+    return lines
+  }
+  for (const { title, line, template } of testDeclarations(content)) {
+    if (template && title.includes('${')) continue
+    lines.set(title, lines.has(title) ? undefined : line)
+  }
+  return lines
 }
 
 /**
@@ -277,22 +301,8 @@ function firstGeneratedLineFromStack (stack) {
  * @returns {number | null}
  */
 function findTestDeclarationLine (content, testName) {
-  TEST_DECLARATION_RE.lastIndex = 0
-  let match
-  while ((match = TEST_DECLARATION_RE.exec(content)) !== null) {
-    const singleQuoted = match[1]
-    const doubleQuoted = match[2]
-    const templateQuoted = match[3]
-    const isTemplate = templateQuoted !== undefined
-    const candidateName = singleQuoted ?? doubleQuoted ?? templateQuoted
-    if (!candidateName) continue
-
-    const doesMatch = isTemplate
-      ? templateBodyToRegExp(candidateName).test(testName)
-      : candidateName === testName
-    if (doesMatch) {
-      return lineNumberForIndex(content, match.index)
-    }
+  for (const { title, line, template } of testDeclarations(content)) {
+    if (template ? templateBodyToRegExp(title).test(testName) : title === testName) return line
   }
   return null
 }
@@ -332,6 +342,7 @@ function resolveSourceLineForTest (absoluteFilePath, testName, invocationStack) 
 }
 
 module.exports = {
+  getTestDeclarationLines,
   resolveOriginalSourceFile,
   resolveOriginalSourcePosition,
   resolveSourceLineForTest,

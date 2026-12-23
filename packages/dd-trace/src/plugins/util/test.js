@@ -271,14 +271,15 @@ const MINIMUM_FRAMEWORK_VERSION_FOR_FAILED_TEST_REPLAY = {
   playwright: '>=1.38.0',
 }
 
-const NOT_SUPPORTED_GRANULARITY_IMPACTED_TESTS_FRAMEWORKS = new Set([
+const LINE_LEVEL_IMPACTED_TESTS_FRAMEWORKS = new Set([
+  'jest',
+  'cucumber',
   'mocha',
   'playwright',
   'vitest',
   'cypress',
   'webdriverio',
 ])
-const LINE_LEVEL_IMPACTED_TESTS_FRAMEWORKS = new Set(['jest', 'cucumber'])
 const POSSIBLE_DEFAULT_BRANCHES = new Set(['main', 'master'])
 const MAX_RELEASE_CANDIDATE_BRANCHES = 10
 const GIT_DIFF_PATHS_CHUNK_SIZE = 100
@@ -623,7 +624,6 @@ module.exports = {
   restoreCoverage,
   detachPriorSessionCoverage,
   finalizeSessionGlobalCoverage,
-  getTestLineStart,
   getTestLocation,
   getTestSourceEnd,
   getTestEndLine,
@@ -2624,14 +2624,10 @@ function getTestLocation (err, testSuitePath) {
   const stack = err?.stack
   if (typeof stack !== 'string' || !testSuitePath) return
   const testFileLine = stack.split('\n').find(line => line.includes(testSuitePath))
-  if (testFileLine) return parseStackFrameLocation(testFileLine, testSuitePath)
+  if (testFileLine) return parseStackFrameLocation(testFileLine, testSuitePath) ?? undefined
 }
 
-function getTestLineStart (err, testSuitePath) {
-  return getTestLocation(err, testSuitePath)?.line || null
-}
-
-// Impacted-test detection estimates callback length; source metrics use the full declaration instead.
+// Cucumber step definitions are callbacks in a different file from the Gherkin scenario.
 function getTestEndLine (testFn, startLine = 0) {
   const source = testFn.toString()
   const lineCount = source.split('\n').length
@@ -4220,7 +4216,7 @@ function isModifiedTest (testPath, testStartLine, testEndLine, modifiedFiles, te
   }
 
   // For unsupported frameworks, consider the test modified if any lines were changed
-  if (NOT_SUPPORTED_GRANULARITY_IMPACTED_TESTS_FRAMEWORKS.has(testFramework)) {
+  if (!isLineLevelImpactedTestsFramework(testFramework)) {
     return lines.length > 0
   }
 

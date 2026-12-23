@@ -60,7 +60,7 @@ function getAnnotations (task) {
 /** @param {object} task */
 function getReportedProperties (task) {
   const properties = taskToTestProperties.get(task) || getVitestTestProperties(
-    getProvidedContext(), task.file.filepath, getTestName(task)
+    getProvidedContext(), task.file.filepath, getTestName(task), task
   )
   return {
     isAttemptToFix: properties.isAttemptToFix,
@@ -416,7 +416,7 @@ function hasRunnableNewTest (file, providedContext) {
   for (const task of getTypeTasks(file.tasks)) {
     if (task.mode === 'skip' || task.mode === 'todo' || getAnnotations(task).noAutoRetry) continue
 
-    const testProperties = getVitestTestProperties(providedContext, file.filepath, getTestName(task))
+    const testProperties = getVitestTestProperties(providedContext, file.filepath, getTestName(task), task)
     if (testProperties.isNew && !testProperties.isAttemptToFix &&
       (!testProperties.isDisabled || getAnnotations(task).mustFail)) {
       return true
@@ -591,7 +591,7 @@ function wrapVitestTestRunner (VitestTestRunner) {
       testManagementAttemptToFixRetries,
       isImpactedTestsEnabled,
     } = providedContext
-    const testProperties = getVitestTestProperties(providedContext, task.file.filepath, testName)
+    const testProperties = getVitestTestProperties(providedContext, task.file.filepath, testName, task)
     taskToTestProperties.set(task, testProperties)
     const annotations = getAnnotations(task)
     if (annotations.noAutoRetry && !annotations.hasFrameworkRetry &&

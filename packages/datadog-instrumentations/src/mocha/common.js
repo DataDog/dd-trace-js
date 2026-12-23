@@ -136,6 +136,8 @@ addHook({
     const { mustFail, noAutoRetry } = this._ddTestAnnotations || this._ddDeclaredAnnotations ||
       getTestAnnotations(this.fn)
     serialized._ddTestAnnotations = { mustFail, noAutoRetry }
+    // The coordinator needs the worker's per-declaration decision to account for EFD failures.
+    if (this._ddIsModified) serialized._ddIsModified = true
     return serialized
   })
   return TestPackage
@@ -192,7 +194,9 @@ addHook({
     const callSites = getCallSites()
     const testCallSite = callSites.find(site => {
       const file = site.getFileName()
-      return file === test.file || (file?.startsWith('file://') && test.file && pathToFileURL(test.file).href === file)
+      if (file === test.file) return true
+      // WebdriverIO appends a cache-busting query to the URL when loading ESM specs.
+      return file?.startsWith('file://') && test.file && pathToFileURL(test.file).href === file.split('?', 1)[0]
     })
     if (testCallSite) {
       testToLocation.set(test, { line: testCallSite.getLineNumber(), column: testCallSite.getColumnNumber() })

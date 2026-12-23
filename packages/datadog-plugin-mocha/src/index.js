@@ -22,6 +22,7 @@ const {
   SCREENSHOT_UPLOAD_RESULT_UPLOADED,
   setScreenshotUploadTags,
 } = require('../../dd-trace/src/ci-visibility/test-screenshot')
+const { isTestImpacted } = require('../../dd-trace/src/ci-visibility/test-source')
 const { setVideoUploadTags } = require('../../dd-trace/src/ci-visibility/test-video')
 const log = require('../../dd-trace/src/log')
 const {
@@ -71,7 +72,6 @@ const {
   DYNAMIC_NAME_RE,
   getFailedTestReplayPromise,
   getTestSuiteExecutionKey,
-  isModifiedTest,
   setRumTestCorrelation,
   TEST_BROWSER_NAME,
   TEST_BROWSER_VERSION,
@@ -755,17 +755,8 @@ class MochaPlugin extends CiPlugin {
       return ctx.currentStore
     })
 
-    this.addSub('ci:mocha:test:is-modified', ({ modifiedFiles, file, onDone }) => {
-      const testPath = getTestSuitePath(file, this.repositoryRoot)
-      const isModified = isModifiedTest(
-        testPath,
-        null,
-        null,
-        modifiedFiles,
-        this.constructor.id
-      )
-
-      onDone(isModified)
+    this.addSub('ci:mocha:test:is-modified', ({ modifiedFiles, file, testLocation, onDone }) => {
+      onDone(this.#isTestImpacted(file, modifiedFiles, testLocation))
     })
 
     this.addBind('ci:mocha:test:fn', (ctx) => {
@@ -1192,12 +1183,10 @@ class MochaPlugin extends CiPlugin {
       !testAnnotations.mustFail && properties.disabled
     const isQuarantined = this.libraryConfig?.isTestManagementTestsEnabled &&
       !testAnnotations.mustFail && properties.quarantined
-    const isModified = this.libraryConfig?.isImpactedTestsEnabled && isModifiedTest(
-      getTestSuitePath(testSuiteAbsolutePath, this.repositoryRoot || this.sourceRoot),
-      null,
-      null,
+    const isModified = this.libraryConfig?.isImpactedTestsEnabled && this.#isTestImpacted(
+      testSuiteAbsolutePath,
       this.libraryConfig.modifiedFiles,
-      this.constructor.id
+      testLocation
     )
     const knownTests = this.libraryConfig?.knownTests?.mocha
     const isNew = this.libraryConfig?.isKnownTestsEnabled && knownTests &&
@@ -1259,6 +1248,16 @@ class MochaPlugin extends CiPlugin {
     this.#startWebdriverioJasmineAttempt(test, currentStore)
 
     return test.currentStore
+  }
+
+  /**
+   * @param {string} file
+   * @param {Record<string, number[]> | undefined} modifiedFiles
+   * @param {{ line: number, column?: number } | undefined} location
+   */
+  #isTestImpacted (file, modifiedFiles, location) {
+    const testPath = getTestSuitePath(file, this.repositoryRoot || this.sourceRoot)
+    return isTestImpacted(file, modifiedFiles?.[testPath], location)
   }
 
   /**

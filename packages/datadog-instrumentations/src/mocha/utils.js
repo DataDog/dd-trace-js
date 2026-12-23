@@ -1428,7 +1428,8 @@ function getRunTestsWrapper (runTests, config) {
       suite.tests.forEach((test) => {
         isModifiedCh.publish({
           modifiedFiles: config.modifiedFiles,
-          file: suite.file,
+          file: test.file || suite.file,
+          testLocation: getDeclarationLocation(test),
           onDone: (isModified) => {
             if (isModified) {
               test._ddIsModified = true

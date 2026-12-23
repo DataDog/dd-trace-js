@@ -272,7 +272,11 @@ for (const version of versions) {
         path.join(cwd, 'subdirectory', 'nested-impacted.e2e.js'),
         '\n// modified by the integration test\n'
       )
-      execFileSync('git', ['add', 'impacted.e2e.js', 'subdirectory/nested-impacted.e2e.js'], { cwd })
+      const file = path.join(cwd, 'impacted-retries.e2e.mjs')
+      fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('1 + 2, 3', '1 + 3, 4'))
+      execFileSync('git', [
+        'add', 'impacted.e2e.js', 'subdirectory/nested-impacted.e2e.js', 'impacted-retries.e2e.mjs',
+      ], { cwd })
       execFileSync('git', ['commit', '-m', 'modify impacted test'], { cwd })
     })
 
@@ -1702,6 +1706,39 @@ for (const version of versions) {
           }, {
             WEBDRIVERIO_SUITE_HOOK: 'afterAll',
           }, framework === 'jasmine' ? jasmineSuiteHookFailureExitCode : 1)
+        })
+
+        it('retries only the changed known test in a modified file', async () => {
+          const changed = 'WebdriverIO impacted tests changes'
+          const unchanged = 'WebdriverIO impacted tests stays unchanged'
+          receiver.setKnownTests({ webdriverio: { 'impacted-retries.e2e.mjs': [changed, unchanged] } })
+          receiver.setSettings({
+            early_flake_detection: {
+              enabled: true,
+              faulty_session_threshold: 100,
+              slow_test_retries: { '5s': 2 },
+            },
+            impacted_tests_enabled: true,
+            known_tests_enabled: true,
+          })
+
+          await runScenario('impactedRetries', 1, payloads => {
+            const tests = getEvents(payloads).filter(event => event.type === 'test').map(event => event.content.meta)
+            assert.strictEqual(tests.length, 4)
+            assert.ok(tests.every(meta => !meta[TEST_IS_NEW]))
+            const attempts = tests.filter(meta => meta[TEST_NAME] === changed)
+            assert.strictEqual(attempts.length, 3)
+            assert.ok(attempts.every(meta => meta[TEST_IS_MODIFIED] === 'true'))
+            assert.strictEqual(attempts[0][TEST_IS_RETRY], undefined)
+            for (const retry of attempts.slice(1)) {
+              assert.strictEqual(retry[TEST_IS_RETRY], 'true')
+              assert.strictEqual(retry[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.efd)
+            }
+            const sibling = tests.find(meta => meta[TEST_NAME] === unchanged)
+            assert.strictEqual(sibling[TEST_STATUS], 'pass')
+            assert.strictEqual(sibling[TEST_IS_MODIFIED], undefined)
+            assert.strictEqual(sibling[TEST_IS_RETRY], undefined)
+          })
         })
 
         {

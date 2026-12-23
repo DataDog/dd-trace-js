@@ -9,6 +9,7 @@ const satisfies = require('../../../vendor/dist/semifies')
 const shimmer = require('../../datadog-shimmer')
 const log = require('../../dd-trace/src/log')
 const { EMPTY_EFD_RETRY_POLICY } = require('../../dd-trace/src/ci-visibility/efd-retry-policy')
+const { getTestImpact } = require('../../dd-trace/src/ci-visibility/test-source')
 const {
   VITEST_WORKER_TRACE_PAYLOAD_CODE,
   VITEST_WORKER_COVERAGE_PAYLOAD_CODE,
@@ -22,7 +23,6 @@ const {
   TEST_IMPACT_ANALYSIS_ALL_TESTS_SKIPPED_MESSAGE,
   getTestOptimizationRequestResults,
   getTestSuitePath,
-  isModifiedTest,
   isMarkedAsUnskippable,
   recordTestManagementExecution,
   recordAttemptToFixExecution,
@@ -221,7 +221,7 @@ function getTestFilepaths (ctx, testSpecifications) {
  *   testSuite?: string,
  *   knownTests?: string[],
  *   testManagementTests?: Record<string, VitestTestManagementProperties>,
- *   isModified?: boolean
+ *   impact?: Record<number, boolean>
  * }} VitestTestProperties
  */
 
@@ -528,32 +528,13 @@ function getTestManagementTestsBySuite (testManagementTests) {
 }
 
 /**
- * Build a set-like object for test suites modified in the current pull request diff.
- *
- * @param {Record<string, number[]>|undefined} modifiedFiles
- * @returns {Record<string, boolean>}
- */
-function getImpactedTestSuites (modifiedFiles) {
-  const impactedTestSuites = {}
-  if (!modifiedFiles) return impactedTestSuites
-
-  for (const testSuite of Object.keys(modifiedFiles)) {
-    if (isModifiedTest(testSuite, 0, 0, modifiedFiles, 'vitest')) {
-      impactedTestSuites[testSuite] = true
-    }
-  }
-
-  return impactedTestSuites
-}
-
-/**
  * Build the worker-ready test metadata map keyed by Vitest's absolute filepath.
  *
  * @param {string[]} testFilepaths
  * @param {string} repositoryRoot
  * @param {Record<string, string[]>|undefined} knownTestsBySuite
  * @param {Record<string, Record<string, VitestTestManagementProperties>>|undefined} testManagementTestsBySuite
- * @param {Record<string, boolean>|undefined} impactedTestSuites
+ * @param {Record<string, number[]>|undefined} modifiedFiles
  * @returns {Record<string, VitestTestProperties>}
  */
 function getTestPropertiesByFilepath (
@@ -561,7 +542,7 @@ function getTestPropertiesByFilepath (
   repositoryRoot,
   knownTestsBySuite,
   testManagementTestsBySuite,
-  impactedTestSuites
+  modifiedFiles
 ) {
   const testPropertiesByFilepath = {}
   if (!Array.isArray(testFilepaths)) return testPropertiesByFilepath
@@ -573,27 +554,25 @@ function getTestPropertiesByFilepath (
       ? testFilepath
       : path.join(repositoryRoot, testFilepath)
     const realTestFilepath = realpath(testSuiteAbsolutePath)
-    const testSuite = getNormalizedTestSuitePath(testFilepath, repositoryRoot)
-    const testProperties = { testSuite }
-    const hasProperties = knownTestsBySuite !== undefined ||
-      testManagementTestsBySuite !== undefined ||
-      impactedTestSuites !== undefined
-
-    if (knownTestsBySuite) {
-      testProperties.knownTests = knownTestsBySuite[testSuite] || []
-    }
-    if (testManagementTestsBySuite) {
-      testProperties.testManagementTests = testManagementTestsBySuite[testSuite] || {}
-    }
-    if (impactedTestSuites?.[testSuite]) {
-      testProperties.isModified = true
-    }
-
-    if (hasProperties) {
-      testPropertiesByFilepath[testFilepath] = testProperties
-      testPropertiesByFilepath[testSuiteAbsolutePath] = testProperties
+    // Multiple projects or pools may select the same file.
+    let testProperties = testPropertiesByFilepath[realTestFilepath]
+    if (!testProperties) {
+      const testSuite = getTestSuitePath(realTestFilepath, repositoryRoot)
+      testProperties = { testSuite }
+      if (knownTestsBySuite) {
+        testProperties.knownTests = knownTestsBySuite[testSuite] || []
+      }
+      if (testManagementTestsBySuite) {
+        testProperties.testManagementTests = testManagementTestsBySuite[testSuite] || {}
+      }
+      const modifiedLines = modifiedFiles?.[testSuite]
+      if (modifiedLines) {
+        testProperties.impact = getTestImpact(realTestFilepath, modifiedLines)
+      }
       testPropertiesByFilepath[realTestFilepath] = testProperties
     }
+    testPropertiesByFilepath[testFilepath] = testProperties
+    testPropertiesByFilepath[testSuiteAbsolutePath] = testProperties
   }
 
   return testPropertiesByFilepath
@@ -751,12 +730,16 @@ async function runMainProcessSetup (
   let testManagementTests
   let testManagementTestsBySuite
   let modifiedFiles
-  let impactedTestSuites
   const getCurrentTestFilepaths = async () => {
     if (testFilepaths === undefined) {
       testFilepaths = await getTestFilepaths(ctx, testSpecifications)
     }
     return testFilepaths
+  }
+  const getModifiedFiles = async () => {
+    const files = await getCurrentTestFilepaths()
+    const candidateFiles = files?.map(file => getNormalizedTestSuitePath(file, repositoryRoot))
+    return getChannelPromise(modifiedFilesCh, { candidateFiles })
   }
 
   try {
@@ -825,7 +808,7 @@ async function runMainProcessSetup (
     getKnownTests: () => getChannelPromise(knownTestsCh),
     getSkippableSuites: () => getChannelPromise(skippableSuitesCh),
     getTestManagementTests: () => getChannelPromise(testManagementTestsCh),
-    getModifiedFiles: () => getChannelPromise(modifiedFilesCh),
+    getModifiedFiles,
   })
   mergeRequestErrorTags(knownTestsResponse)
   mergeRequestErrorTags(skippableSuitesResponse)
@@ -923,12 +906,11 @@ async function runMainProcessSetup (
   }
 
   if (isImpactedTestsEnabled) {
-    const currentModifiedFilesResponse = modifiedFilesResponse || await getChannelPromise(modifiedFilesCh)
+    const currentModifiedFilesResponse = modifiedFilesResponse || await getModifiedFiles()
     if (!currentModifiedFilesResponse || currentModifiedFilesResponse.err) {
       log.error('Could not get modified tests.')
     } else {
       modifiedFiles = currentModifiedFilesResponse.modifiedFiles
-      impactedTestSuites = getImpactedTestSuites(modifiedFiles)
       shouldSendTestProperties = true
       if (!shouldInstallNoWorkerInit) {
         setProvidedContext(ctx, {
@@ -944,7 +926,7 @@ async function runMainProcessSetup (
       repositoryRoot,
       knownTestsBySuite,
       testManagementTestsBySuite,
-      impactedTestSuites
+      modifiedFiles
     )
     if (!shouldInstallNoWorkerInit) {
       setProvidedContext(ctx, {
@@ -967,7 +949,6 @@ async function runMainProcessSetup (
     noWorkerInit.configure(ctx, frameworkVersion, reporterTestSpecifications, {
       knownTests,
       knownTestsBySuite,
-      modifiedFiles,
       repositoryRoot,
       flakyTestRetriesConfiguration,
       testManagementTests,
@@ -1899,7 +1880,7 @@ function clearTypecheckerExitCode (typechecker) {
 
 function reportTypecheckTest (task, testSuiteAbsolutePath, providedContext) {
   const testName = getTypecheckTestName(task, testSuiteAbsolutePath)
-  const testProperties = getVitestTestProperties(providedContext, testSuiteAbsolutePath, testName)
+  const testProperties = getVitestTestProperties(providedContext, testSuiteAbsolutePath, testName, task)
   const isAttemptToFix = testProperties.isAttemptToFix === true
   const isDisabled = testProperties.isDisabled === true
   const isQuarantined = testProperties.isQuarantined === true

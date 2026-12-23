@@ -53,7 +53,11 @@ describe('Cypress selected checkout context', () => {
       const getSourceBranchAsync = sinon.stub().resolves('feature')
       const hasLocalGitObjectAsync = sinon.stub().resolves(true)
       const getMergeBaseAsync = sinon.stub().resolves('base-sha')
-      const getGitDiffAsync = sinon.stub().resolves('cypress/e2e/test.cy.js\n')
+      const relative = 'cypress/e2e/test.cy.js'
+      const file = `ui/${relative}`
+      const getGitDiffAsync = sinon.stub()
+      getGitDiffAsync.onFirstCall().resolves(`${file}\nsrc/unrelated.js\n`)
+      getGitDiffAsync.onSecondCall().resolves(`diff --git a/${file} b/${file}\n@@ -3 +7,2 @@\n`)
       const { getModifiedFilesForCheckout } = proxyquire('../../packages/dd-trace/src/plugins/util/test', {
         './git': {
           getGitRemoteNameAsync,
@@ -80,10 +84,13 @@ describe('Cypress selected checkout context', () => {
       plugin._isInit = true
       plugin.isImpactedTestsEnabled = true
 
-      await assert.rejects(plugin.beforeRun({}), error => error === stop)
+      const specs = [{ relative, absolute: path.join(root, file) }]
+      await assert.rejects(plugin.beforeRun({ specs }), error => error === stop)
 
-      assert.deepStrictEqual(plugin.modifiedFiles, { 'cypress/e2e/test.cy.js': [1] })
-      sinon.assert.calledOnceWithMatch(getGitDiffAsync, 'base-sha', 'head-sha', root, { nameOnly: true })
+      assert.deepStrictEqual(plugin.modifiedFiles, { [file]: [7, 8] })
+      sinon.assert.calledTwice(getGitDiffAsync)
+      sinon.assert.calledWithMatch(getGitDiffAsync.firstCall, 'base-sha', 'head-sha', root, { nameOnly: true })
+      sinon.assert.calledWithMatch(getGitDiffAsync.secondCall, 'base-sha', 'head-sha', root, { paths: [file] })
       if (hasBaseSha) {
         sinon.assert.notCalled(getGitRemoteNameAsync)
         sinon.assert.notCalled(getSourceBranchAsync)

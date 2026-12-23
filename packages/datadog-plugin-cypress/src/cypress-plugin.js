@@ -153,11 +153,12 @@ const {
   RUNTIME_VERSION,
 } = require('../../dd-trace/src/plugins/util/env')
 const { DD_MAJOR } = require('../../../version')
-const { clearTestSourceCache } = require('../../dd-trace/src/ci-visibility/test-source')
+const { clearTestSourceCache, getTestImpact } = require('../../dd-trace/src/ci-visibility/test-source')
 const collectCoverage = require('./coverage')
 const observeRetryConfig = require('./retry-config-observer')
 const observeSetupHandoff = require('./setup-handoff')
 const {
+  getTestDeclarationLines,
   resolveOriginalSourceFile,
   resolveSourceLineForTest,
   shouldTrustInvocationDetailsLine,
@@ -175,6 +176,22 @@ const CYPRESS_STATUS_TO_TEST_STATUS = {
 }
 
 const SCREENSHOT_ATTEMPT_RE = /\(attempt \d+\)/
+
+/**
+ * @param {Array<{ absolute?: string }> | undefined} specs
+ * @param {string} repositoryRoot
+ */
+function getImpactCandidateFiles (specs, repositoryRoot) {
+  if (!specs?.length) return
+  const files = []
+  for (const { absolute } of specs) {
+    if (!absolute) return
+    files.push(getTestSuitePath(absolute, repositoryRoot))
+    const original = resolveOriginalSourceFile(absolute)
+    if (original) files.push(getTestSuitePath(original, repositoryRoot))
+  }
+  return files
+}
 
 /**
  * @param {import('../../dd-trace/src/opentracing/span')} span
@@ -1146,16 +1163,29 @@ class CypressPlugin {
     return this.libraryConfigurationPromise
   }
 
-  getIsTestModified (testSuiteAbsolutePath) {
-    const relativeTestSuitePath = getTestSuitePath(testSuiteAbsolutePath, this.repositoryRoot)
-    if (!this.modifiedFiles) {
-      return false
+  /**
+   * @param {string | undefined} file
+   * @param {Array<{ testId?: string, testItTitle?: string, testSourceLine?: number }>} declarations
+   */
+  #getTestImpactById (file, declarations) {
+    if (!this.isImpactedTestsEnabled || !file) return
+    const original = resolveOriginalSourceFile(file)
+    const source = original && this.modifiedFiles?.[getTestSuitePath(original, this.repositoryRoot)] ? original : file
+    const impact = getTestImpact(source, this.modifiedFiles?.[getTestSuitePath(source, this.repositoryRoot)])
+    if (!impact) return
+
+    // Only send exclusions. Missing IDs and unresolved locations retain whole-file eligibility.
+    const byId = {}
+    let linesByTitle
+    for (const { testId, testItTitle, testSourceLine } of declarations) {
+      if (testId == null) continue
+      // Even plain JS specs can report webpack bundle coordinates, including another declaration's line.
+      if (testItTitle) linesByTitle ??= getTestDeclarationLines(source)
+      const line = linesByTitle?.get(testItTitle) ??
+        (shouldTrustInvocationDetailsLine(file, testSourceLine) ? testSourceLine : undefined)
+      if (impact[line] === false) byId[testId] = false
     }
-    const lines = this.modifiedFiles[relativeTestSuitePath]
-    if (!lines) {
-      return false
-    }
-    return lines.length > 0
+    return byId
   }
 
   getTestSuiteProperties (testSuite) {
@@ -1413,6 +1443,7 @@ class CypressPlugin {
       testEnvironmentMetadata: this.testEnvironmentMetadata,
       gitRoot: this.repositoryRoot,
       testFramework: TEST_FRAMEWORK_NAME,
+      candidateFiles: getImpactCandidateFiles(details.specs, this.repositoryRoot),
       waitForGitHistoryRecovery: this.tracer?._tracer?._exporter?.waitForGitHistoryRecovery
         ? () => this.tracer._tracer._exporter.waitForGitHistoryRecovery()
         : undefined,
@@ -2302,6 +2333,7 @@ class CypressPlugin {
             ? this.originalCypressRetries.experimentalOptions?.maxRetries ?? 0
             : configured || 0
         }
+        const testImpactById = this.#getTestImpactById(testSuiteAbsolutePath, testAnnotations)
         const suitePayload = {
           isEarlyFlakeDetectionEnabled:
             this.isEarlyFlakeDetectionEnabled && hasEfdRetries(this.earlyFlakeDetectionRetryPolicy),
@@ -2315,7 +2347,8 @@ class CypressPlugin {
           testManagementAttemptToFixRetries: this.testManagementAttemptToFixRetries,
           testManagementTests: this.getTestSuiteProperties(testSuite),
           isImpactedTestsEnabled: this.isImpactedTestsEnabled,
-          isModifiedTest: this.getIsTestModified(testSuiteAbsolutePath),
+          isModifiedTest: Boolean(testImpactById),
+          testImpactById,
           repositoryRoot: this.repositoryRoot,
           isTestIsolationEnabled: this.isTestIsolationEnabled,
           isDynamicAtrEnabled: this.isDynamicAtrEnabled,

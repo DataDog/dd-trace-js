@@ -6,9 +6,27 @@ const { LRUCache } = require('../../../../vendor/dist/lru-cache')
 
 // Keep only call positions, not source text or syntax trees, across retries and interleaved suites.
 const files = new LRUCache({ max: 64 })
+const testNames = new Set(['it', 'test', 'specify', 'fit', 'xit', 'xtest', 'xspecify'])
+const modifiers = new Set(['only', 'skip', 'todo', 'concurrent', 'sequential', 'fails', 'failing', 'fixme'])
+const factories = new Set(['each', 'for', 'skipIf', 'runIf'])
 
 function clearTestSourceCache () {
   files.clear()
+}
+
+/** @param {string} file */
+function getSource (file) {
+  let source = files.get(file)
+  if (!source) {
+    try {
+      source = indexCalls(file)
+    } catch {
+      // Virtual files, unsupported syntax and missing optional parsers must not affect the test run.
+      source = { calls: new Map(), declarations: [] }
+    }
+    files.set(file, source)
+  }
+  return source
 }
 
 /**
@@ -21,18 +39,7 @@ function clearTestSourceCache () {
 function getTestSourceEnd (file, line, column) {
   if (!file || !Number.isInteger(line) || line < 1) return
 
-  let calls = files.get(file)
-  if (!calls) {
-    try {
-      calls = indexCalls(file)
-    } catch {
-      // Virtual files, unsupported syntax and missing optional parsers must not affect the test run.
-      calls = new Map()
-    }
-    files.set(file, calls)
-  }
-
-  const candidates = calls.get(line)
+  const candidates = getSource(file).calls.get(line)
   if (!candidates) return
   let end
   for (const call of candidates) {
@@ -43,10 +50,82 @@ function getTestSourceEnd (file, line, column) {
   return end
 }
 
+/**
+ * Only narrow a changed file when every changed line belongs to a recognizable test declaration.
+ * The map crosses worker/browser boundaries: undefined means unchanged, {} means file-wide impact,
+ * and only an explicit false rules a declaration out. Git hunks and declarations are in source order.
+ * @param {string} file
+ * @param {number[] | undefined} lines
+ * @returns {Record<number, boolean> | undefined}
+ */
+function getTestImpact (file, lines) {
+  if (!lines?.length) return
+  if (!file) return {}
+  const source = getSource(file)
+  if (source.lines !== lines) {
+    source.lines = lines
+    source.impact = getDeclarationImpact(source.declarations, lines)
+  }
+  return source.impact
+}
+
+/**
+ * @param {{ line: number, callLine: number, endLine: number }[]} declarations
+ * @param {number[]} lines
+ * @returns {Record<number, boolean>}
+ */
+function getDeclarationImpact (declarations, lines) {
+  const impact = {}
+  let next = 0
+  for (const { line, callLine, endLine } of declarations) {
+    // A changed helper, hook or suite declaration can affect every test in the file.
+    if (lines[next] < line) return {}
+    while (lines[next] <= endLine) next++
+    const changed = next > 0 && lines[next - 1] >= line
+    impact[line] ||= changed
+    if (callLine !== line) impact[callLine] ||= changed
+  }
+  return next === lines.length ? impact : {}
+}
+
+/**
+ * @param {string} file
+ * @param {number[] | undefined} lines
+ * @param {{ line: number, column?: number } | undefined} location
+ */
+function isTestImpacted (file, lines, location) {
+  const impact = getTestImpact(file, lines)
+  if (!impact) return false
+  return !location?.line || impact[location.line] !== false
+}
+
+/**
+ * Never treat enclosing describe(), test.beforeEach(), etc. as a declaration. Unknown APIs
+ * can still report source ranges from their stack positions, but cannot exclude sibling tests.
+ * @param {import('estree').CallExpression['callee']} callee
+ */
+function isTestDeclaration (callee) {
+  while (callee.type !== 'Identifier') {
+    if (callee.type === 'CallExpression' || callee.type === 'TaggedTemplateExpression') {
+      const factory = callee.type === 'CallExpression' ? callee.callee : callee.tag
+      if (factory.type !== 'MemberExpression' || factory.property.type !== 'Identifier' ||
+        !factories.has(factory.property.name)) return false
+      callee = factory.object
+    } else if (callee.type === 'MemberExpression' && callee.property.type === 'Identifier' &&
+      modifiers.has(callee.property.name)) {
+      callee = callee.object
+    } else {
+      return false
+    }
+  }
+  return testNames.has(callee.name)
+}
+
 /** @param {string} file */
 function indexCalls (file) {
   const source = readFileSync(file, 'utf8')
   const calls = new Map()
+  const declarations = []
   const { query } = require('../../../../vendor/dist/esquery')
   let program
   if (/\.[cm]?tsx?$/i.test(file)) {
@@ -54,7 +133,7 @@ function indexCalls (file) {
     const runtimeRequire = typeof __webpack_require__ === 'function' ? __non_webpack_require__ : require
     const { parseSync } = runtimeRequire('oxc-parser')
     const result = parseSync(file, source, { sourceType: 'unambiguous' })
-    if (result.errors.length) return calls
+    if (result.errors.length) return { calls, declarations }
     program = result.program
   } else {
     const { parse } = require('../../../../vendor/dist/meriyah')
@@ -89,13 +168,14 @@ function indexCalls (file) {
 
     // For a multiline factory or modifier, V8 can point at the final `)(` or `.skip` instead.
     const callLine = lineAt(starts, callee.end)
+    if (isTestDeclaration(callee)) declarations.push({ line, callLine, endLine })
     if (callLine !== line) {
       const open = callee.end - starts[callLine - 1] + 1
       const method = callee.property?.start ?? callee.end
       addCall(callLine, method - starts[callLine - 1] + 1, open, endLine)
     }
   }
-  return calls
+  return { calls, declarations }
 }
 
 /**
@@ -113,4 +193,4 @@ function lineAt (starts, offset) {
   return low
 }
 
-module.exports = { clearTestSourceCache, getTestSourceEnd }
+module.exports = { clearTestSourceCache, getTestImpact, getTestSourceEnd, isTestImpacted }

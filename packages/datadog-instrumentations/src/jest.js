@@ -15,6 +15,7 @@ const shimmer = require('../../datadog-shimmer')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../dd-trace/src/config/helper')
 const log = require('../../dd-trace/src/log')
 const { getTestAnnotations, copyTestAnnotations } = require('../../dd-trace/src/ci-visibility/test-annotations')
+const { isTestImpacted } = require('../../dd-trace/src/ci-visibility/test-source')
 const {
   EMPTY_EFD_RETRY_POLICY,
   getEfdRetryCountForDuration,
@@ -31,15 +32,12 @@ const {
   JEST_WORKER_COVERAGE_PAYLOAD_CODE,
   JEST_WORKER_TELEMETRY_PAYLOAD_CODE,
   JEST_WORKER_QUARANTINE_PAYLOAD_CODE,
-  getTestLineStart,
   getTestLocation,
   getTestSourceEnd,
   getTestSuitePath,
   getTestParametersString,
   getIsFaultyEarlyFlakeDetection,
   JEST_WORKER_LOGS_PAYLOAD_CODE,
-  getTestEndLine,
-  isModifiedTest,
   DYNAMIC_NAME_RE,
   collectTestOptimizationSummariesFromTraces,
   recordTestManagementExecution,
@@ -1125,7 +1123,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         ...policy,
         isAttemptToFixRetry: options?.isAttemptToFixRetry === true,
         isJestRetry: false,
-        isModified: options?.isModified ?? this.isTestModified(asyncError, sourceTestFn),
+        isModified: options?.isModified ?? this.isTestModified(asyncError),
         hasDynamicName: isNewTest && DYNAMIC_NAME_RE.test(testFullName),
         testSuiteAbsolutePath: this.testSuiteAbsolutePath,
         testTimeout: options?.timeout || state.testTimeout,
@@ -1144,20 +1142,12 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * Checks if a test overlaps modified lines for impacted-test detection.
      *
      * @param {Error|undefined} asyncError
-     * @param {Function|undefined} testFn
      */
-    isTestModified (asyncError, testFn) {
-      if (!this.isImpactedTestsEnabled || !asyncError || typeof testFn !== 'function') return false
-
-      const testStartLine = getTestLineStart(asyncError, this.testSuite)
-      const testEndLine = getTestEndLine(getTestAnnotations(testFn).source || testFn, testStartLine)
-      return isModifiedTest(
-        this.testSourceFile,
-        testStartLine,
-        testEndLine,
-        this.modifiedFiles,
-        'jest'
-      )
+    isTestModified (asyncError) {
+      if (!this.isImpactedTestsEnabled) return false
+      const lines = this.modifiedFiles?.[this.testSourceFile]
+      if (!lines?.length) return false
+      return isTestImpacted(this.testSuiteAbsolutePath, lines, getTestLocation(asyncError, this.testSuite))
     }
 
     /**
@@ -2137,7 +2127,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
 
       const isModified = this.isImpactedTestsEnabled && (
         concurrentTestState?.ctx?.isModified ||
-        this.isTestModified(event.asyncError, event.fn)
+        this.isTestModified(event.asyncError)
       )
       const isNew = this.isKnownTestsEnabled && !this.knownTestsForThisSuite.includes(testFullName)
 
@@ -2302,7 +2292,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
 
         const efdRetryMetadata = efdRetryMetadataByTest.get(event.test)
         let isModified = efdRetryMetadata?.isModified ||
-          this.isTestModified(event.test.asyncError, event.test.fn)
+          this.isTestModified(event.test.asyncError)
         if (concurrentCtx?.isModified || concurrentTestState?.ctx?.isModified) {
           isModified = true
         }

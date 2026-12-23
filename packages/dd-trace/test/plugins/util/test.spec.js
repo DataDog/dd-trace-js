@@ -61,7 +61,7 @@ const {
   TEST_BROWSER_VERSION,
   TEST_IS_RUM_ACTIVE,
   DD_CAPABILITIES_TEST_IMPACT_ANALYSIS,
-  getTestLineStart,
+  getTestLocation,
   getFileAndLineNumberFromError,
   getNonDependencyStackFramesFromError,
 } = require('../../../src/plugins/util/test')
@@ -2256,23 +2256,21 @@ describe('isModifiedTest', () => {
     })
   })
 
-  describe('when tests frameworks do not support granular impacted tests', () => {
-    const testFramework = 'playwright'
-
+  describe('when no framework is specified', () => {
     it('should return true when test file is in modifiedFiles', () => {
       const modifiedFiles = {
         'test/file.js': [2, 4, 6],
         'test/other.js': [2, 4, 6],
       }
-      assert.strictEqual(isModifiedTest('test/file.js', 1, 10, modifiedFiles, testFramework), true)
-      assert.strictEqual(isModifiedTest('test/other.js', 1, 10, modifiedFiles, testFramework), true)
+      assert.strictEqual(isModifiedTest('test/file.js', 7, 10, modifiedFiles), true)
+      assert.strictEqual(isModifiedTest('test/other.js', 7, 10, modifiedFiles), true)
     })
 
     it('should return false when test file is not in modifiedFiles', () => {
       const modifiedFiles = {
         'test/file.js': [2, 4, 6],
       }
-      assert.strictEqual(isModifiedTest('test/other.js', 1, 10, modifiedFiles, testFramework), false)
+      assert.strictEqual(isModifiedTest('test/other.js', 1, 10, modifiedFiles), false)
     })
   })
 
@@ -2460,7 +2458,7 @@ describe('getPullRequestBaseBranch', () => {
 })
 
 describe('getModifiedFilesForCheckout', () => {
-  it('uses name-only diffs for file-level frameworks without running a line-level diff', async () => {
+  it('uses a name-only diff when the caller does not request framework-specific lines', async () => {
     const getGitDiffAsyncStub = sinon.stub().resolves('test/a.spec.js\ntest/b.spec.js\n')
     const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
       './git': {
@@ -2477,7 +2475,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.pull_request.base_branch_sha': 'b'.repeat(40),
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     })
 
@@ -2490,6 +2487,27 @@ describe('getModifiedFilesForCheckout', () => {
       throwOnError: true,
     })
   })
+
+  for (const testFramework of ['jest', 'mocha', 'webdriverio', 'playwright', 'cypress', 'vitest']) {
+    it(`gets changed lines for ${testFramework} instead of treating the whole file as modified`, async () => {
+      const getGitDiffAsync = sinon.stub()
+      getGitDiffAsync.onFirstCall().resolves('src/other.js\ntest/spec.js\n')
+      getGitDiffAsync.onSecondCall().resolves('diff --git a/test/spec.js b/test/spec.js\n@@ -12 +12,2 @@\n')
+      const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+        './git': { getGitDiffAsync },
+        '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
+      })
+      const files = await getModifiedFilesForCheckout({
+        testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': 'b'.repeat(40) },
+        gitRoot: '/repo',
+        testFramework,
+        candidateFiles: ['test/spec.js'],
+        getUserProvidedGitMetadata: () => ({}),
+      })
+      assert.deepStrictEqual(files, { 'test/spec.js': [12, 13] })
+      assert.deepStrictEqual(getGitDiffAsync.secondCall.args[3].paths, ['test/spec.js'])
+    })
+  }
 
   it('uses two-stage diffs for line-level frameworks and scopes stage 2 to candidateFiles', async () => {
     const getGitDiffAsyncStub = sinon.stub()
@@ -2580,7 +2598,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.pull_request.base_branch': 'main',
       },
       gitRoot: '/repo',
-      testFramework: 'playwright',
       getUserProvidedGitMetadata: () => ({}),
     })
 
@@ -2618,7 +2635,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.branch': 'main',
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     })
 
@@ -2638,7 +2654,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.branch': 'main',
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     })
     assert.deepStrictEqual(explicitTargetResult, {})
@@ -2681,7 +2696,6 @@ describe('getModifiedFilesForCheckout', () => {
           'git.pull_request.base_branch_sha': '6'.repeat(40),
         },
         gitRoot: '/repo',
-        testFramework: 'vitest',
         getUserProvidedGitMetadata: () => ({}),
       }
 
@@ -2740,7 +2754,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.pull_request.base_branch_sha': '6'.repeat(40),
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     })
 
@@ -2797,7 +2810,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.pull_request.base_branch': 'main',
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     }
 
@@ -2839,7 +2851,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.pull_request.base_branch': 'main',
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       waitForGitHistoryRecovery: waitForGitHistoryRecoveryStub,
       getUserProvidedGitMetadata: () => ({}),
     })
@@ -2910,7 +2921,6 @@ describe('getModifiedFilesForCheckout', () => {
           'git.branch': 'feature',
         },
         gitRoot: '/repo',
-        testFramework: 'vitest',
         waitForGitHistoryRecovery: () => historyRecoveryPromise,
         getUserProvidedGitMetadata: () => ({}),
       })
@@ -2979,7 +2989,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.pull_request.base_branch': 'main',
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       waitForGitHistoryRecovery: () => historyRecoveryPromise,
       getUserProvidedGitMetadata: () => ({}),
     })
@@ -3065,7 +3074,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.branch': 'feature',
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       waitForGitHistoryRecovery: () => historyRecoveryPromise,
       getUserProvidedGitMetadata: () => ({}),
     })
@@ -3317,7 +3325,7 @@ describe('checkShaDiscrepancies', () => {
   })
 })
 
-describe('getTestLineStart', () => {
+describe('getTestLocation', () => {
   it('returns the line of the first frame matching the suite path', () => {
     const error = {
       stack: [
@@ -3326,51 +3334,55 @@ describe('getTestLineStart', () => {
         '    at Context.<anonymous> (/repo/test/foo.spec.js:42:13)',
       ].join('\n'),
     }
-    assert.strictEqual(getTestLineStart(error, '/repo/test/foo.spec.js'), 42)
+    assert.deepStrictEqual(getTestLocation(error, '/repo/test/foo.spec.js'), {
+      file: '/repo/test/foo.spec.js', line: 42, column: 13,
+    })
   })
 
   it('ignores parentheses in the function name', () => {
     const error = { stack: 'Error\n    at foo(bar) (/repo/test/foo.spec.js:42:13)' }
-    assert.strictEqual(getTestLineStart(error, '/repo/test/foo.spec.js'), 42)
+    assert.strictEqual(getTestLocation(error, '/repo/test/foo.spec.js').line, 42)
   })
 
   it('parses frames without a parenthesized function name', () => {
     const error = { stack: 'Error\n    at /repo/test/bar.spec.js:7:2' }
-    assert.strictEqual(getTestLineStart(error, '/repo/test/bar.spec.js'), 7)
+    assert.strictEqual(getTestLocation(error, '/repo/test/bar.spec.js').line, 7)
   })
 
   it('parses a frame without a column number', () => {
     const error = { stack: 'Error\n    at /repo/test/bar.spec.js:7' }
-    assert.strictEqual(getTestLineStart(error, '/repo/test/bar.spec.js'), 7)
+    assert.deepStrictEqual(getTestLocation(error, '/repo/test/bar.spec.js'), {
+      file: '/repo/test/bar.spec.js', line: 7,
+    })
   })
 
   it('uses the source location from an eval frame', () => {
     const error = {
       stack: 'Error\n    at eval (eval at run (/repo/test/foo.spec.js:42:13), <anonymous>:1:3)',
     }
-    assert.strictEqual(getTestLineStart(error, '/repo/test/foo.spec.js'), 42)
+    assert.strictEqual(getTestLocation(error, '/repo/test/foo.spec.js').line, 42)
   })
 
   it('uses the source location from a nested eval frame', () => {
     const error = {
       stack: 'Error\n    at eval (eval at outer (eval at run (/repo/test/foo.spec.js:42:13)), <anonymous>:1:3)',
     }
-    assert.strictEqual(getTestLineStart(error, '/repo/test/foo.spec.js'), 42)
+    assert.strictEqual(getTestLocation(error, '/repo/test/foo.spec.js').line, 42)
   })
 
-  it('returns null without a stack or matching frame', () => {
-    assert.strictEqual(getTestLineStart({}, '/repo/test/foo.spec.js'), null)
-    assert.strictEqual(getTestLineStart({ stack: 'Error\n    at fn (/repo/x.js:1:1)' }, '/repo/miss.js'), null)
+  it('returns undefined without a stack or matching frame', () => {
+    assert.strictEqual(getTestLocation({}, '/repo/test/foo.spec.js'), undefined)
+    assert.strictEqual(getTestLocation({ stack: 'Error\n    at fn (/repo/x.js:1:1)' }, '/repo/miss.js'), undefined)
     assert.strictEqual(
-      getTestLineStart({ stack: 'Error\n    at /repo/test/foo.spec.js' }, '/repo/test/foo.spec.js'),
-      null
+      getTestLocation({ stack: 'Error\n    at /repo/test/foo.spec.js' }, '/repo/test/foo.spec.js'),
+      undefined
     )
   })
 
   it('stays linear on an attacker-shaped newline-free frame', () => {
     const suite = '/repo/test/evil.spec.js'
     const error = { stack: `at ${'('.repeat(200_000)}${suite}:5:1` }
-    assert.strictEqual(getTestLineStart(error, suite), 5)
+    assert.strictEqual(getTestLocation(error, suite).line, 5)
   })
 })
 

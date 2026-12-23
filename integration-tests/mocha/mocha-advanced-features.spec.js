@@ -4190,6 +4190,7 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
 
   context('impacted tests', () => {
     const NUM_RETRIES = 3
+    const siblingSuite = 'ci-visibility/test-impacted-test/test-impacted-2.js'
     // Written into the sandbox fixture by the before hook below.
     const manualRetryTestTitle = 'fails first then passes after manual retry'
     const manualRetryTestName = `impacted tests ${manualRetryTestTitle}`
@@ -4202,7 +4203,6 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
       })
     })
 
-    // Modify `test-impacted-1.js` to mark it as impacted
     before(() => {
       execSync('git checkout -b feature-branch', { cwd, stdio: 'ignore' })
       fs.writeFileSync(
@@ -4241,8 +4241,12 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
           })
         })`
       )
-      execSync('git add ci-visibility/test-impacted-test/test-impacted-1.js', { cwd, stdio: 'ignore' })
-      execSync('git commit -m "modify test-impacted-1.js"', { cwd, stdio: 'ignore' })
+      // Unlike the first file, this diff is confined to a single test body.
+      const file = path.join(cwd, siblingSuite)
+      const source = fs.readFileSync(file, 'utf8')
+      fs.writeFileSync(file, source.replace('assert.strictEqual(1 + 2, 4)', 'assert.strictEqual(1 + 2, 3)'))
+      execSync(`git add ci-visibility/test-impacted-test/test-impacted-1.js ${siblingSuite}`, { cwd, stdio: 'ignore' })
+      execSync('git commit -m "modify impacted tests"', { cwd, stdio: 'ignore' })
     })
 
     after(() => {
@@ -4308,9 +4312,6 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
           }
 
           if (isEfd) {
-            // Need to filter down to 'impacted tests can pass normally' because
-            // the other test is also retried. This is because we don't have line visibility:
-            // We'll retry all the test in a file as long as any of them is modified.
             const retriedTests = tests.filter(
               test => test.meta[TEST_IS_RETRY] === 'true' &&
               test.meta[TEST_NAME] === 'impacted tests can pass normally'
@@ -4417,6 +4418,68 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
     }
 
     context('test is not new', () => {
+      for (const parallel of [false, true]) {
+        const test = parallel ? parallelIt : it
+        test(`retries only the changed known test in a modified file (parallel=${parallel})`, async () => {
+          const changed = 'impacted tests 2 can fail'
+          const unchanged = 'impacted tests 2 can pass normally'
+          receiver.setKnownTests({
+            mocha: {
+              [siblingSuite]: [changed, unchanged],
+              'ci-visibility/test-impacted-test/parallel-helper.js': [
+                'impacted tests parallel helper can pass normally',
+              ],
+            },
+          })
+          receiver.setSettings({
+            early_flake_detection: {
+              enabled: true,
+              faulty_session_threshold: 100,
+              slow_test_retries: { '5s': NUM_RETRIES },
+            },
+            impacted_tests_enabled: true,
+            known_tests_enabled: true,
+          })
+
+          const files = ['./test-impacted-test/test-impacted-2']
+          if (parallel) files.push('./test-impacted-test/parallel-helper')
+          childProcess = exec(runTestsCommand, {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              GITHUB_BASE_REF: '',
+              ...(parallel && { RUN_IN_PARALLEL: 'true' }),
+              TESTS_TO_RUN: JSON.stringify(files),
+              SHOULD_CHECK_RESULTS: '1',
+            },
+          })
+          const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+            childProcess, ({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
+              const events = payloads.flatMap(({ payload }) => payload.events)
+              const tests = events.filter(event => event.type === 'test').map(event => event.content.meta)
+              if (parallel) {
+                const session = events.find(event => event.type === 'test_session_end')
+                assert.strictEqual(session.content.meta[MOCHA_IS_PARALLEL], 'true')
+              }
+              const attempts = tests.filter(meta => meta[TEST_NAME] === changed)
+              assert.strictEqual(attempts.length, NUM_RETRIES + 1)
+              assert.ok(attempts.every(meta => meta[TEST_IS_MODIFIED] === 'true'))
+              assert.ok(tests.every(meta => !meta[TEST_IS_NEW]))
+              const retries = attempts.filter(meta => meta[TEST_IS_RETRY] === 'true')
+              assert.strictEqual(retries.length, NUM_RETRIES)
+              assert.ok(retries.every(meta => meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd))
+              const siblings = tests.filter(meta => meta[TEST_NAME] === unchanged)
+              assert.strictEqual(siblings.length, 1)
+              assert.strictEqual(siblings[0][TEST_STATUS], 'pass')
+              assert.strictEqual(siblings[0][TEST_IS_MODIFIED], undefined)
+              assert.strictEqual(siblings[0][TEST_IS_RETRY], undefined)
+            }
+          )
+          const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), eventsPromise])
+          assert.strictEqual(exitCode, 0)
+        })
+      }
+
       it('should be detected as impacted', async () => {
         receiver.setSettings({ impacted_tests_enabled: true })
 

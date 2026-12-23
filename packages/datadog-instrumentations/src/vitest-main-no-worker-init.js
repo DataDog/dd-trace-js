@@ -20,6 +20,7 @@ const {
 const {
   getTestName,
   getTypeTasks,
+  getVitestTestProperties,
   getWorkspaceProject,
   isFlakyTestRetriesEnabledForTask,
   realpath,
@@ -423,7 +424,6 @@ function configure (ctx, frameworkVersion, testSpecifications, setupData, option
 
   const {
     knownTestsBySuite,
-    modifiedFiles,
     repositoryRoot,
     testManagementTestsBySuite,
     testPropertiesByFilepath,
@@ -457,7 +457,6 @@ function configure (ctx, frameworkVersion, testSpecifications, setupData, option
       flakyTestRetriesConfiguration,
       isRumCorrelationEnabled: !canRaceRumCorrelation(ctx, testSpecifications),
       knownTests: knownTestsBySuite || {},
-      modifiedFiles: modifiedFiles || {},
       quarantinedTests: getSelectedTestManagementTests(testManagementTestsBySuite, 'isQuarantined'),
       repositoryRoot: repositoryRoot || process.cwd(),
       rumTestExecutionIdCookieName: RUM_TEST_EXECUTION_ID_COOKIE_NAME,
@@ -1086,23 +1085,19 @@ function createMainProcessReporter (reporterState) {
 
   function getMainProcessTestProperties (task, testSuiteAbsolutePath, testName) {
     const { state, testOptimizationData, testSessionConfiguration } = reporterState
-    const testProperties = testOptimizationData.testPropertiesByFilepath?.[testSuiteAbsolutePath]
-    const testSuite = testProperties?.testSuite || getTestSuitePath(
+    const assignedProperties = getVitestTestProperties(testOptimizationData, testSuiteAbsolutePath, testName, task)
+    const testSuite = assignedProperties.testSuite || getTestSuitePath(
       testSuiteAbsolutePath,
       testSessionConfiguration.repositoryRoot || process.cwd()
     )
-    const knownTests = testProperties?.knownTests
-    const testManagementProperties = testProperties?.testManagementTests?.[testName] || {}
     const annotations = task.meta?.__ddTestOptAnnotations || {}
-    const isAttemptToFix = testManagementProperties.isAttemptToFix && !annotations.noAutoRetry
+    const isAttemptToFix = assignedProperties.isAttemptToFix && !annotations.noAutoRetry
     const isNew = !!(
       !isAttemptToFix &&
       state.isKnownTestsEnabled &&
-      knownTests &&
       (state.isEfdSuiteAdmissionEnabled || !state.isEarlyFlakeDetectionFaulty) &&
-      !knownTests.includes(testName)
+      assignedProperties.isNew
     )
-    const isModified = testProperties?.isModified === true
     const { flakyTestRetriesConfiguration } = testOptimizationData
     const isFlakyTestRetries = !annotations.noAutoRetry && !!flakyTestRetriesConfiguration &&
       isFlakyTestRetriesEnabledForTask({
@@ -1116,12 +1111,12 @@ function createMainProcessReporter (reporterState) {
     return {
       isAttemptToFix,
       annotations,
-      assignedProperties: testManagementProperties,
-      isDisabled: testManagementProperties.isDisabled && !annotations.mustFail,
+      assignedProperties,
+      isDisabled: assignedProperties.isDisabled && !annotations.mustFail,
       isEarlyFlakeDetection: task.meta?.__ddTestOptEfdRetries !== undefined,
       isFlakyTestRetries,
-      isQuarantined: testManagementProperties.isQuarantined && !annotations.mustFail,
-      isModified,
+      isQuarantined: assignedProperties.isQuarantined && !annotations.mustFail,
+      isModified: assignedProperties.isModified,
       isNew,
       testSuite,
       hasDynamicName: isNew && DYNAMIC_NAME_RE.test(testName),

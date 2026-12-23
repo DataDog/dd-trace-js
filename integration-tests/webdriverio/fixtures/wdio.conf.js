@@ -246,6 +246,10 @@ const scenarioConfig = {
       './first.e2e.js',
     ]],
   },
+  impactedRetries: {
+    maxInstances: 1,
+    specs: ['./impacted-retries.e2e.mjs'],
+  },
   jasmineStatuses: {
     injectGlobals: false,
     maxInstances: 1,
