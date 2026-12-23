@@ -440,6 +440,15 @@ describe('Test Optimization exporter request', () => {
     }
   })
 
+  // Otherwise the transport would fall back to the exporter's DD_TRACE_AGENT_TIMEOUT_MS.
+  it('passes its own default timeout to the transport', () => {
+    request('payload', {}, sinon.spy())
+    request('payload', { timeoutFromCreation: false }, sinon.spy())
+
+    assert.strictEqual(pendingRequests[0].options.timeout, 2000)
+    assert.strictEqual(pendingRequests[1].options.timeout, 2000)
+  })
+
   it('can leave connection timing to the transport for an owned request', () => {
     const done = sinon.spy()
     request('payload', { timeout: 1000, timeoutFromCreation: false }, done)
