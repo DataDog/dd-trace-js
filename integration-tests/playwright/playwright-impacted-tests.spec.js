@@ -202,9 +202,11 @@ versions.forEach((version) => {
         }
       }
 
-      for (const { scenario, newPrerequisite, slowMember, slowRetries = 1, atf } of [
+      for (const { scenario, newPrerequisite, slowMember, slowRetries = 1, atf, faulty, staticSkip } of [
         { scenario: 'known prerequisite' },
         { scenario: 'new prerequisite', newPrerequisite: true },
+        { scenario: 'statically skipped sibling', staticSkip: true },
+        { scenario: 'faulty session', faulty: true },
         { scenario: 'slow prerequisite', slowMember: 'prerequisite' },
         { scenario: 'slow dependent', slowMember: 'dependent' },
         { scenario: 'dependent with zero retries', slowMember: 'dependent', slowRetries: 0 },
@@ -212,7 +214,9 @@ versions.forEach((version) => {
       ]) {
         it(`never retries a serial dependent alone (${scenario})`, async (receiver, run) => {
           const names = ['serial prerequisite', 'serial nested dependent', 'independent']
-          receiver.setKnownTests({ playwright: { 'serial-test.js': newPrerequisite ? names.slice(1) : names } })
+          const known = newPrerequisite ? names.slice(1) : [...names]
+          if (staticSkip) known.push('serial skipped sibling')
+          receiver.setKnownTests({ playwright: faulty ? {} : { 'serial-test.js': known } })
           if (atf) {
             receiver.setTestManagementTests({
               playwright: {
@@ -227,7 +231,7 @@ versions.forEach((version) => {
             early_flake_detection: {
               enabled: true,
               slow_test_retries: { '5s': 2, '10s': slowRetries, '30s': slowRetries },
-              faulty_session_threshold: 100,
+              faulty_session_threshold: faulty ? 0 : 100,
             },
           })
           const proc = run('./node_modules/.bin/playwright test -c playwright.config.js', {
@@ -236,17 +240,30 @@ versions.forEach((version) => {
               ...getCiVisAgentlessConfig(receiver.port),
               TEST_DIR: path.dirname(SERIAL_SOURCE),
               SLOW_SERIAL_MEMBER: slowMember,
+              STATIC_SERIAL_SKIP: staticSkip ? '1' : undefined,
               PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
               GITHUB_BASE_REF: '',
             },
           })
           const events = receiver.gatherPayloadsUntilChildExit(proc, ({ url }) => url.endsWith('/api/v2/citestcycle'),
             payloads => {
-              const tests = payloads.flatMap(({ payload }) => payload.events)
-                .filter(event => event.type === 'test').map(event => event.content.meta)
+              const events = payloads.flatMap(({ payload }) => payload.events)
+              const tests = events.filter(event => event.type === 'test').map(event => event.content.meta)
+              if (faulty) {
+                const session = events.find(event => event.type === 'test_session_end').content
+                assert.strictEqual(session.meta[TEST_EARLY_FLAKE_ABORT_REASON], 'faulty')
+                assert.strictEqual(session.meta[TEST_EARLY_FLAKE_ENABLED], undefined)
+              }
+              if (staticSkip) {
+                const skipped = tests.filter(meta => meta[TEST_NAME] === 'serial skipped sibling')
+                assert.strictEqual(skipped.length, 1)
+                assert.strictEqual(skipped[0][TEST_STATUS], 'skip')
+                assert.strictEqual(skipped[0][TEST_IS_RETRY], undefined)
+              }
               for (const [index, name] of names.entries()) {
                 const attempts = tests.filter(meta => meta[TEST_NAME] === name)
-                const efd = index === 2 ? 2 : atf ? 0 : slowMember ? slowRetries : 2
+                const serialRetries = atf ? 0 : slowMember ? slowRetries : 2
+                const efd = faulty ? 0 : index === 2 ? 2 : serialRetries
                 const retries = atf && index === 0 ? 1 : efd
                 assert.strictEqual(attempts.length, retries + 1, name)
                 assert.strictEqual(attempts.filter(meta => meta[TEST_IS_RETRY]).length, retries, name)
@@ -293,6 +310,9 @@ versions.forEach((version) => {
                 meta[TEST_NAME] === name && meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd)
               assert.strictEqual(retries.length, 1, name)
               assert.strictEqual(retries[0][TEST_STATUS], 'pass', name)
+              assert.strictEqual(retries[0][TEST_FINAL_STATUS], 'pass', name)
+              const finals = tests.filter(meta => meta[TEST_NAME] === name && meta[TEST_FINAL_STATUS])
+              assert.strictEqual(finals.length, 1, name)
             }
           })
         const [[exitCode]] = await Promise.all([once(proc, 'exit'), events])

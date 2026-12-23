@@ -25,6 +25,9 @@ test.describe.serial('serial', () => {
       expect(initialized).toBe(true)
     })
   })
+  if (process.env.STATIC_SERIAL_SKIP) {
+    test.skip('skipped sibling', () => { throw new Error('must not run') })
+  }
 })
 
 test('independent', () => {

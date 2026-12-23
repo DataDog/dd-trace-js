@@ -272,6 +272,7 @@ function markEfdRetryTest (test, retryIndex, originalTest) {
   test._ddEfdRetryIndex = retryIndex
   if (originalTest) {
     test._ddEfdOriginalRepeatEachIndex = getTestEfdRepeatEachIndex(originalTest)
+    if (originalTest._ddSerialEfdGroup) test._ddSerialEfdGroup = originalTest._ddSerialEfdGroup
   }
 }
 
@@ -1432,7 +1433,7 @@ function testEndHandler ({
     : testFqn
   const testStatuses = testsToTestStatuses.get(testStatusKey) || []
 
-  if (!isSerialPrerequisiteRerun) {
+  if (!isSerialPrerequisiteRerun && !test._ddSerialSkipAttempt) {
     if (testStatuses.length === 0) {
       testsToTestStatuses.set(testStatusKey, testStatuses)
       if (test._ddIsNew && DYNAMIC_NAME_RE.test(getTestFullname(test))) {
@@ -1581,7 +1582,8 @@ function testEndHandler ({
       !isEfdManagedTest
 
     const finalStatus = getFinalStatus({
-      isFinalExecution: !isSerialPrerequisiteRerun && (retryTestId !== undefined || !willRetry),
+      isFinalExecution: !isSerialPrerequisiteRerun && !hasLaterSerialAttempt(test) &&
+        (retryTestId !== undefined || !willRetry),
       isDisabled: test._ddIsDisabled,
       isQuarantined: test._ddIsQuarantined,
       isAtrRetry,
@@ -1945,7 +1947,7 @@ function onDispatcherCreateWorker (dispatcher, worker) {
       : { canExtendDynamically: false, maxRetries: test.retries }
     // An original can finish before a slower serial sibling reduces their shared budget to zero.
     let retryTestId
-    if (test._ddSerialEfdGroup?.pending.size) {
+    if (!test._ddIsEfdRetry && test._ddSerialEfdGroup?.pending.size) {
       retryTestId = test.id
       pendingSerialEfdKeys.set(test.id, getTestEfdKey(test))
     } else if (!isEfdManagedTest && !test._ddIsAttemptToFix && (deferSerialDynamicAtr || serialMaxRetries > 0)) {
@@ -2597,10 +2599,23 @@ reporterRunSummaryCh.subscribe((runSummary) => {
   playwrightRunSummary = runSummary
 })
 
+/** @param {object} test */
+function hasLaterSerialAttempt (test) {
+  return test._ddSerialSkipAttempt && testsToTestStatuses.get(getTestEfdKey(test))?.length > test._ddSerialSkipAttempt
+}
+
 reporterTestEndCh.subscribe(({ test, result }) => {
-  // A serial failure can produce dispatcher-only results for the remaining originals.
-  if (test?._ddSerialEfdGroup && !test._ddIsEfdRetry && result) {
-    recordEfdDuration(test, result.duration ?? 0)
+  if (test?._ddSerialEfdGroup && result) {
+    // A serial failure can skip later tests without a worker testEnd. Count the skip
+    // before releasing waiting clones, and don't count it again at session cleanup.
+    if (result.status === 'skipped' && !test._ddSerialSkipAttempt &&
+      !managedTestExecutionRetry.has(test) && !shouldSkipEfdRetryTest(test)) {
+      const key = getTestEfdKey(test)
+      const statuses = testsToTestStatuses.get(key) || []
+      test._ddSerialSkipAttempt = statuses.push('skip')
+      testsToTestStatuses.set(key, statuses)
+    }
+    if (!test._ddIsEfdRetry) recordEfdDuration(test, result.duration ?? 0)
     return
   }
   if (!test || !result || !test._ddIsAttemptToFix || isManagedSerialPrerequisiteRerun(test)) {
@@ -2965,14 +2980,15 @@ function processRootSuite (createRootSuiteReturnValue) {
       isEarlyFlakeDetectionEnabled = false
       isKnownTestsEnabled = false
       isEarlyFlakeDetectionFaulty = true
-    } else {
-      for (const newTest of newTests) {
-        newTest._ddIsNew = true
-        if (!newTest._ddIsAutomaticRetryExcluded &&
-          shouldRunEarlyFlakeDetection() && newTest.expectedStatus !== 'skipped' &&
-          !newTest._ddIsAttemptToFix) {
-          efdTests.add(newTest)
-        }
+      // The dispatcher will not register originals for EFD budget requests in a faulty session.
+      return createRootSuiteReturnValue
+    }
+    for (const newTest of newTests) {
+      newTest._ddIsNew = true
+      if (!newTest._ddIsAutomaticRetryExcluded &&
+        shouldRunEarlyFlakeDetection() && newTest.expectedStatus !== 'skipped' &&
+        !newTest._ddIsAttemptToFix) {
+        efdTests.add(newTest)
       }
     }
   }
@@ -2980,9 +2996,12 @@ function processRootSuite (createRootSuiteReturnValue) {
   // Never clone a partial impacted serial group. A prerequisite owned by Attempt to Fix
   // cannot also participate in EFD, even if its dependent was independently marked new.
   for (const suite of serialSuites) {
-    const members = suite.allTests()
-    if (members.some(test => test._ddIsAutomaticRetryExcluded || test.expectedStatus === 'skipped' ||
-      test._ddIsAttemptToFix)) {
+    const members = suite.allTests().filter(test => {
+      if (test.expectedStatus !== 'skipped') return true
+      test._ddIsEfdManagedTest = false
+      return false
+    })
+    if (members.some(test => test._ddIsAutomaticRetryExcluded || test._ddIsAttemptToFix)) {
       for (const test of members) {
         efdTests.delete(test)
         test._ddIsEfdManagedTest = false
@@ -3522,6 +3541,7 @@ function generateSummaryWrapper (generateSummary) {
         recordSkippedTestOptimizationExecution(test, testSuiteAbsolutePath)
         testSkipCh.publish({
           extraTags: getExclusionTags(test),
+          hasLaterAttempt: hasLaterSerialAttempt(test),
           testName: getTestFullname(test),
           testSuiteAbsolutePath,
           testSourceFileAbsolutePath: location?.file,

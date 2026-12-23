@@ -774,6 +774,7 @@ class PlaywrightPlugin extends CiPlugin {
 
     this.addSub('ci:playwright:test:skip', ({
       extraTags,
+      hasLaterAttempt,
       testName,
       testSuiteAbsolutePath,
       testSourceFileAbsolutePath,
@@ -804,7 +805,7 @@ class PlaywrightPlugin extends CiPlugin {
 
       span.addTags(extraTags)
       span.setTag(TEST_STATUS, 'skip')
-      span.setTag(TEST_FINAL_STATUS, 'skip')
+      if (!hasLaterAttempt) span.setTag(TEST_FINAL_STATUS, 'skip')
 
       if (isNew) {
         span.setTag(TEST_IS_NEW, 'true')
