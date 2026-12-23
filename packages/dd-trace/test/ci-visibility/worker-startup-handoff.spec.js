@@ -1,7 +1,9 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { readFileSync } = require('node:fs')
 const path = require('node:path')
+const { runInNewContext } = require('node:vm')
 
 const { describe, it, afterEach } = require('mocha')
 const proxyquire = require('proxyquire').noPreserveCache()
@@ -19,7 +21,9 @@ const {
   TEST_IS_NEW,
   TEST_IS_RUM_ACTIVE,
   TEST_NAME,
+  TEST_SOURCE_END,
   TEST_SOURCE_FILE,
+  TEST_SOURCE_START,
   TEST_SUITE,
 } = require('../../src/plugins/util/test')
 const {
@@ -303,6 +307,45 @@ describe('Test Optimization worker startup handoff', () => {
     }
   })
 
+  it('matches WebdriverIO Jasmine declarations to spec starts by id, even in reverse order', () => {
+    const MochaPlugin = require('../../../datadog-plugin-mocha/src')
+    const tracer = createTracerStub()
+    const worker = new MochaPlugin(tracer, tracer._config)
+    const file = require.resolve('../../../../integration-tests/webdriverio/fixtures/jasmine-statuses.e2e.js')
+    const specs = []
+    worker.configure({ enabled: true, tracing: {} }, false)
+    try {
+      runInNewContext(readFileSync(file, 'utf8'), {
+        require: name => name === 'dd-trace' ? tracer : require(name),
+        describe: (name, declare) => declare(),
+        it (name, fn) {
+          const result = { id: `spec${specs.length}`, description: name }
+          specs.push(result)
+          channel('tracing:orchestrion:@wdio/utils:runSpec:end').publish({ arguments: [name, fn], result })
+        },
+        xit () {},
+      }, { filename: file })
+      channel('ci:mocha:worker:configuration').publish({
+        libraryConfig: {},
+        repositoryRoot: process.cwd(),
+        specs: [file],
+        testFramework: 'webdriverio',
+        testFrameworkAdapter: 'jasmine',
+      })
+      for (const result of specs.reverse()) {
+        channel('tracing:orchestrion:@wdio/jasmine-framework:JasmineReporter_specStarted:end').publish({
+          arguments: [result],
+          self: { _specs: [file] },
+        })
+      }
+      assert.deepStrictEqual(tracer.startedSpans.map(span => [
+        span.context().getTag(TEST_SOURCE_START), span.context().getTag(TEST_SOURCE_END),
+      ]), [[15, 17], [8, 13]])
+    } finally {
+      worker.configure({ enabled: false, tracing: {} }, false)
+    }
+  })
+
   it('applies coordinator repositoryRoot and codeOwnersEntries in Cucumber workers', () => {
     const getRepositoryRoot = sinon.stub()
     const getCodeOwnersFileEntries = sinon.stub()
@@ -334,17 +377,38 @@ describe('Test Optimization worker startup handoff', () => {
       sinon.assert.notCalled(getRepositoryRoot)
       sinon.assert.notCalled(getCodeOwnersFileEntries)
 
+      const scenario = {
+        id: 'scenario',
+        location: { line: 3 },
+        steps: [{ location: { line: 4 }, docString: { location: { line: 5 }, content: 'a\nb' } }],
+      }
+      const outline = {
+        id: 'outline',
+        location: { line: 10 },
+        steps: [{ location: { line: 11 } }],
+        examples: [{ location: { line: 12 }, tableBody: [{ location: { line: 14 } }, { location: { line: 15 } }] }],
+      }
       const ctx = {
         testName: 'runs scenario',
         testFileAbsolutePath: path.join('/repo', 'subproject', 'features', 'app.feature'),
-        testSourceLine: 3,
+        feature: {
+          location: { line: 1 },
+          children: [{ rule: { children: [{ scenario }, { scenario: outline }] } }],
+        },
+        scenarioId: 'scenario',
         isParallel: true,
       }
       channel('ci:cucumber:test:start').runStores(ctx, () => {})
 
       const span = workerTracer.startedSpans.find(startedSpan => startedSpan._name === 'cucumber.test')
       assert.strictEqual(span.context().getTag(TEST_SOURCE_FILE), 'subproject/features/app.feature')
+      assert.strictEqual(span.context().getTag(TEST_SOURCE_START), 3)
+      assert.strictEqual(span.context().getTag(TEST_SOURCE_END), 8)
       assert.strictEqual(span.context().getTag(TEST_CODE_OWNERS), JSON.stringify(['@team-cucumber']))
+      channel('ci:cucumber:test:start').runStores({ ...ctx, scenarioId: 'outline', testName: 'outline' }, () => {})
+      const outlineSpan = workerTracer.startedSpans.at(-1)
+      assert.strictEqual(outlineSpan.context().getTag(TEST_SOURCE_START), 10)
+      assert.strictEqual(outlineSpan.context().getTag(TEST_SOURCE_END), 15)
     } finally {
       worker.configure({ enabled: false, tracing: {} }, false)
     }

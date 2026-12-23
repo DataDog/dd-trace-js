@@ -1217,6 +1217,7 @@ function testBeginHandler (test, browserName, shouldCreateTestSpan) {
       testSuiteAbsolutePath,
       testSourceFileAbsolutePath,
       testSourceLine,
+      testSourceColumn: test.location.column,
       browserName,
       isDisabled: test._ddIsDisabled,
     }
@@ -1269,6 +1270,7 @@ function finishTestSuiteIfDone (testSuiteAbsolutePath, projects) {
       testSuiteAbsolutePath,
       testSourceFileAbsolutePath: test.location.file,
       testSourceLine: test.location.line,
+      testSourceColumn: test.location.column,
       browserName,
       isNew: test._ddIsNew,
       isAttemptToFix: test._ddIsAttemptToFix,
@@ -3251,6 +3253,7 @@ function instrumentWorkerMainMethods (workerMain) {
       testSuiteAbsolutePath,
       testSourceFileAbsolutePath,
       testSourceLine,
+      testSourceColumn: test.location.column,
       browserName,
     }
     testToCtx.set(test, testCtx)
@@ -3480,6 +3483,7 @@ function generateSummaryWrapper (generateSummary) {
           testSuiteAbsolutePath,
           testSourceFileAbsolutePath,
           testSourceLine,
+          testSourceColumn: test.location.column,
           browserName,
           isNew,
           isAttemptToFix,

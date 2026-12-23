@@ -10,6 +10,7 @@ const {
   VITEST_POOL,
   addIntelligentTestRunnerSpanTags,
   finishAllTraceSpans,
+  getTestSourceEnd,
   getTestSuitePath,
   getTestSuiteCommonTags,
   getTestLevelsMetadataTags,
@@ -21,6 +22,7 @@ const {
   TEST_LEVELS_METADATA,
   TEST_SESSION_NAME,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
   TEST_IS_NEW,
   TEST_EARLY_FLAKE_ENABLED,
   TEST_EARLY_FLAKE_ABORT_REASON,
@@ -138,6 +140,7 @@ class VitestPlugin extends CiPlugin {
         isRumActive,
         testExecutionId,
         testStartLine,
+        testStartColumn,
         startTime,
       } = ctx
 
@@ -150,6 +153,8 @@ class VitestPlugin extends CiPlugin {
         [TEST_SOURCE_FILE]: testSuite,
         [TEST_SOURCE_START]: testStartLine || 1,
       }
+      const end = getTestSourceEnd(testSuiteAbsolutePath, testStartLine, testStartColumn)
+      if (end) extraTags[TEST_SOURCE_END] = end
       if (isRetry) {
         extraTags[TEST_IS_RETRY] = 'true'
         if (isRetryReasonAttemptToFix) {
@@ -362,6 +367,7 @@ class VitestPlugin extends CiPlugin {
       browserProjectName,
       testExecutionId,
       testStartLine,
+      testStartColumn,
       startTime,
       duration,
     }) => {
@@ -373,6 +379,8 @@ class VitestPlugin extends CiPlugin {
         [TEST_STATUS]: 'skip',
         [TEST_FINAL_STATUS]: 'skip',
       }
+      const end = getTestSourceEnd(testSuiteAbsolutePath, testStartLine, testStartColumn)
+      if (end) extraTags[TEST_SOURCE_END] = end
       if (annotations?.mustFail) extraTags[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION] = 'true'
       if (annotations?.noAutoRetry) extraTags[TEST_MANAGEMENT_NO_AUTO_RETRY] = 'true'
       if (isAttemptToFix) extraTags[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX] = 'true'

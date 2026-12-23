@@ -23,6 +23,7 @@ const {
 const {
   assignSessionRequestErrorTags,
   finishAllTraceSpans,
+  getTestSourceEnd,
   getTestSuiteCommonTags,
   getTestSuitePath,
   isModifiedTest,
@@ -49,6 +50,7 @@ const {
   TEST_RETRY_REASON_TYPES,
   TEST_RETRY_REASON,
   TEST_SESSION_ID,
+  TEST_SOURCE_END,
   TEST_SOURCE_FILE,
   TEST_SOURCE_START,
   TEST_STATUS,
@@ -549,6 +551,7 @@ class PlaywrightPlugin extends CiPlugin {
         testSuiteAbsolutePath,
         testSourceFileAbsolutePath,
         testSourceLine,
+        testSourceColumn,
         browserName,
         isDisabled,
       } = ctx
@@ -565,7 +568,8 @@ class PlaywrightPlugin extends CiPlugin {
         testSourceFile,
         testSourceLine,
         browserName,
-        testSourceFileAbsolutePath
+        testSourceFileAbsolutePath,
+        testSourceColumn
       )
 
       span.addTags(ctx.extraTags)
@@ -768,6 +772,7 @@ class PlaywrightPlugin extends CiPlugin {
       testSuiteAbsolutePath,
       testSourceFileAbsolutePath,
       testSourceLine,
+      testSourceColumn,
       browserName,
       isNew,
       isAttemptToFix,
@@ -787,7 +792,8 @@ class PlaywrightPlugin extends CiPlugin {
         testSourceFile,
         testSourceLine,
         browserName,
-        testSourceFileAbsolutePath
+        testSourceFileAbsolutePath,
+        testSourceColumn
       )
 
       span.addTags(extraTags)
@@ -963,13 +969,14 @@ class PlaywrightPlugin extends CiPlugin {
     testSourceFile,
     testSourceLine,
     browserName,
-    testSourceFileAbsolutePath
+    testSourceFileAbsolutePath,
+    testSourceColumn
   ) {
     const testSuiteSpan = this._testSuiteSpansByTestSuiteAbsolutePath.get(testSuiteAbsolutePath)
-
-    const extraTags = {
-      [TEST_SOURCE_START]: testSourceLine,
-    }
+    const sourcePath = testSourceFileAbsolutePath || testSuiteAbsolutePath
+    const extraTags = { [TEST_SOURCE_START]: testSourceLine }
+    const end = getTestSourceEnd(sourcePath, testSourceLine, testSourceColumn)
+    if (end) extraTags[TEST_SOURCE_END] = end
     if (testSourceFile) {
       extraTags[TEST_SOURCE_FILE] = testSourceFile
     }

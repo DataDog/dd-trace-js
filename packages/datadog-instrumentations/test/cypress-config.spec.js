@@ -1763,7 +1763,7 @@ describe('Cypress IPC JSON property context', () => {
   }
 })
 
-describe('Cypress attempt-to-fix failure reconciliation', () => {
+describe('Cypress test span reconciliation', () => {
   const createSpan = status => {
     const tags = status ? { 'test.status': status } : {}
     return {
@@ -1778,6 +1778,43 @@ describe('Cypress attempt-to-fix failure reconciliation', () => {
       finish: sinon.spy(),
     }
   }
+
+  it('reports declaration ranges for a completed test and a skipped test without afterEach', async () => {
+    const CypressPlugin = require('../../datadog-plugin-cypress/src/cypress-plugin').constructor
+    const plugin = new CypressPlugin()
+    const relative = 'cypress/e2e/spec-source-line-invocation.cy.js'
+    const absolute = require.resolve(`../../../integration-tests/${relative}`)
+    const spans = []
+    plugin.cypressConfig = { isTextTerminal: true }
+    plugin.getTestSuiteSpan = () => createSpan('pass')
+    plugin.getTestSpan = () => {
+      const span = createSpan()
+      spans.push(span)
+      return span
+    }
+    plugin.ciVisEvent = () => {}
+    plugin.getTestCodeOwners = () => undefined
+    const tasks = plugin.getTasks()
+    const declaration = {
+      testSuite: relative,
+      testSuiteAbsolutePath: absolute,
+      testName: 'uses invocation details line as source line',
+      testSourceLine: 9,
+      testSourceColumn: 3,
+    }
+    const first = { ...declaration, testId: 'first' }
+    const skipped = { ...declaration, testId: 'second', pending: true }
+    tasks['dd:testSuiteStart']({ testSuite: relative, testAnnotations: [first, skipped] })
+    tasks['dd:beforeEach'](first)
+    tasks['dd:afterEach']({ test: { ...first, state: 'passed' } })
+    await plugin.afterSpec({ relative, absolute }, {
+      stats: { tests: 2, failures: 0 },
+      tests: ['passed', 'pending'].map(state => ({ title: [declaration.testName], state })),
+    })
+    assert.deepStrictEqual(spans.map(({ tags }) => [
+      tags['test.status'], tags['test.source.start'], tags['test.source.end'],
+    ]), [['pass', 9, 13], ['skip', 9, 13]])
+  })
 
   it('keeps a passing last attempt status when a prior non-hook error mentions hook', async () => {
     const CypressPlugin = require('../../datadog-plugin-cypress/src/cypress-plugin').constructor

@@ -6,6 +6,7 @@ const { URL } = require('url')
 const { stripVTControlCharacters } = require('node:util')
 const { getLageTestSessionName } = require('../../ci-visibility/lage')
 const resolveRunfilePath = require('../../ci-visibility/resolve-runfile-path')
+const { getTestSourceEnd } = require('../../ci-visibility/test-source')
 const log = require('../../log')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../config/helper')
 const { decodeFileUrl, getSegment } = require('../../util')
@@ -134,6 +135,7 @@ const TEST_IS_RUM_ACTIVE = 'test.is_rum_active'
 const TEST_CODE_OWNERS = 'test.codeowners'
 const TEST_SOURCE_FILE = 'test.source.file'
 const TEST_SOURCE_START = 'test.source.start'
+const TEST_SOURCE_END = 'test.source.end'
 const TEST_FAILURE_SCREENSHOT_UPLOADED = 'test.failure_screenshot.uploaded'
 const TEST_FAILURE_SCREENSHOT_UPLOAD_ERROR = 'test.failure_screenshot.upload_error'
 const TEST_FAILURE_VIDEO_UPLOADED = 'test.failure_video.uploaded'
@@ -566,6 +568,7 @@ module.exports = {
   VITEST_WORKER_EFD_SUITE_ADMISSION_RESPONSE_CODE,
   TEST_IS_TEST_FRAMEWORK_WORKER,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
   TEST_SKIPPED_BY_ITR,
   TEST_IS_NEW,
   TEST_IS_RETRY,
@@ -621,6 +624,8 @@ module.exports = {
   detachPriorSessionCoverage,
   finalizeSessionGlobalCoverage,
   getTestLineStart,
+  getTestLocation,
+  getTestSourceEnd,
   getTestEndLine,
   removeInvalidMetadata,
   parseAnnotations,
@@ -2556,7 +2561,7 @@ function isAsciiDigit (code) {
  * right-to-left and discard V8's trailing anonymous location for eval frames.
  * @param {string} frame
  * @param {string} expectedPath A known path contained in the frame.
- * @returns {{ file: string, line: number } | null}
+ * @returns {{ file: string, line: number, column?: number } | null}
  */
 function parseStackFrameLocation (frame, expectedPath) {
   let pathStart = frame.lastIndexOf(expectedPath)
@@ -2600,26 +2605,33 @@ function parseStackFrameLocation (frame, expectedPath) {
         continue
       }
       const file = scope.slice(0, fileEnd)
-      return { file: isFileUrl ? decodeFileUrl(file) : file, line: Number(scope.slice(lineStart, colonBeforeLast)) }
+      return {
+        file: isFileUrl ? decodeFileUrl(file) : file,
+        line: Number(scope.slice(lineStart, colonBeforeLast)),
+        column: Number(scope.slice(lastNumberStart, end)),
+      }
     }
     const file = scope.slice(0, colonBeforeLast)
     return { file: isFileUrl ? decodeFileUrl(file) : file, line: Number(scope.slice(lastNumberStart, end)) }
   }
 }
 
-// Get the start line of a test by inspecting a given error's stack trace
-function getTestLineStart (err, testSuitePath) {
-  if (!err.stack) {
-    return null
-  }
-  const testFileLine = err.stack.split('\n').find(line => line.includes(testSuitePath))
-  if (!testFileLine) {
-    return null
-  }
-  return parseStackFrameLocation(testFileLine, testSuitePath)?.line || null
+/**
+ * @param {{ stack?: string } | undefined} err
+ * @param {string} testSuitePath
+ */
+function getTestLocation (err, testSuitePath) {
+  const stack = err?.stack
+  if (typeof stack !== 'string' || !testSuitePath) return
+  const testFileLine = stack.split('\n').find(line => line.includes(testSuitePath))
+  if (testFileLine) return parseStackFrameLocation(testFileLine, testSuitePath)
 }
 
-// Get the end line of a test by inspecting a given function's source code
+function getTestLineStart (err, testSuitePath) {
+  return getTestLocation(err, testSuitePath)?.line || null
+}
+
+// Impacted-test detection estimates callback length; source metrics use the full declaration instead.
 function getTestEndLine (testFn, startLine = 0) {
   const source = testFn.toString()
   const lineCount = source.split('\n').length
@@ -2766,7 +2778,7 @@ function getNonDependencyStackFramesFromError (error, repositoryRoot) {
 
     const location = parseStackFrameLocation(frame, repositoryRoot)
     if (location) {
-      locations.push(location)
+      locations.push({ file: location.file, line: location.line })
     }
   }
 

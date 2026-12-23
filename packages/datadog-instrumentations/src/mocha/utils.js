@@ -49,7 +49,7 @@ const attemptToFixClonesByOriginal = new WeakMap()
 let automaticRetryTests = new WeakSet()
 let automaticRetryAttempts = new WeakMap()
 let nativeRetryTests = new WeakSet()
-const testToStartLine = new WeakMap()
+const testToLocation = new WeakMap()
 const testFileToSuiteCtx = new Map()
 const datadogRetryOriginals = new WeakMap()
 const wrappedFunctions = new WeakSet()
@@ -702,11 +702,15 @@ function runnableWrapper (RunnablePackage, libraryConfig) {
   return RunnablePackage
 }
 
+/** @param {import('mocha').Test & { _retriedTest?: import('mocha').Test }} test */
+function getDeclarationLocation (test) {
+  const original = test._retriedTest || test
+  return testToLocation.get(datadogRetryOriginals.get(original) || original)
+}
+
 function getOnTestHandler (isMain, config = {}) {
   return function (test) {
     if (shouldSkipManagedRetry(test) || test._ddSuppressSyntheticTestLifecycle || hasHandledHookFailure(test)) return
-
-    const testStartLine = testToStartLine.get(test)
 
     // This may be a retry. If this is the case, `test.fn` is already wrapped,
     // so we need to restore it.
@@ -751,7 +755,7 @@ function getOnTestHandler (isMain, config = {}) {
       testName: test.fullTitle(),
       testSuiteAbsolutePath,
       title,
-      testStartLine,
+      testLocation: getDeclarationLocation(test),
     }
 
     if (!isMain) {
@@ -1357,7 +1361,6 @@ function getOnPendingHandler () {
     if (shouldSkipManagedRetry(test)) {
       return
     }
-    const testStartLine = testToStartLine.get(test)
     const {
       file: testSuiteAbsolutePath,
       title,
@@ -1369,7 +1372,7 @@ function getOnPendingHandler () {
       testName: test.fullTitle(),
       testSuiteAbsolutePath,
       title,
-      testStartLine,
+      testLocation: getDeclarationLocation(test),
     }
 
     const ctx = getTestContext(test)
@@ -1475,7 +1478,7 @@ module.exports = {
   testToContext,
   originalFns,
   getTestContext,
-  testToStartLine,
+  testToLocation,
   getOnTestHandler,
   getOnTestEndHandler,
   getOnTestRetryHandler,

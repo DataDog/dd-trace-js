@@ -67,6 +67,8 @@ function getReportedProperties (task) {
     isDisabled: properties.isDisabled,
     isQuarantined: properties.isQuarantined,
     annotations: getAnnotations(task),
+    testStartLine: task.location?.line,
+    testStartColumn: task.location?.column,
   }
 }
 
@@ -1136,6 +1138,7 @@ function getStartTestsWrapper (frameworkVersion) {
       return startTests.apply(this, arguments)
     }
     const runner = arguments[1]
+    if (runner?.config) runner.config.includeTaskLocation = true
     // Vitest 3+ exposes the only awaited worker-shutdown boundary; older versions keep timer/before-exit behavior.
     if (logSubmissionFlushCh.hasSubscribers &&
         typeof runner?.onCleanupWorkerContext === 'function' &&

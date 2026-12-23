@@ -1,11 +1,13 @@
 'use strict'
 
+const { pathToFileURL } = require('node:url')
+
 const { addHook, channel } = require('../helpers/instrument')
 const shimmer = require('../../../datadog-shimmer')
 const { getTestAnnotations, copyTestAnnotations } = require('../../../dd-trace/src/ci-visibility/test-annotations')
 const { getCallSites } = require('../../../dd-trace/src/plugins/util/stacktrace')
 const { DD_MAJOR } = require('../../../../version')
-const { testToStartLine } = require('./utils')
+const { testToLocation } = require('./utils')
 
 const MINIMUM_MOCHA_VERSION = DD_MAJOR >= 6 ? '>=8.0.0' : '>=5.2.0'
 
@@ -179,18 +181,21 @@ addHook({
   })
 })
 
-// support for start line
+// Capture the declaration before Mocha discards pending callbacks or clones retries.
 addHook({
   name: 'mocha',
   versions: [MINIMUM_MOCHA_VERSION],
-  file: 'lib/suite.js',
+  filePattern: String.raw`lib/suite\.(?:c?js)$`,
 }, (SuitePackage) => {
   const Suite = SuitePackage.Suite ?? SuitePackage
   shimmer.wrap(Suite.prototype, 'addTest', addTest => function (test) {
     const callSites = getCallSites()
-    const testCallSite = callSites.find(site => site.getFileName() === test.file)
+    const testCallSite = callSites.find(site => {
+      const file = site.getFileName()
+      return file === test.file || (file?.startsWith('file://') && test.file && pathToFileURL(test.file).href === file)
+    })
     if (testCallSite) {
-      testToStartLine.set(test, testCallSite.getLineNumber())
+      testToLocation.set(test, { line: testCallSite.getLineNumber(), column: testCallSite.getColumnNumber() })
     }
     return addTest.apply(this, arguments)
   })

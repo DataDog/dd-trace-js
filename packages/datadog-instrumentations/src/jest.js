@@ -32,6 +32,8 @@ const {
   JEST_WORKER_TELEMETRY_PAYLOAD_CODE,
   JEST_WORKER_QUARANTINE_PAYLOAD_CODE,
   getTestLineStart,
+  getTestLocation,
+  getTestSourceEnd,
   getTestSuitePath,
   getTestParametersString,
   getIsFaultyEarlyFlakeDetection,
@@ -2691,7 +2693,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           ...ctx.currentStore,
           status,
           deferredFinish,
-          testStartLine: getTestLineStart(event.test.asyncError, this.testSuite),
+          ...this.#getTestSourceLines(event.test.asyncError),
           attemptToFixPassed,
           failedAllTests,
           attemptToFixFailed,
@@ -2800,7 +2802,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
             testSourceFile: this.testSourceFile,
             displayName: this.displayName,
             frameworkVersion: jestVersion,
-            testStartLine: getTestLineStart(event.test.asyncError, this.testSuite),
+            ...this.#getTestSourceLines(event.test.asyncError),
           },
           isDisabled: policy.isDisabled,
         })
@@ -2944,6 +2946,16 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         }
       }
       return super.teardown()
+    }
+
+    /** @param {Error | undefined} asyncError */
+    #getTestSourceLines (asyncError) {
+      const location = getTestLocation(asyncError, this.testSuite)
+      if (!location) return
+      return {
+        testStartLine: location.line,
+        testEndLine: getTestSourceEnd(this.testSuiteAbsolutePath, location.line, location.column),
+      }
     }
   }
 }

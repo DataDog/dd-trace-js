@@ -37,12 +37,15 @@ const {
   TEST_STATUS,
   TEST_PARAMETERS,
   finishAllTraceSpans,
+  getTestLocation,
+  getTestSourceEnd,
   getTestSuitePath,
   getRelativeCoverageFiles,
   getTestParametersString,
   getTestSuiteCommonTags,
   addIntelligentTestRunnerSpanTags,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
   TEST_ITR_UNSKIPPABLE,
   TEST_ITR_FORCED_RUN,
   TEST_CODE_OWNERS,
@@ -284,7 +287,7 @@ class MochaPlugin extends CiPlugin {
   static id = 'mocha'
 
   #pendingWebdriverioVideos = new Set()
-  #webdriverioJasmineAnnotations = new Map()
+  #webdriverioJasmineDeclarations = new Map()
   #webdriverioCapture
   #webdriverioVideoFlushTimer
 
@@ -411,7 +414,7 @@ class MochaPlugin extends CiPlugin {
           suiteFiles: new Map(),
           suiteStatuses: new Map(),
           tests: new Map(),
-          testAnnotations: this.#webdriverioJasmineAnnotations,
+          declarations: this.#webdriverioJasmineDeclarations,
         }
       }
     })
@@ -426,23 +429,26 @@ class MochaPlugin extends CiPlugin {
 
     this.addSub('tracing:orchestrion:@wdio/jasmine-framework:JasmineAdapter_init:start', () => {
       // Declarations run during adapter initialization, before coordinator settings arrive.
-      this.#webdriverioJasmineAnnotations = new Map()
+      this.#webdriverioJasmineDeclarations = new Map()
     })
 
     this.addSub('tracing:orchestrion:@wdio/utils:runSpec:end', (ctx) => {
       if (!ctx.result?.id) return
       const annotations = getTestAnnotations(ctx.arguments?.[1])
-      if (annotations.mustFail || annotations.noAutoRetry) {
-        if (ctx.result.type === 'test') {
-          if (ctx.result.fn) {
-            // Mocha's runnable holds WebdriverIO's wrapper rather than the annotated callback.
-            copyTestAnnotations(ctx.arguments[1], ctx.result.fn)
-          } else {
-            // Mocha discards callbacks inherited from a pending suite.
-            ctx.result._ddDeclaredAnnotations = annotations
-          }
+      if (ctx.result.type !== 'test') {
+        // Jasmine reports the spec file only when the suite runs, after the declaration stack is gone.
+        let stack
+        try {
+          stack = new Error('WebdriverIO Jasmine declaration').stack
+        } catch {}
+        this.#webdriverioJasmineDeclarations.set(ctx.result.id, { annotations, stack })
+      } else if (annotations.mustFail || annotations.noAutoRetry) {
+        if (ctx.result.fn) {
+          // Mocha's runnable holds WebdriverIO's wrapper rather than the annotated callback.
+          copyTestAnnotations(ctx.arguments[1], ctx.result.fn)
         } else {
-          this.#webdriverioJasmineAnnotations.set(ctx.result.id, annotations)
+          // Mocha discards callbacks inherited from a pending suite.
+          ctx.result._ddDeclaredAnnotations = annotations
         }
       }
     })
@@ -1175,7 +1181,10 @@ class MochaPlugin extends CiPlugin {
     const testSuite = getTestSuitePath(testSuiteAbsolutePath, this.sourceRoot)
     const properties = this.libraryConfig?.testManagementTests?.mocha
       ?.suites?.[testSuite]?.tests?.[testName]?.properties || {}
-    const testAnnotations = state.testAnnotations.get(result.id) || getTestAnnotations()
+    const declaration = state.declarations.get(result.id)
+    const testAnnotations = declaration?.annotations || getTestAnnotations()
+    const testLocation = getTestLocation(declaration, testSuiteAbsolutePath)
+    state.declarations.delete(result.id)
     const assignedProperties = this.libraryConfig?.isTestManagementTestsEnabled ? properties : undefined
     const isAttemptToFix = this.libraryConfig?.isTestManagementTestsEnabled &&
       !testAnnotations.noAutoRetry && properties.attempt_to_fix
@@ -1241,6 +1250,7 @@ class MochaPlugin extends CiPlugin {
       runnerStatus: undefined,
       span: undefined,
       statuses: [],
+      testLocation,
       testName,
       testSuiteAbsolutePath,
       title: result.description,
@@ -1295,6 +1305,7 @@ class MochaPlugin extends CiPlugin {
       isNew: test.isNew,
       isParallel: true,
       isQuarantined: test.isQuarantined,
+      testLocation: test.testLocation,
       testName: test.testName,
       testSuiteAbsolutePath: test.testSuiteAbsolutePath,
       title: test.title,
@@ -1959,7 +1970,7 @@ class MochaPlugin extends CiPlugin {
       title,
       isNew,
       isEfdRetry,
-      testStartLine,
+      testLocation,
       isParallel,
       isAttemptToFix,
       isDisabled,
@@ -1980,8 +1991,10 @@ class MochaPlugin extends CiPlugin {
       extraTags[TEST_PARAMETERS] = testParametersString
     }
 
-    if (testStartLine) {
-      extraTags[TEST_SOURCE_START] = testStartLine
+    if (testLocation?.line) {
+      extraTags[TEST_SOURCE_START] = testLocation.line
+      const end = getTestSourceEnd(testSuiteAbsolutePath, testLocation.line, testLocation.column)
+      if (end) extraTags[TEST_SOURCE_END] = end
     }
 
     if (isParallel) {

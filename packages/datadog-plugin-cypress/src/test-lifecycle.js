@@ -1,7 +1,9 @@
 'use strict'
 
 /**
- * @typedef {{ mustFail?: boolean, noAutoRetry?: boolean, pending?: boolean }} Annotations
+ * @typedef {{
+ *   mustFail?: boolean, noAutoRetry?: boolean, pending?: boolean, testSourceLine?: number, testSourceColumn?: number
+ * }} Annotations
  * @typedef {{ testId?: string, testName: string, annotations?: Annotations }} Runnable
  * @typedef {Runnable & {
  *   skipReason?: 'pending' | 'tia' | 'disabled',

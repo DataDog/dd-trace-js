@@ -39,6 +39,8 @@ const {
   TEST_LEVELS_METADATA,
   TEST_MODULE,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
+  getTestSourceEnd,
   finishAllTraceSpans,
   getRelativeCoverageFiles,
   getTestCoverageLinesData,
@@ -151,6 +153,7 @@ const {
   RUNTIME_VERSION,
 } = require('../../dd-trace/src/plugins/util/env')
 const { DD_MAJOR } = require('../../../version')
+const { clearTestSourceCache } = require('../../dd-trace/src/ci-visibility/test-source')
 const collectCoverage = require('./coverage')
 const observeRetryConfig = require('./retry-config-observer')
 const observeSetupHandoff = require('./setup-handoff')
@@ -172,6 +175,25 @@ const CYPRESS_STATUS_TO_TEST_STATUS = {
 }
 
 const SCREENSHOT_ATTEMPT_RE = /\(attempt \d+\)/
+
+/**
+ * @param {import('../../dd-trace/src/opentracing/span')} span
+ * @param {string | undefined} file
+ * @param {string | undefined} title
+ * @param {{ testSourceLine?: number, testSourceColumn?: number, testSourceStack?: string }} [details]
+ */
+function setTestSourceLines (span, file, title, details) {
+  if (!details?.testSourceLine) return
+  const { testSourceLine, testSourceColumn, testSourceStack } = details
+  const direct = file && shouldTrustInvocationDetailsLine(file, testSourceLine)
+  const line = direct ? testSourceLine : file && title && resolveSourceLineForTest(file, title, testSourceStack)
+  span.setTag(TEST_SOURCE_START, line || testSourceLine)
+  // Never use generated coordinates to index a different source file.
+  if (!line) return
+  const sourceFile = direct ? file : resolveOriginalSourceFile(file) || file
+  const end = getTestSourceEnd(sourceFile, line, direct ? testSourceColumn : undefined)
+  if (end) span.setTag(TEST_SOURCE_END, end)
+}
 
 function getScreenshotFilePath (screenshot) {
   return typeof screenshot === 'string' ? screenshot : screenshot?.path
@@ -1357,6 +1379,7 @@ class CypressPlugin {
   }
 
   async beforeRun (details) {
+    clearTestSourceCache()
     this.retryConfigObserver?.stop()
     // Manual setup can change the developer budget after awaiting init. Capture it
     // before interactive reinitialization can restore the previous native value.
@@ -1817,6 +1840,7 @@ class CypressPlugin {
           testName, testSuite: spec.relative, annotations, ...properties, startTime: testSuiteFinishTime - duration,
         })
         if (test.active && test.active === this.activeTestSpan) this.activeTestSpan = null
+        setTestSourceLines(testSpan, spec.absolute, cypressTest.title?.at(-1), annotations)
         testSpan.setTag(TEST_STATUS, testStatus)
         if (testStatus === 'fail') testSpan.setTag('error', testError || error || resultError)
         if (test.skipReason === 'tia' && testStatus === 'skip') testSpan.setTag(TEST_SKIPPED_BY_ITR, 'true')
@@ -2374,8 +2398,6 @@ class CypressPlugin {
           state,
           error,
           isRUMActive,
-          testSourceLine,
-          testSourceStack,
           testSuite,
           testSuiteAbsolutePath,
           testId,
@@ -2449,30 +2471,7 @@ class CypressPlugin {
           this.activeTestSpan.setTag('error', error)
         }
         setRumTestTags(this.activeTestSpan, isRUMActive)
-        // Source-line resolution strategy:
-        // 1. If plain JS and no source map, trust invocationDetails.line directly.
-        // 2. Otherwise, try invocationDetails.stack line mapped through source map.
-        // 3. If that fails, scan generated file for it/test/specify declaration by test name.
-        // 4. If declaration found:
-        //    - .ts file: use declaration line directly.
-        //    - .js file: map declaration line through source map.
-        // 5. If all fail, keep original invocationDetails.line.
-        if (testSourceLine) {
-          let resolvedLine = testSourceLine
-          if (testSuiteAbsolutePath && testItTitle) {
-            // Use invocationDetails directly only for plain JS specs without source maps.
-            // Otherwise, resolve from the test declaration in the spec and map via source map.
-            const shouldTrustInvocationDetails = shouldTrustInvocationDetailsLine(testSuiteAbsolutePath, testSourceLine)
-            if (!shouldTrustInvocationDetails) {
-              resolvedLine = resolveSourceLineForTest(
-                testSuiteAbsolutePath,
-                testItTitle,
-                testSourceStack
-              ) ?? testSourceLine
-            }
-          }
-          this.activeTestSpan.setTag(TEST_SOURCE_START, resolvedLine)
-        }
+        setTestSourceLines(this.activeTestSpan, testSuiteAbsolutePath, testItTitle, test)
         if (isNew) {
           this.activeTestSpan.setTag(TEST_IS_NEW, 'true')
           if (isEfdRetry) {

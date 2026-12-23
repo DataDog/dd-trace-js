@@ -600,6 +600,8 @@ export default function initializeBrowserSupport () {
       testAnnotations.push({
         testId: test.id,
         testName: test.fullTitle(),
+        testSourceLine: test.invocationDetails && test.invocationDetails.line,
+        testSourceColumn: test.invocationDetails && test.invocationDetails.column,
         pending: test.isPending && test.isPending() || undefined,
         mustFail: annotations.mustFail,
         noAutoRetry: annotations.noAutoRetry,
@@ -1451,6 +1453,7 @@ export default function initializeBrowserSupport () {
       try {
         const invocationDetails = Cypress.mocha.getRunner().currentRunnable.invocationDetails
         testInfo.testSourceLine = invocationDetails.line
+        testInfo.testSourceColumn = invocationDetails.column
         testInfo.testSourceStack = invocationDetails.stack
       } catch {}
 

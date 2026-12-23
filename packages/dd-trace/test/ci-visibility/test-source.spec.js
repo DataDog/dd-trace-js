@@ -1,0 +1,88 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+
+const { describe, it } = require('mocha')
+const proxyquire = require('proxyquire').noPreserveCache()
+const sinon = require('sinon')
+
+describe('Test Optimization declaration ranges', () => {
+  /** @param {string} source */
+  function lookup (source) {
+    const readFileSync = sinon.stub().returns(source)
+    const { getTestSourceEnd, clearTestSourceCache } = proxyquire('../../src/ci-visibility/test-source', {
+      'node:fs': { readFileSync },
+    })
+    return { getTestSourceEnd, clearTestSourceCache, readFileSync }
+  }
+
+  it('indexes the full declaration once, even with a multiline title, a timeout and reused callbacks', () => {
+    const { getTestSourceEnd, readFileSync } = lookup([
+      'it(',
+      '  "one",',
+      '  () => {',
+      '    expect("})").toBe("})")',
+      '  },',
+      '  1000',
+      ')',
+      'it.skip("two", shared)',
+      'test.each([',
+      '  [1], [2]',
+      '])("case %d", n => {',
+      '  check(n)',
+      '})',
+    ].join('\r\n'))
+    assert.strictEqual(getTestSourceEnd('spec.js', 1, 1), 7)
+    assert.strictEqual(getTestSourceEnd('spec.js', 8, 4), 8)
+    assert.strictEqual(getTestSourceEnd('spec.js', 9, 1), 13)
+    assert.strictEqual(getTestSourceEnd('spec.js', 11, 3), 13)
+    sinon.assert.calledOnce(readFileSync)
+  })
+
+  it('distinguishes a multiline declaration from a trailing Mocha modifier', () => {
+    const { getTestSourceEnd } = lookup('it\n  .skip("title", () => {\n    check()\n  })\n  .timeout(1000)')
+    assert.strictEqual(getTestSourceEnd('spec.js', 1, 1), 4)
+    assert.strictEqual(getTestSourceEnd('spec.js', 2, 4), 4)
+  })
+
+  it('reindexes an edited file in the next session', () => {
+    const { getTestSourceEnd, clearTestSourceCache, readFileSync } = lookup('test("one", fn)')
+    assert.strictEqual(getTestSourceEnd('spec.js', 1), 1)
+    readFileSync.returns('test("one", () => {\n  check()\n})')
+    clearTestSourceCache()
+    assert.strictEqual(getTestSourceEnd('spec.js', 1), 3)
+  })
+
+  it('uses columns to distinguish declarations with the same start line and title', () => {
+    const first = 'it("🌟", shared); '
+    const { getTestSourceEnd } = lookup(`${first}it("🌟", () => {\n  check()\n})`)
+    assert.strictEqual(getTestSourceEnd('spec.js', 1, 1), 1)
+    assert.strictEqual(getTestSourceEnd('spec.js', 1, first.length + 1), 3)
+    assert.strictEqual(getTestSourceEnd('spec.js', 1), undefined)
+    assert.strictEqual(getTestSourceEnd('spec.js', 1, first.length), undefined)
+    assert.strictEqual(getTestSourceEnd('spec.js', 4), undefined)
+  })
+
+  it('uses the original TSX offsets when the optional parser is available', function () {
+    try {
+      require('oxc-parser')
+    } catch {
+      // The native parser does not ship on every supported Node version and platform.
+      this.skip()
+    }
+    const { getTestSourceEnd } = lookup('interface Props { n: number }\ntest("tsx", () => {\n  render(<A />)\n})')
+    assert.strictEqual(getTestSourceEnd('spec.tsx', 2, 1), 4)
+  })
+
+  it('omits the end for missing positions, inaccessible files and invalid syntax', () => {
+    const { getTestSourceEnd, readFileSync } = lookup('test("unfinished", () => {')
+    assert.strictEqual(getTestSourceEnd('spec.js', 0), undefined)
+    assert.strictEqual(getTestSourceEnd(undefined, 1), undefined)
+    sinon.assert.notCalled(readFileSync)
+    assert.strictEqual(getTestSourceEnd('spec.js', 1), undefined)
+    readFileSync.throws(new Error('unavailable'))
+    assert.strictEqual(getTestSourceEnd('missing.js', 1), undefined)
+    assert.strictEqual(getTestSourceEnd('missing.js', 2), undefined)
+    sinon.assert.calledTwice(readFileSync)
+  })
+})

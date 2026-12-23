@@ -1930,6 +1930,8 @@ function reportTypecheckTest (task, testSuiteAbsolutePath, providedContext) {
     testSkipCh.publish({
       testName,
       testSuiteAbsolutePath,
+      testStartLine: task.location?.line,
+      testStartColumn: task.location?.column,
       isNew: testProperties.isNew,
       isAttemptToFix,
       isDisabled,
@@ -1942,6 +1944,8 @@ function reportTypecheckTest (task, testSuiteAbsolutePath, providedContext) {
   const ctx = {
     testName,
     testSuiteAbsolutePath,
+    testStartLine: task.location?.line,
+    testStartColumn: task.location?.column,
     isRetry: false,
     isNew: testProperties.isNew,
     hasDynamicName: false,

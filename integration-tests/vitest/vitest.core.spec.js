@@ -33,6 +33,7 @@ const {
   TEST_COMMAND,
   TEST_SOURCE_FILE,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
   TEST_IS_MODIFIED,
   TEST_IS_NEW,
   TEST_NAME,
@@ -494,6 +495,12 @@ versions.forEach((version) => {
             )
 
             const skippedTests = testEvents.filter(test => test.content.meta[TEST_STATUS] === 'skip')
+
+            for (const [name, start, end] of [['no suite', 32, 34], ['skip no suite', 36, 38]]) {
+              const { metrics } = testEvents.find(test => test.content.meta[TEST_NAME] === name).content
+              assert.strictEqual(metrics[TEST_SOURCE_START], start, name)
+              assert.strictEqual(metrics[TEST_SOURCE_END], end, name)
+            }
 
             assertObjectContains(
               skippedTests.map(test => test.content.resource),
