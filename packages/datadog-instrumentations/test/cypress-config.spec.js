@@ -1872,6 +1872,8 @@ describe('Cypress test span reconciliation', () => {
         'specify("changed", () => {})',
         'it("duplicate", () => {})',
         'it("duplicate", () => {})',
+        'it("resolved", () => {})',
+        'it("resolved", () => {})',
       ].join('\n'))
       plugin.repositoryRoot = root
       plugin.cypressConfig = { isTextTerminal: true }
@@ -1881,11 +1883,15 @@ describe('Cypress test span reconciliation', () => {
       const result = plugin.getTasks()['dd:testSuiteStart']({
         testSuite: 'spec.js',
         testSuiteAbsolutePath: file,
-        testAnnotations: ['unchanged', 'changed', 'duplicate'].map(testItTitle => ({
-          testId: testItTitle, testName: `suite ${testItTitle}`, testItTitle, testSourceLine: 2,
-        })),
+        testAnnotations: [
+          ...['unchanged', 'changed', 'duplicate'].map(testItTitle => ({
+            testId: testItTitle, testName: `suite ${testItTitle}`, testItTitle, testSourceLine: 2,
+          })),
+          { testId: 'first', testName: 'first resolved', testItTitle: 'resolved', testSourceLine: 6 },
+          { testId: 'second', testName: 'second resolved', testItTitle: 'resolved', testSourceLine: 7 },
+        ],
       })
-      assert.deepStrictEqual(result.testImpactById, { unchanged: false })
+      assert.deepStrictEqual(result.testImpactById, { unchanged: false, first: false, second: false })
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }

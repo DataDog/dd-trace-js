@@ -90,8 +90,12 @@ function getTestImpact (file, lines) {
   if (source.lines !== lines) {
     source.lines = lines
     source.impact = getDeclarationImpact(source.declarations, lines)
-    source.hasChangedDynamicTitle = source.hasComputedTitle && source.declarations.some(declaration =>
-      declaration.title === undefined && source.impact[declaration.line] !== false)
+    // A generated position can land on an unchanged sibling with the same name.
+    // A changed computed title (undefined) can collide with any runtime name.
+    source.changedTitles = new Set()
+    for (const { line, title } of source.declarations) {
+      if (source.impact[line] !== false) source.changedTitles.add(title)
+    }
   }
   return source.impact
 }
@@ -128,9 +132,8 @@ function isTestImpacted (file, lines, location, title) {
   if (title === undefined) return impact[location.line] !== false
   const declaration = getTestDeclaration(file, location.line, location.column, title)
   if (!declaration || impact[declaration.line] !== false) return true
-  const source = getSource(file)
-  if (source.hasChangedDynamicTitle) return true
-  return declaration.title !== undefined && source.byTitle.get(title) !== declaration
+  const { changedTitles } = getSource(file)
+  return changedTitles.has(undefined) || changedTitles.has(title)
 }
 
 /**
@@ -144,12 +147,12 @@ function getUnchangedTestTitles (file, lines) {
   const impact = getTestImpact(file, lines)
   if (!impact) return
   const unchanged = {}
-  const source = getSource(file)
-  if (source.hasChangedDynamicTitle) return unchanged
-  for (const [title, declaration] of source.byTitle) {
-    if (!declaration || impact[declaration.line] !== false) continue
-    unchanged[declaration.line] = title
-    unchanged[declaration.callLine] = title
+  const { changedTitles, declarations } = getSource(file)
+  if (changedTitles.has(undefined)) return unchanged
+  for (const { line, callLine, title } of declarations) {
+    if (title === undefined || changedTitles.has(title)) continue
+    unchanged[line] = title
+    unchanged[callLine] = title
   }
   return unchanged
 }

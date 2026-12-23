@@ -4192,6 +4192,7 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
     const NUM_RETRIES = 3
     const siblingSuite = 'ci-visibility/test-impacted-test/test-impacted-2.js'
     const hookSuite = 'ci-visibility/test-impacted-test/adjacent-hook.js'
+    const duplicateSuite = 'ci-visibility/test-impacted-test/duplicate-titles.js'
     // Written into the sandbox fixture by the before hook below.
     const manualRetryTestTitle = 'fails first then passes after manual retry'
     const manualRetryTestName = `impacted tests ${manualRetryTestTitle}`
@@ -4421,6 +4422,66 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
       assert.strictEqual(finalStatusTests[0].meta[TEST_FINAL_STATUS], 'fail')
       assert.strictEqual(finalStatusTests[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
       assert.strictEqual(finalStatusTests[0].meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
+    }
+
+    for (const parallel of [false, true]) {
+      const run = parallel ? parallelIt : it
+      run(`leaves unchanged duplicate titles alone (parallel=${parallel})`, async () => {
+        const known = ['first same title', 'edited', 'second same title', 'known one', 'known two', 'known three']
+          .map(name => `ranges ${name}`)
+        const files = ['./test-impacted-test/duplicate-titles']
+        if (parallel) files.push('./test-impacted-test/parallel-helper')
+        receiver.setKnownTests({
+          mocha: {
+            [duplicateSuite]: known,
+            'ci-visibility/test-impacted-test/parallel-helper.js': ['impacted tests parallel helper can pass normally'],
+          },
+        })
+        receiver.setSettings({
+          early_flake_detection: { enabled: true, faulty_session_threshold: 100, slow_test_retries: { '5s': 2 } },
+          impacted_tests_enabled: true,
+          known_tests_enabled: true,
+        })
+        const file = path.join(cwd, duplicateSuite)
+        const source = fs.readFileSync(file, 'utf8')
+        try {
+          fs.writeFileSync(file, source.replace('1 + 2', '2 + 1'))
+          childProcess = exec(runTestsCommand, {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              GITHUB_BASE_REF: '',
+              ...(parallel && { RUN_IN_PARALLEL: 'true' }),
+              TESTS_TO_RUN: JSON.stringify(files),
+              SHOULD_CHECK_RESULTS: '1',
+            },
+          })
+          const events = receiver.gatherPayloadsUntilChildExit(
+            childProcess, ({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
+              const events = payloads.flatMap(({ payload }) => payload.events)
+              const tests = events.filter(event => event.type === 'test' &&
+                event.content.meta[TEST_SOURCE_FILE] === duplicateSuite).map(event => event.content.meta)
+              assert.strictEqual(tests.length, 11)
+              for (const name of [...known, 'ranges new']) {
+                const attempts = tests.filter(meta => meta[TEST_NAME] === name)
+                const edited = name === 'ranges edited'
+                const added = name === 'ranges new'
+                assert.strictEqual(attempts.length, edited || added ? 3 : 1, name)
+                for (const [index, meta] of attempts.entries()) {
+                  assert.strictEqual(meta[TEST_IS_MODIFIED], edited ? 'true' : undefined, name)
+                  assert.strictEqual(meta[TEST_IS_NEW], added ? 'true' : undefined, name)
+                  assert.strictEqual(meta[TEST_IS_RETRY], index ? 'true' : undefined, name)
+                  assert.strictEqual(meta[TEST_RETRY_REASON], index ? TEST_RETRY_REASON_TYPES.efd : undefined, name)
+                }
+              }
+            }
+          )
+          const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), events])
+          assert.strictEqual(exitCode, 0)
+        } finally {
+          fs.writeFileSync(file, source)
+        }
+      })
     }
 
     it('retries every test once per round when a hook deletion and a declaration edit share a hunk', async () => {

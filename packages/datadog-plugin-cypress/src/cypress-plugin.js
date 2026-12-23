@@ -157,6 +157,7 @@ const {
   clearTestSourceCache,
   getTestDeclarationLines,
   getTestImpact,
+  getUnchangedTestTitles,
 } = require('../../dd-trace/src/ci-visibility/test-source')
 const collectCoverage = require('./coverage')
 const observeRetryConfig = require('./retry-config-observer')
@@ -1174,20 +1175,28 @@ class CypressPlugin {
     if (!this.isImpactedTestsEnabled || !file) return
     const original = resolveOriginalSourceFile(file)
     const source = original && this.modifiedFiles?.[getTestSuitePath(original, this.repositoryRoot)] ? original : file
-    const impact = getTestImpact(source, this.modifiedFiles?.[getTestSuitePath(source, this.repositoryRoot)])
+    const lines = this.modifiedFiles?.[getTestSuitePath(source, this.repositoryRoot)]
+    const impact = getTestImpact(source, lines)
     if (!impact) return
 
     // Only send exclusions. Missing IDs and unresolved locations retain whole-file eligibility.
     const byId = {}
     const linesByTitle = getTestDeclarationLines(source, impact)
+    let unchangedTitles
     const seen = new Set()
     for (const { testItTitle } of declarations) {
-      if (seen.has(testItTitle)) linesByTitle.delete(testItTitle)
+      if (seen.has(testItTitle) && linesByTitle.get(testItTitle)) linesByTitle.delete(testItTitle)
       seen.add(testItTitle)
     }
     for (const { testId, testItTitle, testSourceLine } of declarations) {
       if (testId == null) continue
-      // Bundle coordinates can point at a sibling. Only use them for legacy, untitled payloads.
+      // For duplicate source titles require a matching location AND an unchanged title group.
+      if (testItTitle && linesByTitle.has(testItTitle) && !linesByTitle.get(testItTitle)) {
+        unchangedTitles ??= getUnchangedTestTitles(source, lines)
+        if (testSourceLine && unchangedTitles[testSourceLine] === testItTitle) byId[testId] = false
+        continue
+      }
+      // Bundle coordinates can point at a sibling. Prefer the unique source title.
       const line = testItTitle
         ? linesByTitle.get(testItTitle)
         : shouldTrustInvocationDetailsLine(file, testSourceLine) && testSourceLine

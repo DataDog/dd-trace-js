@@ -154,6 +154,45 @@ describe('Test Optimization declaration ranges', () => {
     assert.deepStrictEqual(getUnchangedTestTitles('spec.js', [2]), { 3: 'literal' })
   })
 
+  it('excludes resolved duplicate titles only when every matching declaration is unchanged', () => {
+    const { getTestDeclaration, getUnchangedTestTitles, isTestImpacted, readFileSync } = lookup([
+      'describe("first", () => {',
+      '  it("same", fn)',
+      '})',
+      'it("edited", fn)',
+      'describe("second", () => {',
+      '  it("same", other)',
+      '})',
+    ].join('\n'))
+    const lines = [4]
+    assert.strictEqual(getTestDeclaration('spec.js', 99, 1, 'same'), undefined)
+    for (const line of [2, 6]) {
+      const location = { line, column: 3 }
+      assert.strictEqual(isTestImpacted('spec.js', lines, location, 'same'), false)
+      assert.strictEqual(isTestImpacted('spec.js', lines, location, 'edited'), true)
+      assert.strictEqual(isTestImpacted('spec.js', [2], location, 'same'), true)
+      assert.strictEqual(isTestImpacted('spec.js', [6], location, 'same'), true)
+    }
+    assert.strictEqual(isTestImpacted('spec.js', lines, { line: 4 }, 'same'), true)
+    assert.strictEqual(isTestImpacted('spec.js', lines, undefined, 'same'), true)
+    assert.deepStrictEqual(getUnchangedTestTitles('spec.js', lines), { 2: 'same', 6: 'same' })
+    assert.deepStrictEqual(getUnchangedTestTitles('spec.js', [6]), { 4: 'edited' })
+    sinon.assert.calledOnce(readFileSync)
+  })
+
+  it('keeps duplicate literals eligible when a changed computed or expanded title can collide', () => {
+    const { getUnchangedTestTitles, isTestImpacted } = lookup([
+      'test("row 1", fn)',
+      'test("row 1", other)',
+      'test(name, fn)',
+      'test.each([1])("row %d", fn)',
+    ].join('\n'))
+    for (const lines of [[3], [4]]) {
+      assert.strictEqual(isTestImpacted('spec.js', lines, { line: 1 }, 'row 1'), true)
+      assert.deepStrictEqual(getUnchangedTestTitles('spec.js', lines), {})
+    }
+  })
+
   it('does not use an unrelated or ambiguous generated position to exclude an impacted test', () => {
     const { isTestImpacted } = lookup([
       'it("unchanged", fn)',
