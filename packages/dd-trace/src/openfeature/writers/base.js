@@ -62,7 +62,7 @@ function isSafeToReplay (error, statusCode) {
 function isTransportFailure (error, statusCode) {
   // SDK backpressure says nothing about the local receiver's health.
   return error !== null && error !== undefined && statusCode === undefined &&
-    error.code !== 'ERR_DD_REQUEST_BUFFER_FULL'
+    error.code !== 'ERR_DD_REQUEST_BUFFER_FULL' && error.code !== 'ERR_DD_REQUEST_TOO_LARGE'
 }
 
 /**

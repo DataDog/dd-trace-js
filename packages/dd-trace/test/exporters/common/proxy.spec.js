@@ -11,6 +11,7 @@ const sinon = require('sinon')
 require('../../setup/core')
 
 const { getHttpsProxyAgent } = require('../../../src/exporters/common/proxy')
+const { settings } = require('../../../src/exporters/common/settings')
 
 const httpsRequest = https.request
 const proxyEnvironmentNames = [
@@ -188,6 +189,104 @@ describe('HTTPS proxy agent selection', () => {
       globalAgent.destroy()
       agent?.destroy()
     }
+  })
+
+  describe('connect timeout', () => {
+    const { connectTimeoutMs } = settings
+    let clock
+    let proxy
+    let proxySockets
+    let directAgent
+    let agent
+    let request
+
+    beforeEach(async () => {
+      proxySockets = []
+      proxy = http.createServer()
+      proxy.listen(0, '127.0.0.1')
+      await once(proxy, 'listening')
+      process.env.HTTPS_PROXY = `http://127.0.0.1:${proxy.address().port}`
+      directAgent = new https.Agent({ keepAlive: true, maxSockets: 1 })
+      agent = getHttpsProxyAgent('https://intake.example/path', directAgent)
+    })
+
+    afterEach(async () => {
+      clock?.restore()
+      clock = undefined
+      settings.connectTimeoutMs = connectTimeoutMs
+      request?.destroy()
+      directAgent.destroy()
+      agent.destroy()
+      for (const socket of proxySockets) socket.destroy()
+      proxy.closeAllConnections()
+      await new Promise(resolve => proxy.close(resolve))
+    })
+
+    /**
+     * Sends a request through the proxy and resolves once the proxy receives its CONNECT, which is after the
+     * connect timer, if any, has started.
+     *
+     * @returns {Promise<{ failed: Promise<Error>, proxySocket: import('node:net').Socket }>}
+     */
+    async function connectThroughProxy () {
+      const connected = once(proxy, 'connect')
+      request = httpsRequest({ agent, hostname: 'intake.example', method: 'POST', path: '/path', port: 443 })
+      const failed = once(request, 'error').then(([error]) => error)
+      request.end()
+      const [, proxySocket] = await connected
+      proxySockets.push(proxySocket)
+      return { failed, proxySocket }
+    }
+
+    /**
+     * @param {Promise<Error>} failed
+     * @returns {Promise<Error | 'pending'>} The request's error, or 'pending' if it has not failed yet
+     */
+    async function outcome (failed) {
+      // Lets socket I/O and promise callbacks scheduled by the clock run; setImmediate is not faked.
+      await new Promise(resolve => setImmediate(resolve))
+      return Promise.race([failed, 'pending'])
+    }
+
+    it('fails a proxy connection that has not been established in time with a retriable ETIMEDOUT', async () => {
+      settings.connectTimeoutMs = 50
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const { failed } = await connectThroughProxy()
+
+      clock.tick(49)
+      assert.strictEqual(await outcome(failed), 'pending')
+
+      clock.tick(1)
+      const error = await failed
+      assert.strictEqual(error.code, 'ETIMEDOUT')
+      assert.strictEqual(error.message, 'Connection timed out after 50ms')
+    })
+
+    it('leaves an established proxy connection alone', async () => {
+      settings.connectTimeoutMs = 50
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const { failed, proxySocket } = await connectThroughProxy()
+      const tunnelled = once(request, 'proxyConnect')
+
+      // The tunnel opens, then the target's TLS handshake stalls without a response.
+      proxySocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      await tunnelled
+      assert.strictEqual(clock.countTimers(), 0)
+
+      clock.tick(10_000)
+      assert.strictEqual(await outcome(failed), 'pending')
+      assert.strictEqual(proxySocket.destroyed, false)
+    })
+
+    it('does not time out proxy connections when the connect timeout is 0', async () => {
+      settings.connectTimeoutMs = 0
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const { failed } = await connectThroughProxy()
+
+      assert.strictEqual(clock.countTimers(), 0)
+      clock.tick(10_000)
+      assert.strictEqual(await outcome(failed), 'pending')
+    })
   })
 
   it('rejects an invalid proxy URL', () => {

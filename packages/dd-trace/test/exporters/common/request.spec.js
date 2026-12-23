@@ -1192,6 +1192,91 @@ describe('request', function () {
     }
   })
 
+  describe('with exporter settings', () => {
+    const { settings } = require('../../../src/exporters/common/settings')
+    const initialSettings = { ...settings }
+    let pending
+    let configuredRequest
+
+    beforeEach(() => {
+      pending = []
+
+      /**
+       * @returns {EventEmitter} A request that never receives a socket
+       */
+      function createRequest () {
+        const request = new EventEmitter()
+        request.setTimeout = sinon.spy()
+        request.write = sinon.spy()
+        request.end = sinon.spy()
+        pending.push(request)
+        return request
+      }
+
+      configuredRequest = proxyquire('../../../src/exporters/common/request', {
+        '../../../../datadog-core': {
+          storage: () => ({ run: runInNoopContext }),
+        },
+        http: { ...http, request: createRequest },
+        './docker': docker,
+        '../../log': log,
+        './retry': {
+          ...require('../../../src/exporters/common/retry'),
+          ...retryStubs,
+        },
+      })
+    })
+
+    afterEach(() => {
+      for (const request of pending) request.emit('close')
+      Object.assign(settings, initialSettings)
+    })
+
+    it('uses the configured timeout for requests that do not set one', () => {
+      settings.timeoutMs = 5000
+
+      configuredRequest('', { method: 'GET' }, sinon.stub())
+      configuredRequest('', { method: 'GET', timeout: 100 }, sinon.stub())
+
+      sinon.assert.calledWith(pending[0].setTimeout, 5000)
+      sinon.assert.calledWith(pending[1].setTimeout, 100)
+    })
+
+    it('drops payloads beyond the configured buffer cap', () => {
+      settings.maxBufferBytes = 1024
+      const callback = sinon.spy()
+
+      configuredRequest(Buffer.alloc(1024), { method: 'PUT' }, sinon.stub())
+      configuredRequest(Buffer.alloc(1), { method: 'PUT' }, callback)
+
+      assert.strictEqual(pending.length, 1)
+      sinon.assert.calledOnce(callback)
+      const [error, , , , dropped] = callback.firstCall.args
+      assert.strictEqual(error.code, 'ERR_DD_REQUEST_BUFFER_FULL')
+      assert.strictEqual(dropped, true)
+      assert.strictEqual(configuredRequest.writable, false)
+
+      pending[0].emit('close')
+
+      assert.strictEqual(configuredRequest.writable, true)
+    })
+
+    // Callers that wait for capacity on ERR_DD_REQUEST_BUFFER_FULL would otherwise wait forever.
+    it('rejects a payload larger than the whole buffer cap as too large rather than full', () => {
+      settings.maxBufferBytes = 1024
+      const callback = sinon.spy()
+
+      configuredRequest(Buffer.alloc(1025), { method: 'PUT' }, callback)
+
+      assert.strictEqual(pending.length, 0)
+      sinon.assert.calledOnce(callback)
+      const [error, , , , dropped] = callback.firstCall.args
+      assert.strictEqual(error.code, 'ERR_DD_REQUEST_TOO_LARGE')
+      assert.strictEqual(dropped, true)
+      assert.strictEqual(configuredRequest.writable, true)
+    })
+  })
+
   describe('stripping the Datadog API key from a non-TLS connection', () => {
     // `badheaders` only matches when the key is absent, so a passing request proves it was
     // stripped; a regression that left the key on would miss the interceptor and surface here.

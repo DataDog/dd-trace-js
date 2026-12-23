@@ -440,6 +440,15 @@ describe('Test Optimization exporter request', () => {
     }
   })
 
+  // Otherwise the transport would fall back to the exporter's DD_TRACE_AGENT_TIMEOUT_MS.
+  it('passes its own default timeout to the transport', () => {
+    request('payload', {}, sinon.spy())
+    request('payload', { timeoutFromCreation: false }, sinon.spy())
+
+    assert.strictEqual(pendingRequests[0].options.timeout, 2000)
+    assert.strictEqual(pendingRequests[1].options.timeout, 2000)
+  })
+
   it('can leave connection timing to the transport for an owned request', () => {
     const done = sinon.spy()
     request('payload', { timeout: 1000, timeoutFromCreation: false }, done)
@@ -656,6 +665,19 @@ describe('Test Optimization exporter request', () => {
 
     pendingRequests[1].callback(null, 'ok', 200, {})
     sinon.assert.calledOnceWithExactly(done, null, 'ok', 200, {})
+  })
+
+  it('fails without retrying when the payload is larger than the transport can ever buffer', () => {
+    const done = sinon.spy()
+    request('payload', {}, done)
+    const error = Object.assign(new Error('payload too large'), { code: 'ERR_DD_REQUEST_TOO_LARGE' })
+
+    pendingRequests[0].callback(error)
+    clock.tick(60_000)
+
+    assert.strictEqual(pendingRequests.length, 1)
+    sinon.assert.calledOnce(done)
+    assert.strictEqual(done.firstCall.args[0].code, 'ERR_DD_REQUEST_TOO_LARGE')
   })
 
   it('reports backpressure when transport capacity remains unavailable at the deadline', () => {

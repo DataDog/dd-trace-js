@@ -758,6 +758,38 @@ declare namespace tracer {
     flushMinSpans?: number;
 
     /**
+     * Connection settings for the requests the tracer sends to the agent or intake, such as traces,
+     * telemetry and remote configuration. Test Optimization keeps its own request timeout and buffer limit.
+     */
+    exporter?: {
+      /**
+       * Milliseconds a socket may take to connect before it is destroyed and the request is retried.
+       * Through an HTTPS proxy, this covers connecting to the proxy and opening the tunnel.
+       * `0` disables the timeout, leaving connects to the operating system's timeout.
+       * @default 0
+       * @env DD_TRACE_AGENT_CONNECT_TIMEOUT_MS
+       * Programmatic configuration takes precedence over the environment variables listed above.
+       */
+      connectTimeoutMs?: number
+
+      /**
+       * Milliseconds of socket inactivity before a request is aborted, for requests that do not set their own timeout.
+       * @default 2000
+       * @env DD_TRACE_AGENT_TIMEOUT_MS
+       * Programmatic configuration takes precedence over the environment variables listed above.
+       */
+      timeoutMs?: number
+
+      /**
+       * Maximum payload bytes of requests that are queued or in flight. Payloads beyond it are dropped.
+       * @default 67108864
+       * @env DD_TRACE_AGENT_MAX_BUFFER_BYTES
+       * Programmatic configuration takes precedence over the environment variables listed above.
+       */
+      maxBufferBytes?: number
+    }
+
+    /**
      * Whether to enable runtime metrics, or an object specifying whether to enable specific metric types.
      * @default false
      */
