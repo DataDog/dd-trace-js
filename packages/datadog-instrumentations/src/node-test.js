@@ -1,13 +1,19 @@
 'use strict'
 
+/* eslint n/no-unsupported-features/node-builtins: ['error', {
+  ignores: ['async_hooks.createHook', 'module.registerHooks']
+}] */
+
 const { AsyncResource, createHook } = require('node:async_hooks')
 const fs = require('node:fs')
+const Module = require('node:module')
 const { isMainThread } = require('node:worker_threads')
 
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../dd-trace/src/config/helper')
 const log = require('../../dd-trace/src/log')
+const { isSyncLoaderHookVersionSupported } = require('../../dd-trace/src/register-loader')
 const { channel } = require('./helpers/instrument')
-const { isSupportedPrototype } = require('./node-test/internals')
+const { isSupportedPrototype, noop } = require('./node-test/internals')
 
 const instrumentationLoadCh = channel('dd-trace:instrumentation:load')
 const moduleLoadStartCh = channel('dd-trace:moduleLoadStart')
@@ -36,14 +42,34 @@ function hasNodeOption (option) {
   return process.execArgv.some(arg => arg === option || arg.startsWith(`${option}=`))
 }
 
-function isEntryFileATest () {
-  const entryFile = process.argv[1]
-  if (!entryFile || NODE_MODULES_REGEX.test(entryFile)) return false
+/**
+ * @param {string} entryFile
+ */
+function isTestFile (entryFile) {
   try {
     return fs.readFileSync(require.resolve(entryFile), 'utf8').includes(MODULE_NAME)
   } catch {
     return false
   }
+}
+
+/**
+ * Nothing else notices that an ES module imports node:test, because it does not go through `require`.
+ *
+ * @param {() => void} onImport
+ * @returns {() => void} Stops looking for it.
+ */
+function onNodeTestImport (onImport) {
+  if (!isSyncLoaderHookVersionSupported() || !('registerHooks' in Module) ||
+    typeof Module.registerHooks !== 'function') return noop
+
+  const hooks = Module.registerHooks({
+    resolve (specifier, context, nextResolve) {
+      if (specifier === MODULE_NAME) onImport()
+      return nextResolve(specifier, context)
+    },
+  })
+  return () => hooks.deregister()
 }
 
 /**
@@ -113,20 +139,26 @@ function activate () {
   // The process that started this one is not instrumented, so there is no session to report to.
   if (getEnvironmentVariable('NODE_TEST_CONTEXT')) return
 
-  if (hasNodeOption('--test') || isEntryFileATest()) {
+  const entryFile = process.argv[1]
+  const isUserEntryFile = Boolean(entryFile) && !NODE_MODULES_REGEX.test(entryFile)
+  if (hasNodeOption('--test') || (isUserEntryFile && isTestFile(entryFile))) {
     arm(createSessionHost)
     return
   }
 
-  const onModuleLoad = ({ filename }) => {
-    if (filename !== MODULE_NAME) return
+  const onNodeTestLoad = () => {
     stopWaiting()
     arm(createSessionHost)
+  }
+  const onModuleLoad = ({ filename }) => {
+    if (filename === MODULE_NAME) onNodeTestLoad()
   }
   const onInstrumentationLoad = ({ name }) => {
     if (OTHER_FRAMEWORKS.has(name)) stopWaiting()
   }
+  const stopWaitingForImport = isUserEntryFile ? onNodeTestImport(onNodeTestLoad) : noop
   const stopWaiting = () => {
+    stopWaitingForImport()
     moduleLoadStartCh.unsubscribe(onModuleLoad)
     instrumentationLoadCh.unsubscribe(onInstrumentationLoad)
   }

@@ -1,5 +1,6 @@
 'use strict'
 
+const fs = require('node:fs')
 const path = require('node:path')
 
 const { getChannelPromise } = require('../helpers/channel')
@@ -44,6 +45,7 @@ const frameworkVersion = process.versions.node
  *   currentStore: { testSuiteSpan?: object },
  *   finishTime?: number,
  *   hasExecutedTests: boolean,
+ *   hasFailedNodeSuite?: boolean,
  *   hasFailedTests: boolean,
  *   hasTests: boolean,
  *   placeholder?: NodeTest,
@@ -62,7 +64,8 @@ function getCommand () {
  * @param {NodeTest} test
  */
 function getFileTestPath (test) {
-  return test.loc?.file ?? path.resolve(test.root.config?.cwd ?? process.cwd(), test.name)
+  // `loc` is relative to the directory of this process, even if `run` uses another one.
+  return path.resolve(test.root.config?.cwd ?? process.cwd(), test.name)
 }
 
 /**
@@ -71,7 +74,17 @@ function getFileTestPath (test) {
  * @param {NodeTest} test
  */
 function getInProcessTestPath (test) {
-  return test.entryFile || process.argv[1] || test.loc?.file || process.cwd()
+  const { entryFile, root } = test
+  if (!entryFile) return process.argv[1] || test.loc?.file || process.cwd()
+
+  const cwd = root.config?.cwd
+  if (!cwd || cwd === process.cwd()) return entryFile
+
+  // Node.js resolves it from the directory of this process, even if `run` loaded the file from another one.
+  const loadedFile = path.resolve(cwd, path.relative(process.cwd(), entryFile))
+  const isLoadedFile = !fs.existsSync(entryFile) ||
+    root.subtests.some(subtest => subtest.entryFile === entryFile && subtest.loc?.file === loadedFile)
+  return isLoadedFile ? loadedFile : entryFile
 }
 
 /**
@@ -86,6 +99,8 @@ class Session {
   #suites = new Map()
   /** @type {Set<Promise<void>>} */
   #pendingSuites = new Set()
+  /** @type {NodeTest[]} */
+  #failedNodeSuites = []
   #attemptToFixExecutions = new Map()
   #newTestsWithDynamicNames = new Set()
   #numSkippedSuites = 0
@@ -267,7 +282,8 @@ class Session {
    * @param {Suite} suite
    */
   #finishFileTest (test, suite) {
-    if (test.passed) {
+    // The process exits successfully in some versions of Node.js if only a `describe` or its hooks failed.
+    if (test.passed && !suite.hasFailedNodeSuite) {
       this.#finishSuite(suite, suite.hasTests && !suite.hasExecutedTests ? 'skip' : 'pass')
       return
     }
@@ -299,8 +315,11 @@ class Session {
       case NODE_TEST_WORKER_TELEMETRY_PAYLOAD_CODE:
         workerReportTelemetryCh.publish(payload)
         break
-      case NODE_TEST_WORKER_ERROR_PAYLOAD_CODE:
-        suite.error ??= Object.assign(new Error(payload.message), payload)
+      case NODE_TEST_WORKER_ERROR_PAYLOAD_CODE: {
+        const { isSuiteFailure, ...error } = payload
+        suite.error ??= Object.assign(new Error(error.message), error)
+        if (isSuiteFailure) suite.hasFailedNodeSuite = true
+      }
     }
   }
 
@@ -326,6 +345,14 @@ class Session {
   }
 
   /**
+   * @param {NodeTest} nodeSuite
+   */
+  addSuiteFailure (nodeSuite) {
+    // The configuration might not be ready yet.
+    this.#failedNodeSuites.push(nodeSuite)
+  }
+
+  /**
    * @param {number} percentage
    */
   setCoveredLines (percentage) {
@@ -336,10 +363,16 @@ class Session {
     await this.ready
     await Promise.all(this.#pendingSuites)
 
+    for (const nodeSuite of this.#failedNodeSuites) {
+      const suite = this.getInProcessSuite(nodeSuite)
+      if (suite) suite.error ??= getTestError(nodeSuite)
+    }
     for (const suite of this.#suites.values()) {
       const { placeholder } = suite
-      if (suite.hasFailedTests || placeholder?.passed === false) {
-        this.#finishSuite(suite, 'fail', placeholder && getTestError(placeholder))
+      if (placeholder?.passed === false) suite.error ??= getTestError(placeholder)
+      if (suite.hasFailedTests || suite.error) {
+        // Failures of tests are in their own events.
+        this.#finishSuite(suite, 'fail', suite.hasFailedTests ? undefined : suite.error)
       } else {
         this.#finishSuite(suite, suite.hasTests && !suite.hasExecutedTests ? 'skip' : 'pass')
       }
@@ -436,6 +469,13 @@ class SessionHost {
   }
 
   /**
+   * @param {NodeTest} suite
+   */
+  reportSuiteFailure (suite) {
+    this.#getSession(suite)?.addSuiteFailure(suite)
+  }
+
+  /**
    * @param {NodeTest} root
    * @param {() => void} postRun
    */
@@ -468,12 +508,12 @@ class SessionHost {
 
   /** Reporters write their files after they end, which is the last thing that happens in the process. */
   #uploadCoverageReportOnExit () {
-    const { beforeExitHandlers } = globalThis[Symbol.for('dd-trace')]
-    const upload = () => {
-      beforeExitHandlers.delete(upload)
+    // Without `--test` Node.js finishes the tests in `beforeExit`, when `beforeExitHandlers` have already run.
+    process.once('beforeExit', () => {
       getChannelPromise(coverageReportCh, { rootDir: realpath(process.cwd()) })
-    }
-    beforeExitHandlers.add(upload)
+    })
+    // Node.js only emits it again if there was something else to do.
+    setImmediate(noop)
   }
 }
 

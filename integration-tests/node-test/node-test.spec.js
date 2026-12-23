@@ -6,6 +6,7 @@ const { once } = require('node:events')
 const fs = require('node:fs')
 const path = require('node:path')
 
+const { isSyncLoaderHookVersionSupported } = require('../../packages/dd-trace/src/register-loader')
 const { FakeCiVisIntake } = require('../ci-visibility-intake')
 const {
   assertObjectContains,
@@ -262,7 +263,56 @@ describe(`node:test ${process.version}`, function () {
       assert.deepEqual(tagValues(named('adds'), 'test.status'), ['pass'])
     })
 
+    it('reports subtests that are still running when their parent finishes', async () => {
+      const { exitCode, named } = await runFiles(['unfinished-subtest.js'])
+
+      assert.equal(exitCode, 1)
+      assert.deepEqual(tagValues(named('times out'), 'test.status'), ['fail'])
+      assert.deepEqual(tagValues(named('times out is still running'), 'test.status'), ['fail'])
+      assert.deepEqual(tagValues(named('runs afterwards'), 'test.status'), ['pass'])
+    })
+
+    for (const [name, flags] of Object.entries({ 'with --test': ['--test'], 'without --test': [] })) {
+      it(`reports suites whose hooks fail ${name}`, async () => {
+        const { suites, sessions, named } = await run([...flags, fixture('suite-hook-fails.js')])
+
+        assert.deepEqual(tagValues(named('suite passes'), 'test.status'), ['pass'])
+        assert.deepEqual(tagValues(suites, 'test.status'), ['fail'])
+        assert.deepEqual(tagValues(suites, 'error.message'), ['suite hook failed'])
+        assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
+      })
+
+      it(`reports suites that can not be declared ${name}`, async () => {
+        const { suites, sessions, tests } = await run([...flags, fixture('suite-throws.js')])
+
+        assert.equal(tests.length, 0)
+        assert.deepEqual(tagValues(suites, 'test.status'), ['fail'])
+        assert.deepEqual(tagValues(suites, 'error.message'), ['could not declare'])
+        assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
+      })
+    }
+
+    const importIt = isSyncLoaderHookVersionSupported() ? it : it.skip
+
+    importIt('reports ES modules that import node:test through another module', async () => {
+      const { exitCode, suites, named } = await run([fixture('esm-launcher.mjs')])
+
+      assert.equal(exitCode, 0)
+      assert.deepEqual(tagValues(suites, 'test.suite'), [fixture('esm-launcher.mjs')])
+      assert.deepEqual(tagValues(named('uses a helper'), 'test.status'), ['pass'])
+    })
+
     const isolationIt = NODE_MAJOR >= 24 ? it : it.skip
+
+    for (const isolation of ['process', 'none']) {
+      isolationIt(`reports run() from another directory with isolation ${isolation}`, async () => {
+        const { exitCode, suites, named } = await run([fixture('programmatic-cwd.js'), isolation])
+
+        assert.equal(exitCode, 0)
+        assert.deepEqual(tagValues(suites, 'test.suite'), [fixture('passing.js')])
+        assert.deepEqual(tagValues(named('adds'), 'test.suite'), [fixture('passing.js')])
+      })
+    }
 
     isolationIt('reports --test-isolation=none', async () => {
       const { exitCode, suites, sessions, tests } = await runFiles(
@@ -282,6 +332,13 @@ describe(`node:test ${process.version}`, function () {
       assert.equal(exitCode, 0)
       assert.equal(sessions.length, 1)
       assert.deepEqual(tagValues(named('leaves a handle open'), 'test.status'), ['pass'])
+    })
+
+    isolationIt('sends everything before a forced exit', async () => {
+      const { exitCode, tests } = await runFiles(['many-tests.js'], { flags: ['--test-force-exit'] })
+
+      assert.equal(exitCode, 0)
+      assert.equal(tests.length, 3000)
     })
 
     it('only reports the tests that --test-name-pattern selects', async () => {
@@ -347,6 +404,15 @@ describe(`node:test ${process.version}`, function () {
       assert.deepEqual(tagValues(named('times out once'), 'test.status'), ['fail', 'pass'])
       assert.deepEqual(tagValues(named('concurrent flaky'), 'test.status'), ['fail', 'pass'])
       assert.deepEqual(tagValues(named('concurrent stable'), 'test.status'), ['pass'])
+    })
+
+    it('does not repeat a subtest that can not be retried', async () => {
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { exitCode, named } = await runFiles(['unretryable-subtest.js'])
+
+      assert.equal(exitCode, 1)
+      assert.deepEqual(tagValues(named('parent runs once'), 'test.final_status'), ['fail'])
+      assert.deepEqual(tagValues(named('parent'), 'test.final_status'), ['fail'])
     })
 
     it('stops at the retry limit', async () => {
@@ -490,7 +556,6 @@ describe(`node:test ${process.version}`, function () {
         'quarantined parent': { quarantined: true },
         disabled: { disabled: true },
         fixed: { attempt_to_fix: true, quarantined: true },
-        'not fixed': { attempt_to_fix: true, disabled: true },
       })
       const { exitCode, output, sessions, named } = await runFiles(['management.js'])
 
@@ -516,11 +581,46 @@ describe(`node:test ${process.version}`, function () {
       assert.deepEqual(tagValues(fixed, 'test.status'), ['pass', 'pass', 'pass', 'pass'])
       assert.equal(fixed[1].meta['test.retry_reason'], 'attempt_to_fix')
       assert.equal(fixed.at(-1).meta['test.test_management.attempt_to_fix_passed'], 'true')
-
-      const notFixed = named('not fixed')
-      assert.deepEqual(tagValues(notFixed, 'test.status'), ['pass', 'fail'])
-      assert.equal(notFixed.at(-1).meta['test.test_management.attempt_to_fix_passed'], 'false')
       assert.match(output, /attempt.to.fix/i)
+    })
+
+    for (const property of ['quarantined', 'disabled']) {
+      it(`fails the run when a ${property} test is not fixed`, async () => {
+        receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 3 } })
+        manageTests('management.js', {
+          quarantined: { quarantined: true },
+          'quarantined parent': { quarantined: true },
+          disabled: { disabled: true },
+          'not fixed': { attempt_to_fix: true, [property]: true },
+        })
+        const { exitCode, sessions, named } = await runFiles(['management.js'])
+
+        assert.equal(exitCode, 1)
+        assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
+        const notFixed = named('not fixed')
+        assert.deepEqual(tagValues(notFixed, 'test.status'), ['pass', 'fail'])
+        assert.equal(notFixed.at(-1).meta['test.final_status'], 'fail')
+        assert.equal(notFixed.at(-1).meta['test.test_management.attempt_to_fix_passed'], 'false')
+      })
+    }
+
+    it('does not say that a test is fixed when a subtest prevents its retries', async () => {
+      receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 3 } })
+      manageTests('unretryable-subtest.js', { parent: { attempt_to_fix: true } })
+      const { named } = await runFiles(['unretryable-subtest.js'])
+
+      assert.deepEqual(tagValues(named('parent'), 'test.test_management.attempt_to_fix_passed'), ['false'])
+      assert.equal(named('parent runs once').length, 1)
+    })
+
+    it('fails the run when a protected subtest of a quarantined test fails', async () => {
+      receiver.setSettings({ test_management: { enabled: true } })
+      manageTests('protected-subtest.js', { 'quarantined parent': { quarantined: true } })
+      const { exitCode, sessions, named } = await runFiles(['protected-subtest.js'])
+
+      assert.equal(exitCode, 1)
+      assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
+      assert.deepEqual(tagValues(named('quarantined parent must fail'), 'test.final_status'), ['fail'])
     })
 
     it('fails the run without the remote setting', async () => {
@@ -618,6 +718,18 @@ describe(`node:test ${process.version}`, function () {
       assert.deepEqual(locals.local, { type: 'number', value: '2' })
     })
 
+    it('follows one test at a time', async () => {
+      receiver.setSettings(settings)
+      const { exitCode, find, named } = await runFiles(['replay-concurrent.js'])
+
+      assert.equal(exitCode, 0)
+      const captured = name => tagValues(named(name), 'error.debug_info_captured')
+      assert.deepEqual(captured('concurrent first'), [undefined, 'true', undefined])
+      assert.deepEqual(captured('concurrent second'), [undefined, undefined, undefined])
+      assert.deepEqual(captured('afterwards'), [undefined, 'true', undefined])
+      assert.equal(find('/api/v2/logs').flatMap(({ logMessage }) => logMessage).length, 2)
+    })
+
     it('can be disabled locally', async () => {
       receiver.setSettings(settings)
       const { find, named } = await runFiles(
@@ -632,19 +744,21 @@ describe(`node:test ${process.version}`, function () {
 
   const lcovIt = NODE_MAJOR >= 22 ? it : it.skip
 
-  lcovIt('uploads coverage reports', async () => {
-    receiver.setSettings({ coverage_report_upload_enabled: true })
-    fs.mkdirSync(path.join(cwd, 'coverage'), { recursive: true })
-    const { exitCode, find, sessions } = await runFiles(['passing.js'], {
-      flags: [
+  for (const [name, flags] of Object.entries({ 'with --test': ['--test'], 'without --test': [] })) {
+    lcovIt(`uploads coverage reports ${name}`, async () => {
+      receiver.setSettings({ coverage_report_upload_enabled: true })
+      fs.mkdirSync(path.join(cwd, 'coverage'), { recursive: true })
+      const { exitCode, find, sessions } = await run([
+        ...flags,
         '--experimental-test-coverage',
         '--test-reporter=lcov',
         '--test-reporter-destination=coverage/lcov.info',
-      ],
-    })
+        fixture('passing.js'),
+      ])
 
-    assert.equal(exitCode, 0)
-    assert.equal(find('/api/v2/cicovreprt').length, 1)
-    assert.ok(sessions[0].metrics['test.code_coverage.lines_pct'] > 0)
-  })
+      assert.equal(exitCode, 0)
+      assert.equal(find('/api/v2/cicovreprt').length, 1)
+      assert.ok(sessions[0].metrics['test.code_coverage.lines_pct'] > 0)
+    })
+  }
 })

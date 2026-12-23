@@ -261,7 +261,8 @@ function resetTest (test, initialSnapshot) {
 
 /**
  * Ends an attempt the way Node.js would, without telling the parent of the test. This cancels the subtests that are
- * still running and fails the test if any subtest failed.
+ * still running and fails the test if any subtest failed. The reports of the subtests have to be on hold, because
+ * printing them uses private fields that the copies do not have.
  *
  * @param {NodeTest} test
  * @param {(this: NodeTest) => void} postRun
@@ -330,16 +331,32 @@ function holdReporterEnd (root, postRun) {
 }
 
 /**
- * Makes Node.js report the failure of a test, and of the subtests that caused it, without failing the run.
+ * Makes Node.js report the failure of a test, and of the subtests that caused it, without failing the run. Returns
+ * whether there is a protected failure in it, which still fails the run.
+ *
+ * @param {NodeTest} test
+ * @param {(test: NodeTest) => boolean} [isProtected] Whether the failure of a test has to fail the run anyway.
+ */
+function suppressFailure (test, isProtected) {
+  if (test.passed) return false
+  if (isProtected?.(test)) return !test.isTodo
+
+  let hasProtectedFailure = false
+  for (const subtest of test.subtests) {
+    if (suppressFailure(subtest, isProtected)) hasProtectedFailure = true
+  }
+  if (!hasProtectedFailure) test.isTodo = true
+  return hasProtectedFailure
+}
+
+/**
+ * Whether a suite failed because of its hooks, its declaration or its timeout, rather than because of its tests.
  *
  * @param {NodeTest} test
  */
-function suppressFailure (test) {
-  if (test.passed) return
-  test.isTodo = true
-  for (const subtest of test.subtests) {
-    suppressFailure(subtest)
-  }
+function hasOwnFailure (test) {
+  return Boolean(test.error) && !test.passed && !test.isTodo && !test.skipped &&
+    test.error?.failureType !== 'subtestsFailed'
 }
 
 /**
@@ -362,6 +379,7 @@ module.exports = {
   getTestError,
   getTestName,
   getTestStatus,
+  hasOwnFailure,
   holdReporterEnd,
   holdSubtestReports,
   isFileTest,

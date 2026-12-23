@@ -10,6 +10,7 @@ const {
   getTestError,
   getTestName,
   getTestStatus,
+  hasOwnFailure,
   holdSubtestReports,
   isFileTest,
   isFilteredTest,
@@ -52,6 +53,7 @@ const testSkipCh = channel('ci:node-test:test:skip')
  * @property {(test: NodeTest) => RunnerSuite|undefined} getSuite
  * @property {(test: NodeTest, run: () => Promise<void>) => Promise<void>} runFileTest
  * @property {(root: NodeTest, postRun: () => void) => void} finishRoot
+ * @property {(suite: NodeTest) => void} reportSuiteFailure Receives the suites that fail on their own.
  *
  * @typedef {'atf'|'efd'|'atr'} RetryKind
  */
@@ -80,6 +82,24 @@ function getAncestorExecution (test) {
 }
 
 /**
+ * @param {NodeTest} test
+ */
+function mustFailRun (test) {
+  return Boolean(executions.get(test)?.mustFail)
+}
+
+/**
+ * Whether running a test again would also repeat a subtest that can not be retried.
+ *
+ * @param {NodeTest} test
+ */
+function hasUnretryableSubtest (test) {
+  return test.subtests.some(subtest => {
+    return (!subtest.skipped && executions.get(subtest)?.noAutoRetry) || hasUnretryableSubtest(subtest)
+  })
+}
+
+/**
  * Runs one test as many times as Test Optimization needs, and reports every execution. Node.js only learns about the
  * last one.
  */
@@ -103,6 +123,7 @@ class TestExecution {
   /** @type {object|undefined} */
   #ctx
   #isDone = false
+  #isRetryPrevented = false
   /** @type {Array<(isLastAncestorAttempt: boolean) => void>} */
   #heldReports = []
 
@@ -159,6 +180,14 @@ class TestExecution {
     return this.#attempt
   }
 
+  get mustFail () {
+    return this.#annotations.mustFail
+  }
+
+  get noAutoRetry () {
+    return this.#annotations.noAutoRetry
+  }
+
   /** Whether the outcome of the current attempt might be replaced by a later one. */
   get isProvisional () {
     return this.#retryCount > 0 || Boolean(this.#ancestor?.isProvisional)
@@ -204,6 +233,7 @@ class TestExecution {
       await this.#runAttempt()
       if (this.#isDone) return
 
+      holdSubtestReports(test)
       settleAttempt(test, this.#originals.postRun)
       // eslint-disable-next-line no-await-in-loop
       const willRetry = await this.#judgeAttempt()
@@ -217,7 +247,7 @@ class TestExecution {
     }
 
     this.#applyOutcome()
-    if (canChangeOutcome) releaseSubtestReports(test)
+    releaseSubtestReports(test)
     this.#settle([])
   }
 
@@ -244,7 +274,7 @@ class TestExecution {
     const test = this.#test
     // Failed Test Replay can hold a test that was already reported.
     const isReported = this.#statuses.length === this.#attempt
-    if (this.isQuarantined && !this.isAttemptToFix) suppressFailure(test)
+    if (this.#isFailureSuppressed) suppressFailure(test, mustFailRun)
     if (Object.hasOwn(test, 'isClearToSend')) releaseSubtestReports(test)
     this.#settle(args)
     if (!isReported) this.#finish({ status: 'fail', isLastAttempt: true })
@@ -312,6 +342,7 @@ class TestExecution {
     const { retryReason } = this
     this.#ctx = {
       ...this.#getTestInfo(),
+      execution: this,
       isRetry: retryReason !== undefined,
       retryReason,
       mightHitProbe: this.#usesFailedTestReplay && this.#attempt > 1,
@@ -370,6 +401,15 @@ class TestExecution {
    * @param {'pass'|'fail'|'skip'} status
    */
   #shouldRetry (status) {
+    if (!this.#needsRetry(status)) return false
+    this.#isRetryPrevented = hasUnretryableSubtest(this.#test)
+    return !this.#isRetryPrevented
+  }
+
+  /**
+   * @param {'pass'|'fail'|'skip'} status
+   */
+  #needsRetry (status) {
     // Nothing can run once an ancestor is cancelled.
     if (status === 'skip' || this.#attempt > this.#retryCount || this.#test.outerSignal?.aborted) return false
     switch (this.#retryKind) {
@@ -405,13 +445,15 @@ class TestExecution {
       const isAttemptToFixResult = this.isAttemptToFix && isLastAttempt && status !== 'skip'
       testFinishCh.publish({
         ...ctx.currentStore,
+        execution: this,
         status,
         error,
         duration,
         finalStatus,
         hasFailedAllRetries: isLastAttempt && this.#retryKind !== undefined && statuses.length > 1 &&
           statuses.every(status => status === 'fail'),
-        attemptToFixPassed: isAttemptToFixResult && !hasFailed,
+        // One execution does not say whether the test is fixed.
+        attemptToFixPassed: isAttemptToFixResult && !hasFailed && !this.#isRetryPrevented,
         attemptToFixFailed: isAttemptToFixResult && hasFailed,
         earlyFlakeAbortReason: this.#earlyFlakeAbortReason,
         shouldSetProbe: this.#usesFailedTestReplay && statuses.length === 1 && !isLastAttempt,
@@ -451,12 +493,18 @@ class TestExecution {
     if (this.isAttemptToFix) return statuses.includes('fail') ? 'fail' : 'pass'
     if (this.isQuarantined || this.isDisabled) return 'skip'
     if (statuses.includes('pass')) return 'pass'
-    return this.#ancestor?.suppressesFailures ? 'skip' : 'fail'
+    return this.suppressesFailures ? 'skip' : 'fail'
+  }
+
+  /** Attempt to fix takes precedence, because what matters is whether the test still fails. */
+  get #isFailureSuppressed () {
+    return this.isQuarantined && !this.isAttemptToFix
   }
 
   /** Whether the failures of the test, and of the subtests in it, do not fail the run. */
   get suppressesFailures () {
-    return (this.isQuarantined && !this.isAttemptToFix) || Boolean(this.#ancestor?.suppressesFailures)
+    if (this.mustFail) return false
+    return this.#isFailureSuppressed || Boolean(this.#ancestor?.suppressesFailures)
   }
 
   /**
@@ -487,7 +535,7 @@ class TestExecution {
       for (const subtest of test.subtests) suppressFailure(subtest)
       return
     }
-    if (this.isQuarantined || (this.isDisabled && this.isAttemptToFix)) suppressFailure(test)
+    if (this.#isFailureSuppressed) suppressFailure(test, mustFailRun)
   }
 }
 
@@ -557,6 +605,17 @@ function patchTestPrototype (prototype, host) {
   }
 
   /**
+   * @param {NodeTest} suite
+   */
+  function reportSuiteFailure (suite) {
+    try {
+      host.reportSuiteFailure(suite)
+    } catch (error) {
+      log.error('Could not report the failure of the node:test suite "%s"', suite.name, error)
+    }
+  }
+
+  /**
    * @this {NodeTest}
    * @param {...unknown} args
    */
@@ -601,6 +660,7 @@ function patchTestPrototype (prototype, host) {
     if (args.length > 0 && settledTests.has(this)) return
 
     settledTests.add(this)
+    if (isSuite(this) && hasOwnFailure(this)) reportSuiteFailure(this)
     postRun.apply(this, args)
 
     if (args.length > 0 && isReportableTest(this) && !this.filtered && !isFilteredTest(this)) {

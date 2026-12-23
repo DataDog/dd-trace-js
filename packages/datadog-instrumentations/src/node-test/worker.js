@@ -8,7 +8,7 @@ const {
   NODE_TEST_WORKER_ERROR_PAYLOAD_CODE,
 } = require('../../../dd-trace/src/plugins/util/test')
 const { startCoverage, takeCoverage } = require('./coverage')
-const { holdReporterEnd, noop } = require('./internals')
+const { getTestError, holdReporterEnd, noop } = require('./internals')
 
 const workerConfigureCh = channel('ci:node-test:worker:configure')
 const workerFinishCh = channel('ci:node-test:worker:finish')
@@ -40,13 +40,7 @@ class Worker {
     if (mode === COVERAGE_MODE) startCoverage()
     this.#ready = this.#waitForConfiguration()
 
-    process.on('uncaughtExceptionMonitor', error => {
-      this.#send(NODE_TEST_WORKER_ERROR_PAYLOAD_CODE, {
-        name: error?.name,
-        message: error?.message ?? String(error),
-        stack: error?.stack,
-      })
-    })
+    process.on('uncaughtExceptionMonitor', error => this.#sendError(error, false))
   }
 
   #waitForConfiguration () {
@@ -93,37 +87,64 @@ class Worker {
   }
 
   /**
+   * @param {import('./internals').NodeTest} suite
+   */
+  reportSuiteFailure (suite) {
+    this.#sendError(getTestError(suite), true)
+  }
+
+  /**
+   * The process can exit as soon as the reporter ends, so everything has to be sent before.
+   *
    * @param {import('./internals').NodeTest} root
    * @param {() => void} postRun
    */
   finishRoot (root, postRun) {
-    if (logSubmissionFlushCh.hasSubscribers) {
-      const endReporter = holdReporterEnd(root, postRun)
-      if (endReporter) getChannelPromise(logSubmissionFlushCh).then(endReporter)
-    } else {
-      postRun()
-    }
-    if (this.#isFinished) return
+    const endReporter = holdReporterEnd(root, postRun)
+    if (!endReporter) return
+    if (this.#isFinished) return endReporter()
     this.#isFinished = true
 
+    const pending = [getChannelPromise(workerFinishCh), getChannelPromise(logSubmissionFlushCh)]
     if (this.#mode === COVERAGE_MODE && this.#suite) {
       const files = takeCoverage(this.#suite.configuration.repositoryRoot)
-      if (files) this.#send(NODE_TEST_WORKER_COVERAGE_PAYLOAD_CODE, files)
+      if (files) {
+        pending.push(new Promise(resolve => {
+          this.#send(NODE_TEST_WORKER_COVERAGE_PAYLOAD_CODE, files, () => resolve())
+        }))
+      }
     }
-    // The IPC channel does not need the event loop to deliver what is already written.
-    getChannelPromise(workerFinishCh)
+    Promise.all(pending).then(endReporter)
+  }
+
+  /**
+   * @param {Error|undefined} error
+   * @param {boolean} isSuiteFailure
+   */
+  #sendError (error, isSuiteFailure) {
+    this.#send(NODE_TEST_WORKER_ERROR_PAYLOAD_CODE, {
+      isSuiteFailure,
+      name: error?.name,
+      message: error?.message ?? String(error),
+      stack: error?.stack,
+    })
   }
 
   /**
    * @param {number} code
    * @param {unknown} payload
+   * @param {() => void} [onDone]
    */
-  #send (code, payload) {
-    if (!process.connected) return
+  #send (code, payload, onDone = noop) {
+    if (!process.connected || !process.send) {
+      onDone()
+      return
+    }
     try {
-      process.send?.([code, payload], noop)
+      process.send([code, payload], onDone)
     } catch (error) {
       log.error('Could not send node:test data to the coordinator', error)
+      onDone()
     }
   }
 }

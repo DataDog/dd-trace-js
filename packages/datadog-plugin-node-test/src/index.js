@@ -55,6 +55,13 @@ class NodeTestPlugin extends CiPlugin {
   static testManagementModule = 'node-test'
 
   #isWorker = false
+  /**
+   * The test that Failed Test Replay is following. Snapshots do not say which test they belong to, so tests that run at
+   * the same time can not share it.
+   *
+   * @type {{ file: string, line: number, execution: { isDone: boolean } }|undefined}
+   */
+  #replay
 
   constructor (...args) {
     super(...args)
@@ -225,7 +232,7 @@ class NodeTestPlugin extends CiPlugin {
     ctx.parentStore = store
     ctx.currentStore = { ...store, span }
 
-    if (ctx.mightHitProbe) {
+    if (ctx.mightHitProbe && this.#replay?.execution === ctx.execution) {
       this.queueDiBreakpointHitSpan(span)
       this.activeTestSpan = span
     }
@@ -256,16 +263,10 @@ class NodeTestPlugin extends CiPlugin {
       this.#flushWorker()
     }
 
+    const replay = this.#replay
     if (ctx.shouldSetProbe && this.di && error?.stack) {
-      const probeInformation = this.addDiProbe(error)
-      if (probeInformation) {
-        const { file, line, stackIndex, setProbePromise } = probeInformation
-        this.runningTestProbe = { file, line }
-        this.testErrorStackIndex = stackIndex
-        this.prepareDiBreakpointHitWait()
-        promises.wait = this.waitForDiOperation(setProbePromise)
-      }
-    } else if (ctx.mightHitProbe && this.runningTestProbe) {
+      promises.wait = this.#startReplay(error, ctx.execution)
+    } else if (ctx.mightHitProbe && replay?.execution === ctx.execution) {
       // The snapshot has to be in the span before it finishes. A test that passes never reaches the probe.
       const wait = status === 'fail'
         ? this.waitForPreparedDiBreakpointHit()
@@ -276,13 +277,35 @@ class NodeTestPlugin extends CiPlugin {
         if (ctx.willRetry) {
           this.prepareDiBreakpointHitWait()
         } else {
-          this.removeDiProbe(this.runningTestProbe)
-          this.runningTestProbe = undefined
+          this.removeDiProbe(replay)
+          this.#replay = undefined
         }
       })
       return
     }
     finish()
+  }
+
+  /**
+   * @param {Error} error
+   * @param {{ isDone: boolean }} execution
+   * @returns {Promise<void>|undefined}
+   */
+  #startReplay (error, execution) {
+    if (this.#replay) {
+      if (!this.#replay.execution.isDone) return
+      // The test was cancelled before it could run again.
+      this.cancelDiBreakpointHitWait()
+      this.removeDiProbe(this.#replay)
+      this.#replay = undefined
+    }
+    const probeInformation = this.addDiProbe(error)
+    if (!probeInformation) return
+
+    const { file, line, setProbePromise } = probeInformation
+    this.#replay = { file, line, execution }
+    this.prepareDiBreakpointHitWait()
+    return this.waitForDiOperation(setProbePromise)
   }
 
   /**
