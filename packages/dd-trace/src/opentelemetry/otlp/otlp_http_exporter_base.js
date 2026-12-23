@@ -6,6 +6,7 @@ const { URL } = require('node:url')
 const { storage } = require('../../../../datadog-core')
 const log = require('../../log')
 const { createServerlessDeliveryTracker } = require('../../serverless')
+const TelemetryDeliveryTracker = require('../../serverless/telemetry-delivery-tracker')
 const { getHttpsProxyAgent } = require('../../exporters/common/proxy')
 const telemetryMetrics = require('../../telemetry/metrics')
 const { version: tracerVersion } = require('../../../../../package.json')
@@ -29,7 +30,7 @@ class OtlpHttpExporterBase {
   #startupResourceAttributes
 
   #transport = https
-  #serverlessDeliveryTracker
+  #deliveryTracker
 
   /**
    * Creates a new OtlpHttpExporterBase instance.
@@ -46,7 +47,8 @@ class OtlpHttpExporterBase {
     this.#startupResourceAttributes = Object.fromEntries(Object.entries(resourceAttributes).map(([key, value]) => [
       key, Array.isArray(value) ? [...value] : value,
     ]))
-    this.#serverlessDeliveryTracker = createServerlessDeliveryTracker()
+    // A logs flush also joins exports started by the batch timer or batch size limit.
+    this.#deliveryTracker = signalType === 'logs' ? new TelemetryDeliveryTracker() : createServerlessDeliveryTracker()
     this.protocol = protocol
     this.signalType = signalType
 
@@ -100,8 +102,8 @@ class OtlpHttpExporterBase {
    * @protected
    */
   sendPayload (payload, resultCallback) {
-    if (this.#serverlessDeliveryTracker) {
-      return this.#serverlessDeliveryTracker.track(done => this.#sendPayload(payload, resultCallback, done))
+    if (this.#deliveryTracker) {
+      return this.#deliveryTracker.track(done => this.#sendPayload(payload, resultCallback, done))
     }
     this.#sendPayload(payload, resultCallback)
   }
@@ -116,9 +118,11 @@ class OtlpHttpExporterBase {
     }
 
     let completed = false
+    let deadline
     const complete = result => {
       if (completed) return
       completed = true
+      clearTimeout(deadline)
       resultCallback(result)
       done?.()
     }
@@ -152,11 +156,21 @@ class OtlpHttpExporterBase {
           complete({ code: 1, error })
         })
 
-        req.once('timeout', () => {
+        const onTimeout = () => {
+          if (completed) return
           req.destroy()
           const error = new Error('Request timeout')
           complete({ code: 1, error })
-        })
+        }
+        req.once('timeout', onTimeout)
+
+        // Keep the socket's inactivity timeout once the proxy hands the request a socket.
+        if (this.signalType === 'logs' && options.agent) {
+          // Match the socket timeout's limit. setTimeout treats durations above it as 1 ms.
+          deadline = setTimeout(onTimeout, Math.min(options.timeout, 2 ** 31 - 1))
+          deadline.unref?.()
+          req.once('socket', () => clearTimeout(deadline))
+        }
 
         req.write(payload)
         req.end()
@@ -168,11 +182,11 @@ class OtlpHttpExporterBase {
   }
 
   /**
-   * Calls back once Vercel-tracked requests active at the flush boundary complete.
+   * Calls back once tracked requests active at the flush boundary complete.
    * @param {Function} [done]
    */
   flush (done) {
-    if (this.#serverlessDeliveryTracker) return this.#serverlessDeliveryTracker.waitForIdle(done)
+    if (this.#deliveryTracker) return this.#deliveryTracker.waitForIdle(done)
     done?.()
   }
 
