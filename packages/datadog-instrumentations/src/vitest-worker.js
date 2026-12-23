@@ -69,6 +69,7 @@ function getReportedProperties (task) {
     annotations: getAnnotations(task),
     testStartLine: task.location?.line,
     testStartColumn: task.location?.column,
+    testTitle: task.name,
   }
 }
 

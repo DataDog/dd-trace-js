@@ -15,7 +15,7 @@ const shimmer = require('../../datadog-shimmer')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../dd-trace/src/config/helper')
 const log = require('../../dd-trace/src/log')
 const { getTestAnnotations, copyTestAnnotations } = require('../../dd-trace/src/ci-visibility/test-annotations')
-const { isTestImpacted } = require('../../dd-trace/src/ci-visibility/test-source')
+const { getTestDeclaration, isTestImpacted } = require('../../dd-trace/src/ci-visibility/test-source')
 const {
   EMPTY_EFD_RETRY_POLICY,
   getEfdRetryCountForDuration,
@@ -33,7 +33,6 @@ const {
   JEST_WORKER_TELEMETRY_PAYLOAD_CODE,
   JEST_WORKER_QUARANTINE_PAYLOAD_CODE,
   getTestLocation,
-  getTestSourceEnd,
   getTestSuitePath,
   getTestParametersString,
   getIsFaultyEarlyFlakeDetection,
@@ -1123,7 +1122,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         ...policy,
         isAttemptToFixRetry: options?.isAttemptToFixRetry === true,
         isJestRetry: false,
-        isModified: options?.isModified ?? this.isTestModified(asyncError),
+        isModified: options?.isModified ?? this.isTestModified(asyncError, testName),
         hasDynamicName: isNewTest && DYNAMIC_NAME_RE.test(testFullName),
         testSuiteAbsolutePath: this.testSuiteAbsolutePath,
         testTimeout: options?.timeout || state.testTimeout,
@@ -1142,12 +1141,13 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * Checks if a test overlaps modified lines for impacted-test detection.
      *
      * @param {Error|undefined} asyncError
+     * @param {string} title
      */
-    isTestModified (asyncError) {
+    isTestModified (asyncError, title) {
       if (!this.isImpactedTestsEnabled) return false
       const lines = this.modifiedFiles?.[this.testSourceFile]
       if (!lines?.length) return false
-      return isTestImpacted(this.testSuiteAbsolutePath, lines, getTestLocation(asyncError, this.testSuite))
+      return isTestImpacted(this.testSuiteAbsolutePath, lines, getTestLocation(asyncError, this.testSuite), title)
     }
 
     /**
@@ -2127,7 +2127,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
 
       const isModified = this.isImpactedTestsEnabled && (
         concurrentTestState?.ctx?.isModified ||
-        this.isTestModified(event.asyncError)
+        this.isTestModified(event.asyncError, event.testName)
       )
       const isNew = this.isKnownTestsEnabled && !this.knownTestsForThisSuite.includes(testFullName)
 
@@ -2292,7 +2292,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
 
         const efdRetryMetadata = efdRetryMetadataByTest.get(event.test)
         let isModified = efdRetryMetadata?.isModified ||
-          this.isTestModified(event.test.asyncError)
+          this.isTestModified(event.test.asyncError, event.test.name)
         if (concurrentCtx?.isModified || concurrentTestState?.ctx?.isModified) {
           isModified = true
         }
@@ -2683,7 +2683,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           ...ctx.currentStore,
           status,
           deferredFinish,
-          ...this.#getTestSourceLines(event.test.asyncError),
+          ...this.#getTestSourceLines(event.test),
           attemptToFixPassed,
           failedAllTests,
           attemptToFixFailed,
@@ -2792,7 +2792,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
             testSourceFile: this.testSourceFile,
             displayName: this.displayName,
             frameworkVersion: jestVersion,
-            ...this.#getTestSourceLines(event.test.asyncError),
+            ...this.#getTestSourceLines(event.test),
           },
           isDisabled: policy.isDisabled,
         })
@@ -2938,13 +2938,14 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       return super.teardown()
     }
 
-    /** @param {Error | undefined} asyncError */
-    #getTestSourceLines (asyncError) {
+    /** @param {{ asyncError?: Error, name: string }} test */
+    #getTestSourceLines ({ asyncError, name }) {
       const location = getTestLocation(asyncError, this.testSuite)
       if (!location) return
+      const declaration = getTestDeclaration(this.testSuiteAbsolutePath, location.line, location.column, name)
       return {
-        testStartLine: location.line,
-        testEndLine: getTestSourceEnd(this.testSuiteAbsolutePath, location.line, location.column),
+        testStartLine: declaration?.line ?? location.line,
+        testEndLine: declaration?.endLine,
       }
     }
   }

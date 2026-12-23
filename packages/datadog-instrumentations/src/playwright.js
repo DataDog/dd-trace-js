@@ -1265,6 +1265,7 @@ function testBeginHandler (test, browserName, shouldCreateTestSpan) {
       testSourceFileAbsolutePath: location?.file,
       testSourceLine: location?.line,
       testSourceColumn: location?.column,
+      testTitle: test.title,
       browserName,
       isDisabled: test._ddIsDisabled,
     }
@@ -1321,6 +1322,7 @@ function finishTestSuiteIfDone (testSuiteAbsolutePath, projects) {
       testSourceFileAbsolutePath: test.location?.file,
       testSourceLine: test.location?.line,
       testSourceColumn: test.location?.column,
+      testTitle: test.title,
       browserName,
       isNew: test._ddIsNew,
       isAttemptToFix: test._ddIsAttemptToFix,
@@ -2968,6 +2970,7 @@ function processRootSuite (createRootSuiteReturnValue) {
       isModifiedCh.publish({
         filePath: test._requireFile,
         location: test.location,
+        testTitle: test.title,
         modifiedFiles,
         onDone: (isModified) => { test._ddIsModified = isModified },
       })
@@ -3331,6 +3334,7 @@ function instrumentWorkerMainMethods (workerMain) {
       testSourceFileAbsolutePath: location?.file,
       testSourceLine: location?.line,
       testSourceColumn: location?.column,
+      testTitle: test.title,
       browserName,
     }
     testToCtx.set(test, testCtx)
@@ -3562,6 +3566,7 @@ function generateSummaryWrapper (generateSummary) {
           testSourceFileAbsolutePath: location?.file,
           testSourceLine: location?.line,
           testSourceColumn: location?.column,
+          testTitle: test.title,
           browserName,
           isNew,
           isAttemptToFix,

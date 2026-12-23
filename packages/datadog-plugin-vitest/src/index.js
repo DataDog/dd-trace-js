@@ -3,6 +3,7 @@
 const CiPlugin = require('../../dd-trace/src/plugins/ci_plugin')
 const { storage } = require('../../datadog-core')
 const { writeDatadogParentId, writeDatadogTraceId } = require('../../dd-trace/src/carrier')
+const { getTestDeclaration } = require('../../dd-trace/src/ci-visibility/test-source')
 
 const {
   TEST_STATUS,
@@ -10,7 +11,6 @@ const {
   VITEST_POOL,
   addIntelligentTestRunnerSpanTags,
   finishAllTraceSpans,
-  getTestSourceEnd,
   getTestSuitePath,
   getTestSuiteCommonTags,
   getTestLevelsMetadataTags,
@@ -141,6 +141,7 @@ class VitestPlugin extends CiPlugin {
         testExecutionId,
         testStartLine,
         testStartColumn,
+        testTitle,
         startTime,
       } = ctx
 
@@ -148,13 +149,13 @@ class VitestPlugin extends CiPlugin {
       const store = ctx.currentStore || storage('legacy').getStore()
       const testSuiteSpan = store?.testSuiteSpan || this.testSuiteSpan
 
+      const declaration = getTestDeclaration(testSuiteAbsolutePath, testStartLine, testStartColumn, testTitle)
       const extraTags = {
         ...requestErrorTags,
         [TEST_SOURCE_FILE]: testSuite,
-        [TEST_SOURCE_START]: testStartLine || 1,
+        [TEST_SOURCE_START]: declaration?.line || testStartLine || 1,
       }
-      const end = getTestSourceEnd(testSuiteAbsolutePath, testStartLine, testStartColumn)
-      if (end) extraTags[TEST_SOURCE_END] = end
+      if (declaration) extraTags[TEST_SOURCE_END] = declaration.endLine
       if (isRetry) {
         extraTags[TEST_IS_RETRY] = 'true'
         if (isRetryReasonAttemptToFix) {
@@ -368,19 +369,20 @@ class VitestPlugin extends CiPlugin {
       testExecutionId,
       testStartLine,
       testStartColumn,
+      testTitle,
       startTime,
       duration,
     }) => {
       const testSuite = getTestSuitePath(testSuiteAbsolutePath, this.repositoryRoot)
+      const declaration = getTestDeclaration(testSuiteAbsolutePath, testStartLine, testStartColumn, testTitle)
       const extraTags = {
         ...requestErrorTags,
         [TEST_SOURCE_FILE]: testSuite,
-        [TEST_SOURCE_START]: testStartLine || 1,
+        [TEST_SOURCE_START]: declaration?.line || testStartLine || 1,
         [TEST_STATUS]: 'skip',
         [TEST_FINAL_STATUS]: 'skip',
       }
-      const end = getTestSourceEnd(testSuiteAbsolutePath, testStartLine, testStartColumn)
-      if (end) extraTags[TEST_SOURCE_END] = end
+      if (declaration) extraTags[TEST_SOURCE_END] = declaration.endLine
       if (annotations?.mustFail) extraTags[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION] = 'true'
       if (annotations?.noAutoRetry) extraTags[TEST_MANAGEMENT_NO_AUTO_RETRY] = 'true'
       if (isAttemptToFix) extraTags[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX] = 'true'

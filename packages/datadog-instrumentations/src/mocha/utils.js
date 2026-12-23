@@ -1429,6 +1429,7 @@ function getRunTestsWrapper (runTests, config) {
         isModifiedCh.publish({
           modifiedFiles: config.modifiedFiles,
           file: test.file || suite.file,
+          title: test.title,
           testLocation: getDeclarationLocation(test),
           onDone: (isModified) => {
             if (isModified) {

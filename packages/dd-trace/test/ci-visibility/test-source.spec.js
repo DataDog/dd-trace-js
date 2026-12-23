@@ -80,6 +80,96 @@ describe('Test Optimization declaration ranges', () => {
     }
   })
 
+  it('does not index an enclosing suite, a hook, or an arbitrary call as a test', () => {
+    const { getTestSourceEnd } = lookup([
+      'describe("suite", () => {',
+      '  beforeEach(() => {})',
+      '  it("one", () => {',
+      '    check("one")',
+      '  })',
+      '})',
+    ].join('\n'))
+    assert.strictEqual(getTestSourceEnd('spec.js', 1), undefined)
+    assert.strictEqual(getTestSourceEnd('spec.js', 2), undefined)
+    assert.strictEqual(getTestSourceEnd('spec.js', 3), 5)
+    assert.strictEqual(getTestSourceEnd('spec.js', 4), undefined)
+  })
+
+  it('recovers one original declaration shared by multiple suites without re-reading the file', () => {
+    const { getTestDeclaration, getTestSourceEnd, readFileSync } = lookup([
+      ...Array(101).fill(''),
+      '    it("selected", async () => {',
+      ...Array(12).fill('      check()'),
+      '    })',
+      ...Array(86).fill(''),
+      '    describe("mouse use", () => {',
+      '      it("mouse", () => {})',
+      '    })',
+    ].join('\n'))
+    for (const line of [102, 202, 203]) {
+      const original = getTestDeclaration('spec.js', line, 5, 'selected')
+      assert.deepStrictEqual([original.line, original.endLine], [102, 115])
+    }
+    assert.strictEqual(getTestSourceEnd('spec.js', 202), undefined)
+    assert.strictEqual(getTestSourceEnd('spec.js', 203, 7, 'selected'), undefined)
+    assert.strictEqual(getTestDeclaration('spec.js', 203, 7, 'missing'), undefined)
+    sinon.assert.calledOnce(readFileSync)
+  })
+
+  it('requires a matching call site for duplicate, computed, and parameterized titles', () => {
+    const { getTestDeclaration, getTestSourceEnd } = lookup([
+      'it("duplicate", fn)',
+      'it.skip("duplicate", other)',
+      'it(title, fn)',
+      'test.each([1])("row %d", fn)',
+      'const run = test.concurrent.each([1])',
+      'run("named %d", fn)',
+      'forEach([1]).it("case %d", fn)',
+      // eslint-disable-next-line no-template-curly-in-string -- parsed as source, not evaluated here
+      'it(`option ${value}`, fn)',
+    ].join('\n'))
+    assert.strictEqual(getTestDeclaration('spec.js', 99, 1, 'duplicate'), undefined)
+    assert.strictEqual(getTestDeclaration('spec.js', 1, 1, 'computed'), undefined)
+    assert.strictEqual(getTestSourceEnd('spec.js', 1, 1, 'duplicate'), 1)
+    assert.strictEqual(getTestSourceEnd('spec.js', 2, 4, 'duplicate'), 2)
+    assert.strictEqual(getTestSourceEnd('spec.js', 3, 1, 'computed'), 3)
+    assert.strictEqual(getTestSourceEnd('spec.js', 4, 1, 'row 1'), 4)
+    assert.strictEqual(getTestSourceEnd('spec.js', 5), undefined)
+    assert.strictEqual(getTestSourceEnd('spec.js', 6, 1, 'named 1'), 6)
+    assert.strictEqual(getTestSourceEnd('spec.js', 7, 14, 'case 1'), 7)
+    assert.strictEqual(getTestSourceEnd('spec.js', 8, 1, 'option enabled'), 8)
+    assert.strictEqual(getTestSourceEnd('spec.js', 4, 1, 'option enabled'), undefined)
+    assert.strictEqual(getTestSourceEnd('spec.js', 8, 1, 'row 1'), undefined)
+  })
+
+  it('keeps expanded rows eligible when a generated location matches a literal sibling', () => {
+    const { getTestDeclaration, getUnchangedTestTitles, isTestImpacted } = lookup([
+      'test.each([1])("row %d", fn)',
+      'test("row 1", other)',
+      'test("literal", other)',
+    ].join('\n'))
+    assert.strictEqual(getTestDeclaration('spec.js', 99, 1, 'row 1'), undefined)
+    assert.strictEqual(isTestImpacted('spec.js', [1], { line: 2 }, 'row 1'), true)
+    assert.deepStrictEqual(getUnchangedTestTitles('spec.js', [1]), {})
+    assert.deepStrictEqual(getUnchangedTestTitles('spec.js', [2]), { 3: 'literal' })
+  })
+
+  it('does not use an unrelated or ambiguous generated position to exclude an impacted test', () => {
+    const { isTestImpacted } = lookup([
+      'it("unchanged", fn)',
+      'it("changed", fn)',
+      'it("duplicate", fn)',
+      'it("duplicate", other)',
+      'it(title, fn)',
+    ].join('\n'))
+    const lines = [2, 4]
+    assert.strictEqual(isTestImpacted('spec.js', lines, { line: 1 }, 'changed'), true)
+    assert.strictEqual(isTestImpacted('spec.js', lines, { line: 1 }, 'unknown'), true)
+    assert.strictEqual(isTestImpacted('spec.js', lines, { line: 3 }, 'duplicate'), true)
+    assert.strictEqual(isTestImpacted('spec.js', lines, { line: 1 }, 'unchanged'), false)
+    assert.strictEqual(isTestImpacted('spec.js', [5], { line: 1 }, 'unchanged'), true)
+  })
+
   it('indexes the full declaration once, even with a multiline title, a timeout and reused callbacks', () => {
     const { getTestSourceEnd, readFileSync } = lookup([
       'it(',

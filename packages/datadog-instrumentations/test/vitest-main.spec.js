@@ -851,7 +851,7 @@ describe('vitest main instrumentation', () => {
 
       proxyquire('../src/vitest-main', {
         '../../dd-trace/src/ci-visibility/test-source': {
-          getTestImpact: options.getTestImpact,
+          getUnchangedTestTitles: options.getUnchangedTestTitles,
         },
         './helpers/instrument': {
           addHook (target, hook) {
@@ -1174,9 +1174,9 @@ describe('vitest main instrumentation', () => {
       const harness = createVitestMainHarness({
         libraryConfig: { isImpactedTestsEnabled: true },
         modifiedFiles: { 'types.test-d.ts': [4], 'other.ts': [1] },
-        getTestImpact (file, lines) {
+        getUnchangedTestTitles (file, lines) {
           inspected.push([file, lines])
-          return { 3: true, 7: false }
+          return { 7: 'unchanged' }
         },
       })
       class Typechecker {
@@ -1187,6 +1187,7 @@ describe('vitest main instrumentation', () => {
               tasks: [
                 { type: 'test', name: 'changed', location: { line: 3 } },
                 { type: 'test', name: 'unchanged', location: { line: 7 } },
+                { type: 'test', name: 'shifted', location: { line: 7 } },
                 { type: 'test', name: 'unknown declaration', location: { line: 10 } },
                 { type: 'test', name: 'missing location' },
               ],
@@ -1208,6 +1209,7 @@ describe('vitest main instrumentation', () => {
       assert.deepStrictEqual(harness.testStartPayloads.map(({ testName, isModified }) => [testName, isModified]), [
         ['changed', true],
         ['unchanged', false],
+        ['shifted', true],
         ['unknown declaration', true],
         ['missing location', true],
         ['unchanged file', false],

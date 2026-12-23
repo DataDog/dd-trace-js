@@ -747,8 +747,9 @@ export function setup () {
 
   function isEarlyFlakeDetectionTest (task, testSuite, testName) {
     if (!isEarlyFlakeDetectionEnabled || earlyFlakeDetectionRetries <= 0) return false
-    const impact = getFileProperties(task)?.impact
-    return (Boolean(impact) && impact[task.location?.line] !== false) || isNewTest(testSuite, testName)
+    const unchangedTitles = getFileProperties(task)?.unchangedTitles
+    const modified = unchangedTitles && (!task.location || unchangedTitles[task.location.line] !== task.name)
+    return modified || isNewTest(testSuite, testName)
   }
 
   /**

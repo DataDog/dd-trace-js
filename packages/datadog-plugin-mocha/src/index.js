@@ -22,7 +22,7 @@ const {
   SCREENSHOT_UPLOAD_RESULT_UPLOADED,
   setScreenshotUploadTags,
 } = require('../../dd-trace/src/ci-visibility/test-screenshot')
-const { isTestImpacted } = require('../../dd-trace/src/ci-visibility/test-source')
+const { getTestDeclaration, isTestImpacted } = require('../../dd-trace/src/ci-visibility/test-source')
 const { setVideoUploadTags } = require('../../dd-trace/src/ci-visibility/test-video')
 const log = require('../../dd-trace/src/log')
 const {
@@ -39,7 +39,6 @@ const {
   TEST_PARAMETERS,
   finishAllTraceSpans,
   getTestLocation,
-  getTestSourceEnd,
   getTestSuitePath,
   getRelativeCoverageFiles,
   getTestParametersString,
@@ -755,8 +754,8 @@ class MochaPlugin extends CiPlugin {
       return ctx.currentStore
     })
 
-    this.addSub('ci:mocha:test:is-modified', ({ modifiedFiles, file, testLocation, onDone }) => {
-      onDone(this.#isTestImpacted(file, modifiedFiles, testLocation))
+    this.addSub('ci:mocha:test:is-modified', ({ modifiedFiles, file, testLocation, title, onDone }) => {
+      onDone(this.#isTestImpacted(file, modifiedFiles, testLocation, title))
     })
 
     this.addBind('ci:mocha:test:fn', (ctx) => {
@@ -1186,7 +1185,8 @@ class MochaPlugin extends CiPlugin {
     const isModified = this.libraryConfig?.isImpactedTestsEnabled && this.#isTestImpacted(
       testSuiteAbsolutePath,
       this.libraryConfig.modifiedFiles,
-      testLocation
+      testLocation,
+      result.description
     )
     const knownTests = this.libraryConfig?.knownTests?.mocha
     const isNew = this.libraryConfig?.isKnownTestsEnabled && knownTests &&
@@ -1254,10 +1254,11 @@ class MochaPlugin extends CiPlugin {
    * @param {string} file
    * @param {Record<string, number[]> | undefined} modifiedFiles
    * @param {{ line: number, column?: number } | undefined} location
+   * @param {string | undefined} title
    */
-  #isTestImpacted (file, modifiedFiles, location) {
+  #isTestImpacted (file, modifiedFiles, location, title) {
     const testPath = getTestSuitePath(file, this.repositoryRoot || this.sourceRoot)
-    return isTestImpacted(file, modifiedFiles?.[testPath], location)
+    return isTestImpacted(file, modifiedFiles?.[testPath], location, title)
   }
 
   /**
@@ -1991,9 +1992,9 @@ class MochaPlugin extends CiPlugin {
     }
 
     if (testLocation?.line) {
-      extraTags[TEST_SOURCE_START] = testLocation.line
-      const end = getTestSourceEnd(testSuiteAbsolutePath, testLocation.line, testLocation.column)
-      if (end) extraTags[TEST_SOURCE_END] = end
+      const declaration = getTestDeclaration(testSuiteAbsolutePath, testLocation.line, testLocation.column, title)
+      extraTags[TEST_SOURCE_START] = declaration?.line ?? testLocation.line
+      if (declaration) extraTags[TEST_SOURCE_END] = declaration.endLine
     }
 
     if (isParallel) {

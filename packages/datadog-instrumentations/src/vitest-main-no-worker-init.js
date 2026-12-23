@@ -1470,6 +1470,7 @@ function reportFinalTestAttempt (testReport) {
       duration: task.meta?.__ddTestOptAttemptDurations?.[attemptIndex],
       testStartLine: task.location?.line,
       testStartColumn: task.location?.column,
+      testTitle: task.name,
       testExecutionId,
       ...testSuiteStore,
     })
@@ -1561,6 +1562,7 @@ function reportTestAttempt (testReport, attempt) {
       : (Number.isFinite(duration) && duration >= 0 ? Date.now() - duration : undefined),
     testStartLine: task.location?.line,
     testStartColumn: task.location?.column,
+    testTitle: task.name,
     testExecutionId,
   }
   recordTestManagementExecution({

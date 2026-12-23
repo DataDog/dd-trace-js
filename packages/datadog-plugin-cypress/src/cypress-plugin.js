@@ -211,7 +211,7 @@ function setTestSourceLines (span, file, title, details) {
   // Never use generated coordinates to index a different source file.
   if (!line) return
   const sourceFile = direct ? file : resolveOriginalSourceFile(file) || file
-  const end = getTestSourceEnd(sourceFile, line, direct ? testSourceColumn : undefined)
+  const end = getTestSourceEnd(sourceFile, line, direct ? testSourceColumn : undefined, title)
   if (end) span.setTag(TEST_SOURCE_END, end)
 }
 

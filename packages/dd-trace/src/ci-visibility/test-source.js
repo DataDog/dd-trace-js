@@ -10,6 +10,10 @@ const testNames = new Set(['it', 'test', 'specify', 'fit', 'xit', 'xtest', 'xspe
 const modifiers = new Set(['only', 'skip', 'todo', 'concurrent', 'sequential', 'fails', 'failing', 'fixme'])
 const factories = new Set(['each', 'for', 'skipIf', 'runIf'])
 
+/**
+ * @typedef {{ line: number, callLine: number, endLine: number, title?: string, prefix?: string }} Declaration
+ */
+
 function clearTestSourceCache () {
   files.clear()
 }
@@ -22,7 +26,7 @@ function getSource (file) {
       source = indexCalls(file)
     } catch {
       // Virtual files, unsupported syntax and missing optional parsers must not affect the test run.
-      source = { calls: new Map(), declarations: [] }
+      source = { calls: new Map(), declarations: [], byTitle: new Map() }
     }
     files.set(file, source)
   }
@@ -30,30 +34,51 @@ function getSource (file) {
 }
 
 /**
- * Resolve a 1-based declaration position to the inclusive line of its closing parenthesis.
- * A stack frame can point at the method name or opening parenthesis instead of the start of the call.
+ * A transformed stack may land on a different declaration in the original file. Check
+ * the leaf title, not the full suite name, and only relocate using a unique literal.
  * @param {string | undefined} file
  * @param {number | undefined} line
  * @param {number} [column]
+ * @param {string} [title]
+ * @returns {Declaration | undefined}
  */
-function getTestSourceEnd (file, line, column) {
+function getTestDeclaration (file, line, column, title) {
   if (!file || !Number.isInteger(line) || line < 1) return
-
-  const candidates = getSource(file).calls.get(line)
-  if (!candidates) return
-  let end
-  for (const call of candidates) {
-    if (column && (column < call.start || column > call.open)) continue
-    if (end !== undefined && end !== call.end) return
-    end = call.end
+  if (title !== undefined && typeof title !== 'string') return
+  const source = getSource(file)
+  const candidates = source.calls.get(line)
+  let match
+  if (candidates) {
+    for (const { start, open, declaration } of candidates) {
+      if (column && (column < start || column > open)) continue
+      if (title !== undefined && declaration.title !== title) {
+        if (declaration.title !== undefined || source.byTitle.has(title)) continue
+        if (declaration.prefix && !title.startsWith(declaration.prefix)) continue
+      }
+      if (match && match.endLine !== declaration.endLine) return
+      match = declaration
+    }
   }
-  return end
+  if (match) return match
+  if (title && !source.hasComputedTitle) return source.byTitle.get(title)
+}
+
+/**
+ * Callers that already resolved their start line must not pair it with another declaration's end.
+ * @param {string | undefined} file
+ * @param {number | undefined} line
+ * @param {number} [column]
+ * @param {string} [title]
+ */
+function getTestSourceEnd (file, line, column, title) {
+  const declaration = getTestDeclaration(file, line, column, title)
+  if (declaration && (declaration.line === line || declaration.callLine === line)) return declaration.endLine
 }
 
 /**
  * Only narrow a changed file when every changed line belongs to a recognizable test declaration.
- * The map crosses worker/browser boundaries: undefined means unchanged, {} means file-wide impact,
- * and only an explicit false rules a declaration out. Git hunks and declarations are in source order.
+ * Undefined means unchanged, {} means file-wide impact, and only an explicit false rules
+ * a declaration out. Git hunks and declarations are in source order.
  * @param {string} file
  * @param {number[] | undefined} lines
  * @returns {Record<number, boolean> | undefined}
@@ -65,12 +90,14 @@ function getTestImpact (file, lines) {
   if (source.lines !== lines) {
     source.lines = lines
     source.impact = getDeclarationImpact(source.declarations, lines)
+    source.hasChangedDynamicTitle = source.hasComputedTitle && source.declarations.some(declaration =>
+      declaration.title === undefined && source.impact[declaration.line] !== false)
   }
   return source.impact
 }
 
 /**
- * @param {{ line: number, callLine: number, endLine: number }[]} declarations
+ * @param {Declaration[]} declarations
  * @param {number[]} lines
  * @returns {Record<number, boolean>}
  */
@@ -92,16 +119,44 @@ function getDeclarationImpact (declarations, lines) {
  * @param {string} file
  * @param {number[] | undefined} lines
  * @param {{ line: number, column?: number } | undefined} location
+ * @param {string} [title]
  */
-function isTestImpacted (file, lines, location) {
+function isTestImpacted (file, lines, location, title) {
   const impact = getTestImpact(file, lines)
   if (!impact) return false
-  return !location?.line || impact[location.line] !== false
+  if (!location?.line || !file) return true
+  if (title === undefined) return impact[location.line] !== false
+  const declaration = getTestDeclaration(file, location.line, location.column, title)
+  if (!declaration || impact[declaration.line] !== false) return true
+  const source = getSource(file)
+  if (source.hasChangedDynamicTitle) return true
+  return declaration.title !== undefined && source.byTitle.get(title) !== declaration
+}
+
+/**
+ * Only exclude a test if both its position and its name are accounted for. The result
+ * is also sent to Vitest workers, which cannot consult the source index in Browser Mode.
+ * @param {string} file
+ * @param {number[] | undefined} lines
+ * @returns {Record<number, string> | undefined}
+ */
+function getUnchangedTestTitles (file, lines) {
+  const impact = getTestImpact(file, lines)
+  if (!impact) return
+  const unchanged = {}
+  const source = getSource(file)
+  if (source.hasChangedDynamicTitle) return unchanged
+  for (const [title, declaration] of source.byTitle) {
+    if (!declaration || impact[declaration.line] !== false) continue
+    unchanged[declaration.line] = title
+    unchanged[declaration.callLine] = title
+  }
+  return unchanged
 }
 
 /**
  * A changed declaration with a computed title could match any literal title at runtime.
- * Do not use titles to exclude tests in that case, or when a title occurs more than once.
+ * Return a separate map because Cypress also removes duplicates observed at runtime.
  * @param {string} file
  * @param {Record<number, boolean>} impact
  * @returns {Map<string, number | undefined>}
@@ -119,8 +174,7 @@ function getTestDeclarationLines (file, impact) {
 }
 
 /**
- * Never treat enclosing describe(), test.beforeEach(), etc. as a declaration. Unknown APIs
- * can still report source ranges from their stack positions, but cannot exclude sibling tests.
+ * Never treat enclosing describe(), test.beforeEach(), etc. as a declaration.
  * @param {import('estree').CallExpression['callee']} callee
  */
 function isTestDeclaration (callee) {
@@ -188,9 +242,11 @@ function indexCalls (file) {
   const source = readFileSync(file, 'utf8')
   const calls = new Map()
   const declarations = []
+  const byTitle = new Map()
+  let hasComputedTitle = false
   const { query } = require('../../../../vendor/dist/esquery')
   const program = parseSource(file, source)
-  if (!program) return { calls, declarations }
+  if (!program) return { calls, declarations, byTitle }
 
   const starts = [0]
   for (const match of source.matchAll(/\r\n|[\n\r\u2028\u2029]/g)) starts.push(match.index + match[0].length)
@@ -199,41 +255,64 @@ function indexCalls (file) {
    * @param {number} line
    * @param {number} start
    * @param {number} open
-   * @param {number} end
+   * @param {Declaration} declaration
    */
-  function addCall (line, start, open, end) {
+  function addCall (line, start, open, declaration) {
     let candidates = calls.get(line)
     if (!candidates) {
       candidates = []
       calls.set(line, candidates)
     }
     // Traversal is outermost first. Keep test.each(rows)(name, fn), not the rows factory.
-    if (candidates.at(-1)?.start !== start) candidates.push({ start, open, end })
+    if (candidates.at(-1)?.start !== start) candidates.push({ start, open, declaration })
   }
 
-  for (const { start, end, callee, arguments: args } of query(program, 'CallExpression')) {
-    // In it(...).timeout(...), the modifier is a separate call with the same AST start.
+  const rows = new Set()
+  for (const node of query(program, 'VariableDeclarator, CallExpression')) {
+    if (node.type === 'VariableDeclarator') {
+      // Jest and Vitest also allow assigning the result of test.each(...) before calling it.
+      if (node.id.type === 'Identifier' && node.init?.type === 'CallExpression' && isTestDeclaration(node.init)) {
+        rows.add(node.id.name)
+      }
+      continue
+    }
+    const { start, end, callee, arguments: args } = node
+    const mochaEach = callee.object?.type === 'CallExpression' && callee.property.name === 'it'
+    const row = callee.type === 'Identifier' && rows.has(callee.name)
+    if (!mochaEach && !row && !isTestDeclaration(callee)) continue
     const offset = callee.object?.type === 'CallExpression' ? callee.property.start : start
     const line = lineAt(starts, offset)
     const endLine = lineAt(starts, end - 1)
-    addCall(line, offset - starts[line - 1] + 1, callee.end - starts[line - 1] + 1, endLine)
+    const callLine = lineAt(starts, callee.end)
+    const first = args[0]
+    let title
+    if (first?.type === 'Literal' && typeof first.value === 'string') title = first.value
+    if (first?.type === 'TemplateLiteral' && first.expressions.length === 0) title = first.quasis[0].value.cooked
+    // Row titles are expanded by the runner. The stable prefix can rule out a mismatched
+    // position, but the format string is not a unique runtime title.
+    let prefix
+    if (first?.type === 'TemplateLiteral' && first.expressions.length) prefix = first.quasis[0].value.cooked
+    if (title && (mochaEach || row || callee.type === 'CallExpression' || callee.type === 'TaggedTemplateExpression')) {
+      const placeholder = title.search(/[%$]/)
+      if (placeholder !== -1) {
+        prefix = title.slice(0, placeholder)
+        title = undefined
+      }
+    }
+    const declaration = { line, callLine, endLine, title, prefix }
+    declarations.push(declaration)
+    if (title === undefined) hasComputedTitle = true
+    else byTitle.set(title, byTitle.has(title) ? undefined : declaration)
+    addCall(line, offset - starts[line - 1] + 1, callee.end - starts[line - 1] + 1, declaration)
 
     // For a multiline factory or modifier, V8 can point at the final `)(` or `.skip` instead.
-    const callLine = lineAt(starts, callee.end)
-    if (isTestDeclaration(callee)) {
-      const first = args[0]
-      let title
-      if (first?.type === 'Literal' && typeof first.value === 'string') title = first.value
-      if (first?.type === 'TemplateLiteral' && first.expressions.length === 0) title = first.quasis[0].value.cooked
-      declarations.push({ line, callLine, endLine, title })
-    }
     if (callLine !== line) {
       const open = callee.end - starts[callLine - 1] + 1
       const method = callee.property?.start ?? callee.end
-      addCall(callLine, method - starts[callLine - 1] + 1, open, endLine)
+      addCall(callLine, method - starts[callLine - 1] + 1, open, declaration)
     }
   }
-  return { calls, declarations }
+  return { calls, declarations, byTitle, hasComputedTitle }
 }
 
 /**
@@ -253,9 +332,11 @@ function lineAt (starts, offset) {
 
 module.exports = {
   clearTestSourceCache,
+  getTestDeclaration,
   getTestDeclarationLines,
   getTestImpact,
   getTestSourceEnd,
+  getUnchangedTestTitles,
   isTestImpacted,
   removedOnlyTests,
 }

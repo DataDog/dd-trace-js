@@ -6,7 +6,7 @@ const { storage } = require('../../datadog-core')
 const id = require('../../dd-trace/src/id')
 const CiPlugin = require('../../dd-trace/src/plugins/ci_plugin')
 const getConfig = require('../../dd-trace/src/config')
-const { isTestImpacted } = require('../../dd-trace/src/ci-visibility/test-source')
+const { getTestDeclaration, isTestImpacted } = require('../../dd-trace/src/ci-visibility/test-source')
 const {
   SCREENSHOT_UPLOAD_RESULT_ERROR,
   SCREENSHOT_UPLOAD_RESULT_UPLOADED,
@@ -24,7 +24,6 @@ const {
 const {
   assignSessionRequestErrorTags,
   finishAllTraceSpans,
-  getTestSourceEnd,
   getTestSuiteCommonTags,
   getTestSuitePath,
   setRumTestCorrelation,
@@ -125,6 +124,7 @@ class PlaywrightPlugin extends CiPlugin {
     this.addSub('ci:playwright:test:is-modified', ({
       filePath,
       location,
+      testTitle,
       modifiedFiles,
       onDone,
     }) => {
@@ -135,7 +135,7 @@ class PlaywrightPlugin extends CiPlugin {
         if (modifiedFiles?.[suitePath]?.length) return onDone(true)
       }
       const sourcePath = this.#getCachedRelativePath(sourceFile, this.repositoryRoot, false)
-      onDone(isTestImpacted(sourceFile, modifiedFiles?.[sourcePath], location))
+      onDone(isTestImpacted(sourceFile, modifiedFiles?.[sourcePath], location, testTitle))
     })
 
     this.addSub('ci:playwright:session:start', ({
@@ -562,6 +562,7 @@ class PlaywrightPlugin extends CiPlugin {
         testSourceFileAbsolutePath,
         testSourceLine,
         testSourceColumn,
+        testTitle,
         browserName,
         isDisabled,
       } = ctx
@@ -579,7 +580,8 @@ class PlaywrightPlugin extends CiPlugin {
         testSourceLine,
         browserName,
         testSourceFileAbsolutePath,
-        testSourceColumn
+        testSourceColumn,
+        testTitle
       )
 
       span.addTags(ctx.extraTags)
@@ -781,6 +783,7 @@ class PlaywrightPlugin extends CiPlugin {
       testSourceFileAbsolutePath,
       testSourceLine,
       testSourceColumn,
+      testTitle,
       browserName,
       isNew,
       isAttemptToFix,
@@ -801,7 +804,8 @@ class PlaywrightPlugin extends CiPlugin {
         testSourceLine,
         browserName,
         testSourceFileAbsolutePath,
-        testSourceColumn
+        testSourceColumn,
+        testTitle
       )
 
       span.addTags(extraTags)
@@ -982,13 +986,14 @@ class PlaywrightPlugin extends CiPlugin {
     testSourceLine,
     browserName,
     testSourceFileAbsolutePath,
-    testSourceColumn
+    testSourceColumn,
+    testTitle
   ) {
     const testSuiteSpan = this._testSuiteSpansByTestSuiteAbsolutePath.get(testSuiteAbsolutePath)
     const sourcePath = testSourceFileAbsolutePath || testSuiteAbsolutePath
-    const extraTags = { [TEST_SOURCE_START]: testSourceLine }
-    const end = getTestSourceEnd(sourcePath, testSourceLine, testSourceColumn)
-    if (end) extraTags[TEST_SOURCE_END] = end
+    const declaration = getTestDeclaration(sourcePath, testSourceLine, testSourceColumn, testTitle)
+    const extraTags = { [TEST_SOURCE_START]: declaration?.line ?? testSourceLine }
+    if (declaration) extraTags[TEST_SOURCE_END] = declaration.endLine
     if (testSourceFile) {
       extraTags[TEST_SOURCE_FILE] = testSourceFile
     }

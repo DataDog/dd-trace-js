@@ -282,11 +282,11 @@ function isFlakyTestRetriesEnabledForTask (providedContext, task) {
  *     isDisabled?: boolean,
  *     isQuarantined?: boolean
  *   }>,
- *   impact?: Record<number, boolean>
+ *   unchangedTitles?: Record<number, string>
  * }> }} providedContext
  * @param {string} testSuiteAbsolutePath
  * @param {string} testName
- * @param {{ location?: { line: number } }} task
+ * @param {{ name: string, location?: { line: number } }} task
  * @returns {{
  *   testSuite?: string,
  *   isNew: boolean,
@@ -300,12 +300,12 @@ function getVitestTestProperties (providedContext, testSuiteAbsolutePath, testNa
   const testProperties = providedContext.testPropertiesByFilepath?.[testSuiteAbsolutePath]
   const knownTests = testProperties?.knownTests
   const testManagementProperties = testProperties?.testManagementTests?.[testName] || {}
-  const impact = testProperties?.impact
+  const unchangedTitles = testProperties?.unchangedTitles
 
   return {
     testSuite: testProperties?.testSuite,
     isNew: Array.isArray(knownTests) && !knownTests.includes(testName),
-    isModified: Boolean(impact) && impact[task.location?.line] !== false,
+    isModified: Boolean(unchangedTitles) && (!task.location || unchangedTitles[task.location.line] !== task.name),
     isAttemptToFix: testManagementProperties.isAttemptToFix,
     isDisabled: testManagementProperties.isDisabled,
     isQuarantined: testManagementProperties.isQuarantined,

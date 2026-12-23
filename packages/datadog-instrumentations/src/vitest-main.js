@@ -9,7 +9,7 @@ const satisfies = require('../../../vendor/dist/semifies')
 const shimmer = require('../../datadog-shimmer')
 const log = require('../../dd-trace/src/log')
 const { EMPTY_EFD_RETRY_POLICY } = require('../../dd-trace/src/ci-visibility/efd-retry-policy')
-const { getTestImpact } = require('../../dd-trace/src/ci-visibility/test-source')
+const { getUnchangedTestTitles } = require('../../dd-trace/src/ci-visibility/test-source')
 const {
   VITEST_WORKER_TRACE_PAYLOAD_CODE,
   VITEST_WORKER_COVERAGE_PAYLOAD_CODE,
@@ -221,7 +221,7 @@ function getTestFilepaths (ctx, testSpecifications) {
  *   testSuite?: string,
  *   knownTests?: string[],
  *   testManagementTests?: Record<string, VitestTestManagementProperties>,
- *   impact?: Record<number, boolean>
+ *   unchangedTitles?: Record<number, string>
  * }} VitestTestProperties
  */
 
@@ -567,7 +567,7 @@ function getTestPropertiesByFilepath (
       }
       const modifiedLines = modifiedFiles?.[testSuite]
       if (modifiedLines) {
-        testProperties.impact = getTestImpact(realTestFilepath, modifiedLines)
+        testProperties.unchangedTitles = getUnchangedTestTitles(realTestFilepath, modifiedLines)
       }
       testPropertiesByFilepath[realTestFilepath] = testProperties
     }
@@ -1913,6 +1913,7 @@ function reportTypecheckTest (task, testSuiteAbsolutePath, providedContext) {
       testSuiteAbsolutePath,
       testStartLine: task.location?.line,
       testStartColumn: task.location?.column,
+      testTitle: task.name,
       isNew: testProperties.isNew,
       isAttemptToFix,
       isDisabled,
@@ -1927,6 +1928,7 @@ function reportTypecheckTest (task, testSuiteAbsolutePath, providedContext) {
     testSuiteAbsolutePath,
     testStartLine: task.location?.line,
     testStartColumn: task.location?.column,
+    testTitle: task.name,
     isRetry: false,
     isNew: testProperties.isNew,
     hasDynamicName: false,
