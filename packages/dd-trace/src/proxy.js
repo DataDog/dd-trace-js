@@ -14,6 +14,7 @@ const nomenclature = require('./service-naming')
 const PluginManager = require('./plugin_manager')
 const NoopDogStatsDClient = require('./noop/dogstatsd')
 const {
+  IS_AWS_AGENTCORE_RUNTIME,
   IS_AWS_LAMBDA_MICROVM,
   IS_SERVERLESS,
   NODE_BUNDLES_OPENSSL,
@@ -158,6 +159,8 @@ class Tracer extends NoopProxy {
 
       if (IS_AWS_LAMBDA_MICROVM) {
         this.#registerMicroVmRunHook(config)
+      } else if (IS_AWS_AGENTCORE_RUNTIME) {
+        this.#registerAgentCoreRequestHook(config)
       }
 
       // Add config dependent process tags
@@ -337,6 +340,33 @@ class Tracer extends NoopProxy {
    * @param {import('./config/config-base')} config
    */
   #registerMicroVmRunHook (config) {
+    this.#registerIdentityResetHook(config, ({ request }) => {
+      return request.method === 'POST' && request.url === '/aws/lambda-microvms/runtime/v1/run'
+    })
+  }
+
+  /**
+   * AgentCore Runtime V2 restores each session from a memory snapshot taken
+   * after startup. The first request after the restore that is not the /ping
+   * health check starts an invocation, so trigger the one-time identity reset
+   * before it is handled.
+   *
+   * @param {import('./config/config-base')} config
+   */
+  #registerAgentCoreRequestHook (config) {
+    this.#registerIdentityResetHook(config, ({ request }) => {
+      return request.url !== '/ping'
+    })
+  }
+
+  /**
+   * Registers a one-time identity reset for snapshot-restore platforms. The
+   * reset runs before the first request matching isResetRequest.
+   *
+   * @param {import('./config/config-base')} config
+   * @param {(event: { request: { method: string, url: string } }) => boolean} isResetRequest
+   */
+  #registerIdentityResetHook (config, isResetRequest) {
     // Node reseeds its CSPRNG from the kernel on clone resume only when it links the base image's
     // snapsafe libcrypto; a bundled OpenSSL keeps the snapshot's DRBG state, so the refresh below
     // cannot produce distinct IDs. Logged at registration, during the image build, where the
@@ -345,32 +375,32 @@ class Tracer extends NoopProxy {
       log.error(BUNDLED_OPENSSL_WARNING)
     }
 
-    // Load code before the image snapshot; identity and metadata storage stay in /run.
+    // Load code before the image snapshot; identity and metadata storage happen after restore.
     const storeTracerMetadata = require('./tracer_metadata')
     if (config.DD_TRACE_ENABLED) {
       try {
         require('@datadog/libdatadog-extras').maybeLoad('process-discovery')
       } catch {
-        // Native metadata is optional; /run retains its existing availability handling.
+        // Native metadata is optional; the reset path keeps its existing availability handling.
       }
     }
 
     const ch = channel('http.server.request.start')
 
-    const onHttpRequest = ({ request }) => {
-      if (request.method === 'POST' && request.url === '/aws/lambda-microvms/runtime/v1/run') {
-        ch.unsubscribe(onHttpRequest)
-        drainUuidPool()
-        reseed()
-        channel('datadog:identity:update').publish(config)
-        if (this._tracingInitialized) {
-          const metadata = storeTracerMetadata(config)
-          if (metadata === undefined) {
-            log.warn('Could not store tracer configuration for service discovery')
-          }
+    const onHttpRequest = (event) => {
+      if (!isResetRequest(event)) return
+
+      ch.unsubscribe(onHttpRequest)
+      drainUuidPool()
+      reseed()
+      channel('datadog:identity:update').publish(config)
+      if (this._tracingInitialized) {
+        const metadata = storeTracerMetadata(config)
+        if (metadata === undefined) {
+          log.warn('Could not store tracer configuration for service discovery')
         }
-        channel('datadog:identity:refresh').publish(config)
       }
+      channel('datadog:identity:refresh').publish(config)
     }
 
     ch.subscribe(onHttpRequest)

@@ -82,7 +82,8 @@ const TRACKED_NON_PREFIX_ENV_NAMES = new Set([
   // lambda RITM target path (computed once at module load)
   'AWS_REGION',
   'LAMBDA_TASK_ROOT',
-  // MicroVM clone-resume identity reseed hook registration
+  // Snapshot-restore identity reseed hook registration (MicroVM and AgentCore Runtime)
+  'AGENTCORE_RUNTIME_URL',
   'AWS_LAMBDA_MICROVM_IMAGE_ARN',
   // serverless service-name fallbacks (Config singleton)
   'WEBSITE_SITE_NAME',

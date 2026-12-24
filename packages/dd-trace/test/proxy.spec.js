@@ -1855,7 +1855,11 @@ describe('TracerProxy', () => {
       storeConfig = sinon.stub().returns({})
       libdatadogExtras = { '@noCallThru': true, maybeLoad: sinon.stub() }
 
-      buildProxy = (nodeBundlesOpenssl = false, extras = libdatadogExtras) => new (proxyquire('../src/proxy', {
+      buildProxy = (
+        nodeBundlesOpenssl = false,
+        extras = libdatadogExtras,
+        serverless = {}
+      ) => new (proxyquire('../src/proxy', {
         './tracer': DatadogTracer,
         './noop/proxy': NoopProxy,
         './config': Config,
@@ -1871,6 +1875,7 @@ describe('TracerProxy', () => {
           IS_AWS_LAMBDA_MICROVM: true,
           IS_SERVERLESS: true,
           NODE_BUNDLES_OPENSSL: nodeBundlesOpenssl,
+          ...serverless,
         },
         './appsec': appsec,
         './appsec/iast': iast,
@@ -2103,6 +2108,69 @@ describe('TracerProxy', () => {
       subscriber({ request: { method: 'POST', url: '/aws/lambda-microvms/runtime/v1/run' } })
 
       sinon.assert.calledOnceWithExactly(channelMock.unsubscribe, subscriber)
+    })
+
+    describe('AgentCore Runtime identity reset', () => {
+      let agentCoreProxy
+
+      beforeEach(() => {
+        agentCoreProxy = buildProxy(false, libdatadogExtras, {
+          IS_AWS_LAMBDA_MICROVM: false,
+          IS_AWS_AGENTCORE_RUNTIME: true,
+        })
+      })
+
+      it('should register the AgentCore hook when env var is set', () => {
+        agentCoreProxy.init()
+
+        sinon.assert.calledWith(diagnosticsChannelMock.channel, 'http.server.request.start')
+        sinon.assert.calledOnce(channelMock.subscribe)
+      })
+
+      it('should not register a hook when AgentCore is not detected', () => {
+        const otherProxy = buildProxy(false, libdatadogExtras, {
+          IS_AWS_LAMBDA_MICROVM: false,
+          IS_AWS_AGENTCORE_RUNTIME: false,
+        })
+
+        otherProxy.init()
+
+        sinon.assert.notCalled(channelMock.subscribe)
+      })
+
+      it('should ignore /ping health checks before the first non-ping request', () => {
+        agentCoreProxy.init()
+
+        const subscriber = channelMock.subscribe.firstCall.args[0]
+        subscriber({ request: { method: 'GET', url: '/ping' } })
+
+        sinon.assert.notCalled(channelMock.publish)
+        sinon.assert.notCalled(channelMock.unsubscribe)
+        sinon.assert.notCalled(uuidStub)
+        sinon.assert.notCalled(storeConfig)
+      })
+
+      for (const [method, url] of [['POST', '/invocations'], ['POST', '/']]) {
+        it(`should reset identity on the first non-ping request (${method} ${url})`, () => {
+          const before = id().toString()
+          agentCoreProxy.init()
+
+          const subscriber = channelMock.subscribe.firstCall.args[0]
+          subscriber({ request: { method: 'GET', url: '/ping' } })
+
+          channelMock.publish.callsFake(() => {
+            assert.notStrictEqual(id().toString(), before)
+          })
+          subscriber({ request: { method, url } })
+
+          sinon.assert.calledOnceWithExactly(channelMock.unsubscribe, subscriber)
+          sinon.assert.calledTwice(channelMock.publish)
+          sinon.assert.alwaysCalledWithExactly(channelMock.publish, config)
+          sinon.assert.callCount(uuidStub, 128)
+          sinon.assert.calledTwice(randomFillSync)
+          sinon.assert.calledOnceWithExactly(storeConfig, config)
+        })
+      }
     })
   })
 
