@@ -871,10 +871,10 @@ class Config extends ConfigBase {
     // Default OTLP endpoints follow the configured agent host so users who point DD at a custom
     // agent (DD_AGENT_HOST / DD_TRACE_AGENT_URL) also reach OTLP on that host. In agentless mode and
     // on Cloudflare Workers there is no agent to relay through, so OTLP goes straight to the per-site
-    // intake instead.
+    // intake instead. Cloudflare has its own, which computes trace metrics and doesn't expect a host.
     const otlpAgentlessOrigin = (agentlessTracingEnabled || IS_CLOUDFLARE_WORKERS) &&
       !this.OTEL_EXPORTER_OTLP_ENDPOINT
-      ? createSiteUrl(this.agent.DD_SITE, 'otlp')?.origin
+      ? createSiteUrl(this.agent.DD_SITE, IS_CLOUDFLARE_WORKERS ? 'cloudflare.integrations.otlp' : 'otlp')?.origin
       : undefined
     const defaultOtlpBase = otlpAgentlessOrigin ??
       this.OTEL_EXPORTER_OTLP_ENDPOINT?.replace(/\/$/, '') ?? `http://${agentHostname}:4318`
@@ -898,13 +898,9 @@ class Config extends ConfigBase {
     if (!this.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT) {
       setAndTrack(this, 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT', `${defaultOtlpBase}/v1/traces`)
       assignOtlpHeaderApiKey('OTEL_EXPORTER_OTLP_TRACES_HEADERS')
-      if (IS_CLOUDFLARE_WORKERS && otlpAgentlessOrigin) {
-        // The trace metrics an agent would compute. The intake only computes them on request.
-        this.OTEL_EXPORTER_OTLP_TRACES_HEADERS.compute_stats ??= 'true'
-        if (!this.DD_API_KEY && this.DD_TRACE_ENABLED) {
-          // Written like the startup logs, as nothing else tells why there are no traces.
-          warn('DATADOG TRACER DIAGNOSTIC - DD_API_KEY is not set, so Datadog rejects the traces of this Worker.')
-        }
+      if (IS_CLOUDFLARE_WORKERS && otlpAgentlessOrigin && !this.DD_API_KEY && this.DD_TRACE_ENABLED) {
+        // Written like the startup logs, as nothing else tells why there are no traces.
+        warn('DATADOG TRACER DIAGNOSTIC - DD_API_KEY is not set, so Datadog rejects the traces of this Worker.')
       }
     }
     if (this.OTEL_PROFILES_EXPORTER === 'otlp' && !this.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT) {
