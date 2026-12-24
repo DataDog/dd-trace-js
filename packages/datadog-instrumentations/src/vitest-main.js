@@ -9,7 +9,7 @@ const satisfies = require('../../../vendor/dist/semifies')
 const shimmer = require('../../datadog-shimmer')
 const log = require('../../dd-trace/src/log')
 const { EMPTY_EFD_RETRY_POLICY } = require('../../dd-trace/src/ci-visibility/efd-retry-policy')
-const { getUnchangedTestTitles } = require('../../dd-trace/src/ci-visibility/test-source')
+const { clearTestSourceCache, getUnchangedTestTitles } = require('../../dd-trace/src/ci-visibility/test-source')
 const {
   VITEST_WORKER_TRACE_PAYLOAD_CODE,
   VITEST_WORKER_COVERAGE_PAYLOAD_CODE,
@@ -730,6 +730,7 @@ async function runMainProcessSetup (
   let testManagementTests
   let testManagementTestsBySuite
   let modifiedFiles
+  let hasImpactData = false
   const getCurrentTestFilepaths = async () => {
     if (testFilepaths === undefined) {
       testFilepaths = await getTestFilepaths(ctx, testSpecifications)
@@ -909,14 +910,12 @@ async function runMainProcessSetup (
     const currentModifiedFilesResponse = modifiedFilesResponse || await getModifiedFiles()
     if (!currentModifiedFilesResponse || currentModifiedFilesResponse.err) {
       log.error('Could not get modified tests.')
+      // A cached watch setup still needs the selected files to recover on a later diff.
+      if (safeConfig(ctx)?.watch) shouldSendTestProperties = true
     } else {
       modifiedFiles = currentModifiedFilesResponse.modifiedFiles
+      hasImpactData = true
       shouldSendTestProperties = true
-      if (!shouldInstallNoWorkerInit) {
-        setProvidedContext(ctx, {
-          _ddIsImpactedTestsEnabled: isImpactedTestsEnabled,
-        }, 'Could not send modified tests to workers so Impacted Tests will not work.')
-      }
     }
   }
 
@@ -934,6 +933,7 @@ async function runMainProcessSetup (
   function provideTestProperties () {
     if (!shouldInstallNoWorkerInit) {
       setProvidedContext(ctx, {
+        _ddIsImpactedTestsEnabled: hasImpactData,
         _ddTestPropertiesByFilepath: testPropertiesByFilepath,
       }, 'Could not send test properties to workers so some Test Optimization features will not work.')
     }
@@ -942,6 +942,7 @@ async function runMainProcessSetup (
   async function refreshTestImpact () {
     const response = await getModifiedFiles().catch(err => ({ err }))
     const changes = !response?.err && response?.modifiedFiles
+    if (changes) hasImpactData = true
     // Filepath aliases share one entry between the reporter and the setup file.
     for (const properties of new Set(Object.values(testPropertiesByFilepath))) {
       if (changes) {
@@ -957,7 +958,9 @@ async function runMainProcessSetup (
     provideTestProperties()
   }
 
-  if (shouldInstallNoWorkerInit || shouldInstallBrowserReporter || shouldInstallVmReporter) {
+  const refreshImpact = isImpactedTestsEnabled && testPropertiesByFilepath ? refreshTestImpact : undefined
+  const hasReporter = shouldInstallNoWorkerInit || shouldInstallBrowserReporter || shouldInstallVmReporter
+  if (hasReporter) {
     const defaultPool = safeConfig(ctx)?.pool
     const reporterTestSpecifications = shouldInstallNoWorkerInit
       ? testSpecifications
@@ -978,7 +981,7 @@ async function runMainProcessSetup (
       testPropertiesByFilepath: testPropertiesByFilepath || {},
       testSessionConfiguration,
     }, {
-      refreshTestImpact: isImpactedTestsEnabled && testPropertiesByFilepath ? refreshTestImpact : undefined,
+      refreshTestImpact: refreshImpact,
       reserveEarlyFlakeDetectionSuite,
       shouldReportTestModule,
       state: activeNoWorkerInitState,
@@ -987,7 +990,10 @@ async function runMainProcessSetup (
 
   wrapCoverageProvider(ctx)
   wrapSessionFinish(ctx)
-  return shouldInstallNoWorkerInit
+  return {
+    shouldInstallNoWorkerInit,
+    refreshWorkerImpact: !hasReporter && safeConfig(ctx)?.watch ? refreshImpact : undefined,
+  }
 }
 
 function getNoWorkerInitState () {
@@ -1324,6 +1330,25 @@ function hasCachedSpecifications (ctx) {
   return typeof cachedSpecs?.size === 'number' && cachedSpecs.size > 0
 }
 
+/**
+ * Standard workers have no main-process reporter to refresh the diff on watch reruns.
+ * Only refresh a reused setup: a new spec set already requested a fresh scoped diff.
+ * @param {object} ctx
+ * @param {string} frameworkVersion
+ * @param {object[]} testSpecifications
+ * @param {boolean} fromRunFiles
+ */
+async function prepareTestRun (ctx, frameworkVersion, testSpecifications, fromRunFiles) {
+  const previous = mainProcessSetupStates.get(ctx)
+  const rerun = previous && safeConfig(ctx)?.watch
+  if (rerun && !previous.shouldInstallMainReporter) clearTestSourceCache()
+  const setup = await ensureMainProcessSetup(ctx, frameworkVersion, testSpecifications, fromRunFiles)
+  if (rerun && setup?.refreshWorkerImpact && previous === mainProcessSetupStates.get(ctx)) {
+    await setup.refreshWorkerImpact()
+  }
+  return setup?.shouldInstallNoWorkerInit
+}
+
 function getSortWrapper (sort, frameworkVersion) {
   return async function () {
     if (this.ctx.config.shard && this.ctx.state.pathsSet.size > 0 && arguments[0].length === 0) {
@@ -1331,7 +1356,7 @@ function getSortWrapper (sort, frameworkVersion) {
     }
     if (!activeRunFilesContexts.has(this.ctx)) {
       const testSpecifications = arguments[0]
-      await ensureMainProcessSetup(this.ctx, frameworkVersion, testSpecifications)
+      await prepareTestRun(this.ctx, frameworkVersion, testSpecifications, false)
       arguments[0] = applySuiteSkipping(this.ctx, testSpecifications, frameworkVersion)
     }
     return sort.apply(this, arguments)
@@ -1693,7 +1718,7 @@ function wrapVitestRunFiles (Vitest, frameworkVersion) {
       return runFiles.apply(this, arguments)
     }
 
-    const shouldSkipWorkerInit = await ensureMainProcessSetup(this, frameworkVersion, testSpecifications, true)
+    const shouldSkipWorkerInit = await prepareTestRun(this, frameworkVersion, testSpecifications, true)
     const testSpecificationsToRun = applySuiteSkipping(this, testSpecifications, frameworkVersion)
     arguments[0] = testSpecificationsToRun
     markVitestWorkerEnv(this, testSpecificationsToRun, shouldSkipWorkerInit)
