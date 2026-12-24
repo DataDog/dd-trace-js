@@ -45,6 +45,7 @@ const {
   getTypeTasks,
   getTestName,
   getProvidedContext,
+  isFileInRepository,
   realpath,
   isFlakyTestRetriesEnabledForTask,
   getVitestTestProperties,
@@ -173,15 +174,6 @@ function getCoverageFilename (url) {
   }
 
   if (path.isAbsolute(url)) return url
-}
-
-function isFileInRepository (filename, repositoryRoot) {
-  const relativeFilename = path.relative(repositoryRoot, filename)
-  return relativeFilename !== '..' &&
-    !relativeFilename.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(relativeFilename) &&
-    !relativeFilename.startsWith(`node_modules${path.sep}`) &&
-    !relativeFilename.includes(`${path.sep}node_modules${path.sep}`)
 }
 
 function isV8ScriptCovered (scriptCoverage) {

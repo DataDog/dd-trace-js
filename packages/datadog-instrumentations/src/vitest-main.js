@@ -1,5 +1,6 @@
 'use strict'
 
+const fs = require('node:fs')
 const path = require('node:path')
 const { fileURLToPath } = require('node:url')
 const { MessagePort } = require('node:worker_threads')
@@ -433,6 +434,7 @@ function applySuiteSkipping (ctx, testSpecifications, frameworkVersion) {
   resetAppliedSuiteSkippingState()
   const skippableSuiteSet = new Set(skippableSuites.map(testSuite => testSuite.replaceAll('\\', '/')))
   const typecheckTestSuites = getTypecheckTestSuites(testSpecifications)
+  const defaultPool = safeConfig(ctx)?.pool
   const currentSkippedSuites = []
   const testSpecificationsToRun = []
 
@@ -444,7 +446,8 @@ function applySuiteSkipping (ctx, testSpecifications, frameworkVersion) {
     }
 
     const { testSuite, testSuiteAbsolutePath } = testSpecificationSuite
-    const shouldSkip = !typecheckTestSuites.has(testSuite) && skippableSuiteSet.has(testSuite)
+    const shouldSkip = !typecheckTestSuites.has(testSuite) && skippableSuiteSet.has(testSuite) &&
+      !isVmTestSpecificationWithoutCoverage(testSpecification, defaultPool, testSuiteAbsolutePath)
     const isUnskippable = isMarkedAsUnskippable({ path: testSuiteAbsolutePath })
 
     if (isUnskippable) {
@@ -738,8 +741,12 @@ async function runMainProcessSetup (
     mainProcessReporterContexts.add(ctx)
   }
   const isMainProcessReporterActive = mainProcessReporterContexts.has(ctx)
+  // VM pool workers collect per-suite coverage from the injected setup file. Vitest <5.0.0 evaluates that file
+  // once per worker, so later suites would report no coverage and TIA stays disabled there.
+  const isVmReporterOnly = shouldInstallVmReporter && !shouldInstallBrowserReporter &&
+    satisfies(frameworkVersion, '>=5.0.0')
   isTestImpactAnalysisDisabled =
-    disableTestImpactAnalysis || shouldInstallNoWorkerInit || isMainProcessReporterActive
+    disableTestImpactAnalysis || shouldInstallNoWorkerInit || (isMainProcessReporterActive && !isVmReporterOnly)
   testImpactAnalysisDisabledByContext.set(ctx, isTestImpactAnalysisDisabled)
   let repositoryRoot = process.cwd()
   let testSessionConfiguration
@@ -975,6 +982,7 @@ async function runMainProcessSetup (
       testPropertiesByFilepath: testPropertiesByFilepath || {},
       testSessionConfiguration,
     }, {
+      getTestImpactAnalysisSuiteState,
       reserveEarlyFlakeDetectionSuite,
       shouldReportTestModule,
       state: activeNoWorkerInitState,
@@ -984,6 +992,21 @@ async function runMainProcessSetup (
   wrapCoverageProvider(ctx)
   wrapSessionFinish(ctx)
   return shouldInstallNoWorkerInit
+}
+
+/**
+ * Returns the TIA state that the main-process reporter attaches to a test suite.
+ *
+ * @param {string} testSuite
+ */
+function getTestImpactAnalysisSuiteState (testSuite) {
+  return {
+    disableTestImpactAnalysis: isTestImpactAnalysisDisabled,
+    isCodeCoverageEnabled,
+    isForcedToRun: forcedToRunSuites[testSuite] === true,
+    isUnskippable: unskippableSuites[testSuite] === true,
+    itrCorrelationId,
+  }
 }
 
 function getNoWorkerInitState () {
@@ -1507,6 +1530,43 @@ function isVmTestSpecification (testSpecification, defaultPool) {
   }
 
   return noWorkerInit.isVmPool(getTestSpecificationPool(testSpecification) || defaultPool)
+}
+
+const BUILTIN_VITEST_ENVIRONMENTS = new Set(['node', 'jsdom', 'happy-dom', 'edge-runtime'])
+
+/**
+ * Reads a per-file `@vitest-environment` override pragma from a test file, if present.
+ *
+ * @param {string|undefined} filePath
+ */
+function getTestFileEnvironmentOverride (filePath) {
+  if (typeof filePath !== 'string') return
+
+  try {
+    const content = fs.readFileSync(filePath, 'utf8')
+    const match = content.match(/@vitest-environment\s+(\S+)/)
+    return match ? match[1] : undefined
+  } catch {}
+}
+
+/**
+ * Returns whether a VM pool specification cannot report complete coverage, so TIA must not skip it.
+ *
+ * Setup files evaluated in parallel or custom VM environments can execute repository code before the VM worker starts
+ * collecting coverage. Coverage reported with another configuration can still make the suite skippable.
+ *
+ * @param {object} testSpecification
+ * @param {string|undefined} defaultPool
+ * @param {string|undefined} testSuiteAbsolutePath
+ */
+function isVmTestSpecificationWithoutCoverage (testSpecification, defaultPool, testSuiteAbsolutePath) {
+  if (!isVmTestSpecification(testSpecification, defaultPool)) return false
+
+  const config = safeConfig(getTestSpecificationProject(testSpecification))
+  if (config?.sequence?.setupFiles === 'parallel') return true
+
+  const environment = getTestFileEnvironmentOverride(testSuiteAbsolutePath) || config?.environment || 'node'
+  return !BUILTIN_VITEST_ENVIRONMENTS.has(environment)
 }
 
 /**
