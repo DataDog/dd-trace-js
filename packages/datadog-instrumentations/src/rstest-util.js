@@ -576,6 +576,158 @@ function getRstestCommand () {
 }
 
 /**
+ * Finds the matching closing delimiter (`)` or `}`) starting at `openIdx`, respecting nesting.
+ *
+ * @param {string} str
+ * @param {number} openIdx
+ * @param {string} openChar
+ * @param {string} closeChar
+ */
+function findMatchingDelimiter (str, openIdx, openChar, closeChar) {
+  let depth = 0
+  let i = openIdx
+  while (i < str.length) {
+    const ch = str[i]
+    if (ch === '\\') {
+      i += 2
+      continue
+    }
+    if (ch === openChar) depth++
+    else if (ch === closeChar) {
+      depth--
+      if (depth === 0) return i
+    }
+    i++
+  }
+  return -1
+}
+
+/**
+ * Splits a pattern body on top-level separator characters (`|` or `,`), respecting nested groups.
+ *
+ * @param {string} body
+ * @param {string} sep
+ * @returns {string[]}
+ */
+function splitTopLevel (body, sep) {
+  const parts = []
+  let depthParen = 0
+  let depthBrace = 0
+  let inBracket = false
+  let start = 0
+  let i = 0
+  while (i < body.length) {
+    const ch = body[i]
+    if (ch === '\\') {
+      i += 2
+      continue
+    }
+    if (inBracket) {
+      if (ch === ']') inBracket = false
+      i++
+      continue
+    }
+    if (ch === '[') inBracket = true
+    else if (ch === '(') depthParen++
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1)
+    else if (ch === '{') depthBrace++
+    else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1)
+    else if (ch === sep && depthParen === 0 && depthBrace === 0) {
+      parts.push(body.slice(start, i))
+      start = i + 1
+    }
+    i++
+  }
+  parts.push(body.slice(start))
+  return parts
+}
+
+/**
+ * Compiles a glob sub-expression into a regex source string (without `^`/`$`).
+ * Supports `**`, `*`, `?`, `{a,b}`, `[abc]` / `[!abc]`, and extglobs `?(...)`, `+(...)`, `*(...)`, `@(...)`.
+ *
+ * @param {string} expr
+ */
+function compileGlobSegment (expr) {
+  let out = ''
+  let i = 0
+  while (i < expr.length) {
+    const ch = expr[i]
+    if ((ch === '?' || ch === '+' || ch === '*' || ch === '@') && expr[i + 1] === '(') {
+      const closeIdx = findMatchingDelimiter(expr, i + 1, '(', ')')
+      if (closeIdx !== -1) {
+        const inner = expr.slice(i + 2, closeIdx)
+        const alts = splitTopLevel(inner, '|').map(compileGlobSegment)
+        const quantifier = ch === '@' ? '' : ch
+        out += `(?:${alts.join('|')})${quantifier}`
+        i = closeIdx + 1
+        continue
+      }
+    }
+    if (ch === '*') {
+      if (expr[i + 1] === '*') {
+        if (expr[i + 2] === '/') {
+          out += '(?:.*/)?'
+          i += 3
+        } else {
+          out += '.*'
+          i += 2
+        }
+      } else {
+        out += '[^/]*'
+        i++
+      }
+    } else if (ch === '?') {
+      out += '[^/]'
+      i++
+    } else if (ch === '[') {
+      const closeIdx = expr.indexOf(']', i + 1)
+      if (closeIdx === -1) {
+        out += String.raw`\[`
+        i++
+      } else {
+        let body = expr.slice(i + 1, closeIdx)
+        if (body.startsWith('!') || body.startsWith('^')) {
+          body = `^${body.slice(1)}`
+        }
+        out += `[${body}]`
+        i = closeIdx + 1
+      }
+    } else if (ch === '{') {
+      const closeIdx = findMatchingDelimiter(expr, i, '{', '}')
+      if (closeIdx === -1) {
+        out += String.raw`\{`
+        i++
+      } else {
+        const inner = expr.slice(i + 1, closeIdx)
+        const alts = splitTopLevel(inner, ',').map(compileGlobSegment)
+        out += `(?:${alts.join('|')})`
+        i = closeIdx + 1
+      }
+    } else if (/[.+^$()|[\]\\]/.test(ch)) {
+      out += `\\${ch}`
+      i++
+    } else {
+      out += ch
+      i++
+    }
+  }
+  return out
+}
+
+/**
+ * Converts a glob pattern (including Rstest's default extglob/character-class include patterns
+ * such as `**\/*.{test,spec}.?(c|m)[jt]s?(x)`) into a `RegExp`.
+ *
+ * @param {string} pattern
+ * @returns {RegExp}
+ */
+function globPatternToRegExp (pattern) {
+  const normalized = normalizeFilePath(pattern).replace(/^\.\//, '')
+  return new RegExp(`^${compileGlobSegment(normalized)}$`)
+}
+
+/**
  * Checks whether debug logging is enabled via Datadog configuration.
  */
 function isDebugEnabled () {
@@ -590,6 +742,7 @@ module.exports = {
   createSourceMapCoverageResolver,
   getRstestCommand,
   getRstestTestName,
+  globPatternToRegExp,
   isDebugEnabled,
   isRepositorySourceFile,
   itrSkippedSuitesCh,

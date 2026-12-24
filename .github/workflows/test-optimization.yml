@@ -728,7 +728,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [oldest, latest]
+        # @rstest/core declares engines.node: "^20.19.0 || >=22.12.0", so skip Node 18 (oldest).
+        version: [maintenance, latest]
         spec:
           - rstest.core
         rstest-version: [latest]

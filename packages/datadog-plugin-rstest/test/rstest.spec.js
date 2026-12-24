@@ -7,6 +7,7 @@ const { pathToFileURL } = require('node:url')
 const {
   createSourceMapCoverageResolver,
   getRstestTestName,
+  globPatternToRegExp,
   isRepositorySourceFile,
   mapRstestStatus,
   normalizeRstestError,
@@ -120,6 +121,19 @@ describe('datadog-plugin-rstest utilities', () => {
       assert.strictEqual(isRepositorySourceFile('/repo/.rstest-temp/a.mjs', repoRoot, excluded), false)
       assert.strictEqual(isRepositorySourceFile('/repo/ci/rstest-setup.mjs', repoRoot, excluded), false)
       assert.strictEqual(isRepositorySourceFile('/outside/a.ts', repoRoot, excluded), false)
+    })
+  })
+
+  describe('globPatternToRegExp', () => {
+    it('matches Rstest default include glob across js/ts/mjs/cjs/tsx/jsx test files', () => {
+      const re = globPatternToRegExp('**/*.{test,spec}.?(c|m)[jt]s?(x)')
+      assert.strictEqual(re.test('foo.test.js'), true)
+      assert.strictEqual(re.test('src/bar.spec.mjs'), true)
+      assert.strictEqual(re.test('packages/ui/Button.test.tsx'), true)
+      assert.strictEqual(re.test('lib/util.spec.cts'), true)
+      assert.strictEqual(re.test('lib/util.test.jsx'), true)
+      assert.strictEqual(re.test('src/helper.js'), false)
+      assert.strictEqual(re.test('src/test.txt'), false)
     })
   })
 })

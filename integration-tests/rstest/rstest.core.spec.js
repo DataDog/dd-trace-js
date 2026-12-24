@@ -996,9 +996,11 @@ test('new test in faulty session', () => { expect(true).toBe(true) })
       assert.strictEqual(exitCode, 0, testOutput)
 
       const events = payloads.flatMap(({ payload }) => payload.events)
-      const { testSession } = assertCompleteSession(events, testOutput)
+      const { testSession, tests } = assertCompleteSession(events, testOutput)
       assert.strictEqual(testSession.meta[TEST_EARLY_FLAKE_ENABLED], 'true', testOutput)
       assert.strictEqual(testSession.meta[TEST_EARLY_FLAKE_ABORT_REASON], 'faulty', testOutput)
+      const newTests = tests.filter(t => t.meta[TEST_NAME] === 'new test in faulty session')
+      assert.strictEqual(newTests.length, 1, `expected faulty session to suppress EFD retries:\n${testOutput}`)
     })
 
     it('preserves user @rstest/coverage-v8 lines_pct while still exporting TIA coverage', async () => {
@@ -1060,6 +1062,246 @@ test('triples number', () => {
         files.some(f => f.endsWith('rstest-fixtures/both-helper.mjs')),
         `expected both-helper.mjs in TIA coverage, got: ${JSON.stringify(files)}`
       )
+    })
+
+    it('preserves afterEach hook failures when the test body passes', async () => {
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/after-each-fail.test.mjs'],
+}\n`,
+        'after-each-fail.test.mjs': `import { afterEach, expect, test } from '@rstest/core'
+afterEach(() => {
+  throw new Error('afterEach boom')
+})
+test('body passes but afterEach throws', () => {
+  expect(1 + 1).toBe(2)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.notStrictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { testSession, testSuites, tests } = assertCompleteSession(events, testOutput)
+      assert.strictEqual(testSession.meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(testSuites[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(tests.length, 1, testOutput)
+      assert.strictEqual(tests[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.match(tests[0].meta['error.message'] || '', /afterEach boom/, testOutput)
+    })
+
+    it('reports separate suites when two projects run the same test file', async () => {
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  projects: [
+    { name: 'proj-one', include: ['rstest-fixtures/shared-file.test.mjs'] },
+    { name: 'proj-two', include: ['rstest-fixtures/shared-file.test.mjs'] },
+  ],
+}\n`,
+        'shared-file.test.mjs': `import { expect, test } from '@rstest/core'
+test('runs in both projects', () => {
+  expect(true).toBe(true)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { testSuites, tests } = assertCompleteSession(events, testOutput)
+      assert.strictEqual(testSuites.length, 2, testOutput)
+      assert.strictEqual(tests.length, 2, testOutput)
+    })
+
+    it('includes module-initialization constants in TIA coverage', async () => {
+      const suiteRel = 'rstest-fixtures/module-init.test.mjs'
+      receiver.setSettings({
+        itr_enabled: true,
+        code_coverage: true,
+        tests_skipping: false,
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/module-init.test.mjs'],
+}\n`,
+        'constants.mjs': `export const ANSWER = 42
+`,
+        'module-init.test.mjs': `import { expect, test } from '@rstest/core'
+import { ANSWER } from './constants.mjs'
+test('reads imported constant without calling helper functions', () => {
+  expect(ANSWER).toBe(42)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest(
+        'run --config rstest-fixtures/rstest.config.mjs',
+        {},
+        ({ url }) => url.endsWith('/api/v2/citestcycle') || url.endsWith('/api/v2/citestcov')
+      )
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const cycleEvents = payloads
+        .filter(({ url }) => url.endsWith('/api/v2/citestcycle'))
+        .flatMap(({ payload }) => payload.events)
+      const covEvents = payloads
+        .filter(({ url }) => url.endsWith('/api/v2/citestcov'))
+        .flatMap(({ payload }) => payload)
+        .flatMap(({ content }) => content.coverages || [])
+
+      const { testSuites } = assertCompleteSession(cycleEvents, testOutput)
+      const suite = testSuites.find(s => s.meta[TEST_SUITE] === suiteRel)
+      assert.ok(suite, testOutput)
+      const suiteCov = covEvents.find(c => Number(c.test_suite_id) === Number(suite.test_suite_id))
+      assert.ok(suiteCov, testOutput)
+      const files = suiteCov.files.map(f => f.filename)
+      assert.ok(
+        files.some(f => f.endsWith('rstest-fixtures/constants.mjs')),
+        `expected constants.mjs in TIA coverage, got: ${JSON.stringify(files)}`
+      )
+    })
+
+    it('preserves test.fails polarity in EFD and dynamic ATR budget short-circuits', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        known_tests_enabled: true,
+        flaky_test_retries_enabled: true,
+        early_flake_detection: {
+          enabled: true,
+          slow_test_retries: { '5s': 2, '10s': 1, '30s': 0, '5m': 0 },
+          faulty_session_threshold: 100,
+        },
+      })
+      receiver.setKnownTests({
+        rstest: {
+          'rstest-fixtures/fails-polarity.test.mjs': ['known test.fails unexpectedly passing'],
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/fails-polarity.test.mjs'],
+}\n`,
+        'fails-polarity.test.mjs': `import { expect, test } from '@rstest/core'
+test.fails('new test.fails passing with EFD short-circuit', async () => {
+  await new Promise(resolve => setTimeout(resolve, 10))
+  expect(1).toBe(2)
+})
+test.fails('known test.fails unexpectedly passing', async () => {
+  await new Promise(resolve => setTimeout(resolve, 10))
+  expect(1).toBe(1)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest(
+        'run --config rstest-fixtures/rstest.config.mjs',
+        {
+          DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+          DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,1,1,1,1',
+        }
+      )
+      assert.notStrictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const efdFailsRuns = tests.filter(t => t.meta[TEST_NAME] === 'new test.fails passing with EFD short-circuit')
+      assert.strictEqual(efdFailsRuns.length, 3, testOutput)
+      assert.ok(efdFailsRuns.every(t => t.meta[TEST_STATUS] === 'pass'), testOutput)
+
+      const atrFailsRuns = tests.filter(t => t.meta[TEST_NAME] === 'known test.fails unexpectedly passing')
+      assert.strictEqual(atrFailsRuns.length, 2, testOutput)
+      assert.ok(atrFailsRuns.every(t => t.meta[TEST_STATUS] === 'fail'), testOutput)
+    })
+
+    it('populates test declaration lines, chained modifiers, async describe, and test.each TM', async () => {
+      const suiteRel = 'rstest-fixtures/advanced-api.test.mjs'
+      receiver.setSettings({
+        itr_enabled: false,
+        test_management: { enabled: true, attempt_to_fix_retries: 2 },
+      })
+      receiver.setTestManagementTests({
+        rstest: {
+          suites: {
+            [suiteRel]: {
+              tests: {
+                'async suite disabled after await': {
+                  properties: { disabled: true },
+                },
+                'param case 2': {
+                  properties: { disabled: true },
+                },
+              },
+            },
+          },
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/advanced-api.test.mjs'],
+}\n`,
+        'advanced-api.test.mjs': `import { describe, expect, rstest, test } from '@rstest/core'
+import { noAutoRetry } from 'dd-trace/ci/test-annotations'
+
+// Padding comment lines so the first test declaration is well below line 1.
+// Line 5
+// Line 6
+test('declared below line one', () => {
+  expect(true).toBe(true)
+})
+
+test.concurrent.skipIf(false)('chained concurrent skipIf runs', () => {
+  expect(2 + 2).toBe(4)
+})
+
+const myTest = test.extend({
+  greeting: async ({}, use) => { await use('hello') },
+})
+myTest('annotated fixture keeps signature', noAutoRetry(({ greeting }) => {
+  expect(greeting).toBe('hello')
+}))
+
+test('fake timers do not corrupt attempt duration', () => {
+  rstest.useFakeTimers()
+  rstest.advanceTimersByTime(600_000)
+  rstest.useRealTimers()
+  expect(true).toBe(true)
+})
+
+describe('async suite', async () => {
+  await Promise.resolve()
+  test('disabled after await', () => {
+    throw new Error('should have been disabled by Test Management')
+  })
+})
+
+test.each([1, 2])('param case %d', (n) => {
+  if (n === 2) throw new Error('disabled parameterized case should not run')
+  expect(n).toBe(1)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const byName = new Map(tests.map(t => [t.meta[TEST_NAME], t]))
+
+      const lineTest = byName.get('declared below line one')
+      assert.ok(lineTest, testOutput)
+      const startLine = Number(lineTest.metrics?.[TEST_SOURCE_START] ?? lineTest.meta?.[TEST_SOURCE_START])
+      assert.ok(startLine >= 7, `expected declaration line >= 7, got ${startLine}:\n${testOutput}`)
+      assert.strictEqual(byName.get('chained concurrent skipIf runs')?.meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(byName.get('annotated fixture keeps signature')?.meta[TEST_STATUS], 'pass', testOutput)
+      const fakeTimerTest = byName.get('fake timers do not corrupt attempt duration')
+      assert.strictEqual(fakeTimerTest?.meta[TEST_STATUS], 'pass', testOutput)
+      assert.ok((fakeTimerTest?.duration ?? 0) < 60_000_000_000, testOutput)
+      assert.strictEqual(byName.get('async suite disabled after await')?.meta[TEST_STATUS], 'skip', testOutput)
+      assert.strictEqual(byName.get('param case 1')?.meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(byName.get('param case 2')?.meta[TEST_STATUS], 'skip', testOutput)
     })
   })
 })

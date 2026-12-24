@@ -1,5 +1,6 @@
 'use strict'
 
+const { createHash } = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -22,6 +23,7 @@ const {
   createSourceMapCoverageResolver,
   getRstestCommand,
   getRstestTestName,
+  globPatternToRegExp,
   itrSkippedSuitesCh,
   knownTestsCh,
   libraryConfigCh,
@@ -125,58 +127,6 @@ function isNegatedPattern (pattern) {
 }
 
 /**
- * Converts a simple glob pattern (supporting `**`, `*`, `?`, `{a,b}`) into a `RegExp`.
- *
- * @param {string} pattern
- * @returns {RegExp}
- */
-function globPatternToRegExp (pattern) {
-  const normalized = normalizeFilePath(pattern).replace(/^\.\//, '')
-  let regexStr = '^'
-  let i = 0
-  while (i < normalized.length) {
-    const ch = normalized[i]
-    if (ch === '*') {
-      if (normalized[i + 1] === '*') {
-        if (normalized[i + 2] === '/') {
-          regexStr += '(?:.*/)?'
-          i += 3
-        } else {
-          regexStr += '.*'
-          i += 2
-        }
-      } else {
-        regexStr += '[^/]*'
-        i++
-      }
-    } else if (ch === '?') {
-      regexStr += '[^/]'
-      i++
-    } else if (ch === '{') {
-      const closeIdx = normalized.indexOf('}', i + 1)
-      if (closeIdx === -1) {
-        regexStr += String.raw`\{`
-        i++
-      } else {
-        const alts = normalized.slice(i + 1, closeIdx).split(',').map(
-          alt => alt.replaceAll(/[.+^$()|[\]\\]/g, String.raw`\$&`)
-        )
-        regexStr += `(?:${alts.join('|')})`
-        i = closeIdx + 1
-      }
-    } else if (/[.+^$()|[\]\\]/.test(ch)) {
-      regexStr += `\\${ch}`
-      i++
-    } else {
-      regexStr += ch
-      i++
-    }
-  }
-  regexStr += '$'
-  return new RegExp(regexStr)
-}
-
-/**
  * Recursively walks `rootDir`, collecting POSIX-relative file paths while skipping
  * excluded directories such as `node_modules` and `.git`.
  *
@@ -234,6 +184,10 @@ function discoverProjectTestFiles (project, rootPath, fileFilters) {
   const positiveIncludes = includePatterns.filter(p => typeof p === 'string' && !isNegatedPattern(p))
   if (!positiveIncludes.length) return []
 
+  const negatedIncludes = includePatterns
+    .filter(p => typeof p === 'string' && isNegatedPattern(p))
+    .map(p => globPatternToRegExp(p.slice(1)))
+
   const includeRegexes = positiveIncludes.map(globPatternToRegExp)
   const excludeRegexes = excludePatterns
     .filter(p => typeof p === 'string' && !isNegatedPattern(p))
@@ -241,7 +195,7 @@ function discoverProjectTestFiles (project, rootPath, fileFilters) {
 
   const files = new Set()
   for (const rel of walkProjectFiles(projectRoot, excludeRegexes)) {
-    if (includeRegexes.some(re => re.test(rel))) {
+    if (includeRegexes.some(re => re.test(rel)) && !negatedIncludes.some(re => re.test(rel))) {
       files.add(path.resolve(projectRoot, rel))
     }
   }
@@ -386,7 +340,14 @@ function getBrowserContextForProject (project) {
  * Computes the `test.final_status` for an attempt in a multi-attempt sequence.
  *
  * @param {Array<{ status: string }>} attempts
- * @param {{ isQuarantined?: boolean, isDisabled?: boolean, isAttemptToFix?: boolean, mustFail?: boolean }} props
+ * @param {{
+ *   mode?: string,
+ *   runnerFailed?: boolean,
+ *   isQuarantined?: boolean,
+ *   isDisabled?: boolean,
+ *   isAttemptToFix?: boolean,
+ *   mustFail?: boolean,
+ * }} props
  */
 function computeFinalStatus (attempts, props) {
   if (props.isDisabled && !props.isAttemptToFix && !props.mustFail) {
@@ -401,13 +362,15 @@ function computeFinalStatus (attempts, props) {
   if (props.isAttemptToFix) {
     return allPassed ? 'pass' : 'fail'
   }
-  if (anyPassed) {
+  if (props.mode === 'efd' || props.mode === 'atr') {
+    if (anyPassed) return 'pass'
+  } else if (lastStatus === 'pass' && !props.runnerFailed) {
     return 'pass'
   }
-  if (props.isQuarantined && !props.mustFail && lastStatus === 'fail') {
+  if (props.isQuarantined && !props.mustFail && (lastStatus === 'fail' || props.runnerFailed)) {
     return 'skip'
   }
-  return lastStatus
+  return props.runnerFailed ? 'fail' : lastStatus
 }
 
 /**
@@ -466,14 +429,16 @@ function normalizeModifiedFilesMap (modifiedFiles, repositoryRoot) {
   if (Array.isArray(modifiedFiles)) {
     for (const file of modifiedFiles) {
       if (typeof file === 'string' && file) {
-        result[getTestSuitePath(file, repositoryRoot)] = true
+        const resolved = path.isAbsolute(file) ? file : path.resolve(repositoryRoot, file)
+        result[getTestSuitePath(resolved, repositoryRoot)] = true
       }
     }
     return result
   }
   if (typeof modifiedFiles === 'object') {
     for (const file of Object.keys(modifiedFiles)) {
-      result[getTestSuitePath(file, repositoryRoot)] = true
+      const resolved = path.isAbsolute(file) ? file : path.resolve(repositoryRoot, file)
+      result[getTestSuitePath(resolved, repositoryRoot)] = true
     }
   }
   return result
@@ -502,8 +467,8 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
   const testSuiteAbsolutePath = result.testPath
   const suitePath = getTestSuitePath(testSuiteAbsolutePath, repositoryRoot)
   const testName = getRstestTestName(result.name, result.parentNames)
-  const testStartLine = result.location?.line || 1
   const taskMeta = result.meta || {}
+  const testStartLine = result.location?.line || taskMeta.__ddTestOptStartLine || 1
   const optMeta = taskMeta.__ddTestOptMeta || {}
   const recordedAttempts = Array.isArray(taskMeta.__ddTestOptAttempts)
     ? taskMeta.__ddTestOptAttempts
@@ -535,8 +500,9 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
     })
   }
 
-  // Disabled test skipped by Test Management.
-  if (isDisabled && !isAttemptToFix && !mustFail) {
+  // Disabled test skipped by Test Management (only when worker actually disabled it or runner skipped it).
+  const workerDisabled = Boolean(taskMeta.__ddTestOptDisabled || optMeta.isDisabled)
+  if (isDisabled && !isAttemptToFix && !mustFail && (workerDisabled || result.status === 'skip')) {
     const now = Date.now()
     const startCtx = {
       testName,
@@ -569,17 +535,41 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
 
   // Multi-attempt path when setup file recorded individual attempts.
   if (recordedAttempts && recordedAttempts.length > 0) {
-    const finalStatus = computeFinalStatus(recordedAttempts, {
+    // Reconcile with runner-level result so failures outside the wrapped test callback
+    // (such as afterEach hook throws or runner assertion count failures) are never lost.
+    const runnerFailed = result.status === 'fail' || (Array.isArray(result.errors) && result.errors.length > 0)
+    const lastRecorded = recordedAttempts.at(-1)
+    let reconciledAttempts = recordedAttempts
+    let runnerReconciledFailure = false
+    if (runnerFailed && lastRecorded && lastRecorded.status !== 'fail') {
+      runnerReconciledFailure = true
+      reconciledAttempts = [
+        ...recordedAttempts.slice(0, -1),
+        {
+          ...lastRecorded,
+          status: 'fail',
+          error: result.errors?.[0] || lastRecorded.error || new Error('Test failed'),
+        },
+      ]
+    }
+
+    const finalStatus = computeFinalStatus(reconciledAttempts, {
+      mode: optMeta.mode || 'normal',
+      runnerFailed,
       isQuarantined,
-      isDisabled,
+      isDisabled: workerDisabled,
       isAttemptToFix,
       mustFail,
     })
-    const allFailed = recordedAttempts.every(a => a.status === 'fail')
-    const hasRetries = recordedAttempts.length > 1
-    const atfPassed = isAttemptToFix
-      ? Boolean(taskMeta.__ddTestOptAtfPassed ?? recordedAttempts.every(a => a.status === 'pass'))
-      : undefined
+    const allFailed = reconciledAttempts.every(a => a.status === 'fail')
+    const hasRetries = reconciledAttempts.length > 1
+    let atfPassed
+    if (isAttemptToFix) {
+      const rawAtfPassed = runnerReconciledFailure
+        ? reconciledAttempts.every(a => a.status === 'pass')
+        : (taskMeta.__ddTestOptAtfPassed ?? reconciledAttempts.every(a => a.status === 'pass'))
+      atfPassed = Boolean(rawAtfPassed)
+    }
 
     if (isAttemptToFix) {
       recordAttemptToFixExecution(suitePath, testName, atfPassed)
@@ -587,13 +577,13 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
         testName,
         testSuite: suitePath,
         passed: atfPassed,
-        retries: recordedAttempts.length - 1,
+        retries: reconciledAttempts.length - 1,
       })
     }
 
-    for (let i = 0; i < recordedAttempts.length; i++) {
-      const attempt = recordedAttempts[i]
-      const isLast = i === recordedAttempts.length - 1
+    for (let i = 0; i < reconciledAttempts.length; i++) {
+      const attempt = reconciledAttempts[i]
+      const isLast = i === reconciledAttempts.length - 1
       const isRetry = i > 0
       const startCtx = {
         testName,
@@ -707,10 +697,14 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
   return { status: finalStatus, failedNonQuarantined: finalStatus === 'fail' }
 }
 
+function getFileKey (projectName, testPath) {
+  return `${projectName || ''}\0${testPath}`
+}
+
 /**
- * Creates the Rstest `Reporter` that reports test suites and test cases from the main process.
+ * Creates the main-process Datadog reporter attached to an Rstest run.
  *
- * @param {object} context - Rstest `InternalContext`
+ * @param {object} context
  * @param {object} runState
  */
 function createDatadogRstestReporter (context, runState) {
@@ -727,19 +721,21 @@ function createDatadogRstestReporter (context, runState) {
   return {
     onTestFileStart (test) {
       if (test?.testPath) {
-        fileStartTimes.set(test.testPath, Date.now())
+        fileStartTimes.set(getFileKey(test.project, test.testPath), Date.now())
       }
     },
 
     onTestFileResult (fileResult) {
       if (!fileResult?.testPath) return
       const testSuiteAbsolutePath = fileResult.testPath
-      if (runState.reportedFiles.has(testSuiteAbsolutePath)) return
-      runState.reportedFiles.add(testSuiteAbsolutePath)
+      const fileKey = getFileKey(fileResult.project, testSuiteAbsolutePath)
+      if (runState.reportedFiles.has(fileKey)) return
+      runState.reportedFiles.add(fileKey)
+      runState.reportedSuitePaths.add(testSuiteAbsolutePath)
 
       const project = projectsByName.get(fileResult.project) || context.projects?.[0]
       const browserCtx = getBrowserContextForProject(project)
-      const fileStartTime = fileStartTimes.get(testSuiteAbsolutePath)
+      const fileStartTime = fileStartTimes.get(fileKey)
       const fileDuration = typeof fileResult.duration === 'number' && fileResult.duration >= 0
         ? fileResult.duration
         : 0
@@ -811,9 +807,13 @@ function createDatadogRstestReporter (context, runState) {
         let coverageFiles
         if (runState.isCodeCoverageEnabled && !browserCtx.isBrowserMode) {
           const rawV8 = fileResult.meta?.__ddTestOptV8Coverage
-          coverageFiles = Array.isArray(rawV8)
-            ? runState.coverageResolver.resolveCoverageEntries(rawV8)
-            : runState.coverageResolver.getStaticEntryFiles(testSuiteAbsolutePath)
+          const mergedFiles = new Set(runState.coverageResolver.getStaticEntryFiles(testSuiteAbsolutePath))
+          if (Array.isArray(rawV8)) {
+            for (const file of runState.coverageResolver.resolveCoverageEntries(rawV8)) {
+              mergedFiles.add(file)
+            }
+          }
+          coverageFiles = [...mergedFiles]
         }
 
         testSuiteFinishCh.publish({
@@ -831,7 +831,64 @@ function createDatadogRstestReporter (context, runState) {
 }
 
 /**
+ * Matches Rstest's deterministic SHA-1 sharding algorithm (`utils/shard.ts`).
+ *
+ * @template {{ testPath: string }} T
+ * @param {T[]} files
+ * @param {{ count: number, index: number }} shard
+ * @param {string} rootPath
+ * @returns {T[]}
+ */
+function getShardedEntries (files, shard, rootPath) {
+  const { count, index } = shard
+  if (!count || count <= 1) return files
+  const size = Math.floor(files.length / count)
+  const remainder = files.length % count
+  const start = (index - 1) * size + Math.min(index - 1, remainder)
+  const end = start + size + (index <= remainder ? 1 : 0)
+
+  return files
+    .map(file => ({
+      file,
+      hash: createHash('sha1')
+        .update(normalizeFilePath(path.relative(rootPath, file.testPath)))
+        .digest('hex'),
+    }))
+    .sort((a, b) => a.hash.localeCompare(b.hash))
+    .slice(start, end)
+    .map(({ file }) => file)
+}
+
+/**
+ * Checks whether the run uses Rstest's blob reporter (which relies on shard metadata).
+ *
+ * @param {object} context
+ */
+function hasBlobReporter (context) {
+  const reporters = context.normalizedConfig?.reporters
+  if (!Array.isArray(reporters)) return false
+  return reporters.some(r => r === 'blob' || (Array.isArray(r) && r[0] === 'blob'))
+}
+
+/**
+ * Appends a file path (both project-relative and absolute) to a project's exclude patterns.
+ *
+ * @param {object} project
+ * @param {string} rootPath
+ * @param {string} absPath
+ */
+function excludeFileFromProject (project, rootPath, absPath) {
+  const excludePatterns = project.normalizedConfig?.exclude?.patterns
+  if (!Array.isArray(excludePatterns)) return
+  const relFromProject = normalizeFilePath(path.relative(project.rootPath || rootPath, absPath))
+  excludePatterns.push(relFromProject, normalizeFilePath(absPath))
+}
+
+/**
  * Applies TIA suite skipping across Node projects before Rstest compiles or spawns workers.
+ * When `--shard` is configured, computes Rstest's exact shard assignment on the full unskipped
+ * file list first and only applies TIA exclusions within the assigned shard so impacted files
+ * can never shift between shards.
  *
  * @param {object} context
  * @param {object} runState
@@ -840,37 +897,57 @@ function applyTiaSuiteSkipping (context, runState) {
   const { repositoryRoot, skippableSuitesSet } = runState
   if (!skippableSuitesSet || skippableSuitesSet.size === 0) return
 
+  const projects = Array.isArray(context.projects) ? context.projects : []
+  const shard = context.normalizedConfig?.shard
+  const isMultiShard = Boolean(shard && shard.count > 1)
+  if (isMultiShard && hasBlobReporter(context)) {
+    return
+  }
+
+  /** @type {Array<{ project: object, testPath: string }>} */
+  const allEntries = []
+  for (const project of projects) {
+    if (!project) continue
+    const projectFiles = discoverProjectTestFiles(project, context.rootPath, context.fileFilters)
+    for (const absPath of projectFiles) {
+      allEntries.push({ project, testPath: absPath })
+    }
+  }
+
+  let targetEntries = allEntries
+  if (isMultiShard) {
+    const sharded = getShardedEntries(allEntries, shard, context.rootPath)
+    const shardedSet = new Set(sharded)
+    for (const entry of allEntries) {
+      if (!shardedSet.has(entry)) {
+        excludeFileFromProject(entry.project, context.rootPath, entry.testPath)
+      }
+    }
+    runState.originalShard = shard
+    runState.hadShard = true
+    context.normalizedConfig.shard = undefined
+    targetEntries = sharded
+  }
+
   const skippedSuites = []
-  let totalDiscoveredFiles = 0
+  let totalCandidateNodeFiles = 0
 
-  if (Array.isArray(context.projects)) {
-    for (const project of context.projects) {
-      if (project?.normalizedConfig?.browser?.enabled) continue
+  for (const { project, testPath: absPath } of targetEntries) {
+    if (project?.normalizedConfig?.browser?.enabled) continue
+    totalCandidateNodeFiles++
 
-      const projectFiles = discoverProjectTestFiles(project, context.rootPath, context.fileFilters)
-      totalDiscoveredFiles += projectFiles.length
+    const suitePath = getTestSuitePath(absPath, repositoryRoot)
+    const isUnskippable = isMarkedAsUnskippable({ path: absPath })
+    if (isUnskippable) {
+      runState.unskippableSuites.add(absPath)
+    }
 
-      for (const absPath of projectFiles) {
-        const suitePath = getTestSuitePath(absPath, repositoryRoot)
-        const isUnskippable = isMarkedAsUnskippable({ path: absPath })
-        if (isUnskippable) {
-          runState.unskippableSuites.add(absPath)
-        }
-
-        if (skippableSuitesSet.has(suitePath)) {
-          if (isUnskippable) {
-            runState.forcedToRunSuites.add(absPath)
-          } else {
-            skippedSuites.push(suitePath)
-            const excludePatterns = project.normalizedConfig?.exclude?.patterns
-            if (Array.isArray(excludePatterns)) {
-              const relFromProject = normalizeFilePath(
-                path.relative(project.rootPath || context.rootPath, absPath)
-              )
-              excludePatterns.push(relFromProject, normalizeFilePath(absPath))
-            }
-          }
-        }
+    if (skippableSuitesSet.has(suitePath)) {
+      if (isUnskippable) {
+        runState.forcedToRunSuites.add(absPath)
+      } else {
+        skippedSuites.push(suitePath)
+        excludeFileFromProject(project, context.rootPath, absPath)
       }
     }
   }
@@ -885,16 +962,14 @@ function applyTiaSuiteSkipping (context, runState) {
       testCommand: runState.testCommand,
     })
 
-    if (totalDiscoveredFiles > 0 && skippedSuites.length >= totalDiscoveredFiles) {
+    if (totalCandidateNodeFiles > 0 && skippedSuites.length >= totalCandidateNodeFiles) {
       runState.allSuitesSkippedByTia = true
       if (context.normalizedConfig) {
         context.normalizedConfig.passWithNoTests = true
       }
-      if (Array.isArray(context.projects)) {
-        for (const project of context.projects) {
-          if (project?.normalizedConfig) {
-            project.normalizedConfig.passWithNoTests = true
-          }
+      for (const project of projects) {
+        if (project?.normalizedConfig) {
+          project.normalizedConfig.passWithNoTests = true
         }
       }
       // eslint-disable-next-line no-console
@@ -918,7 +993,7 @@ function resolveEmptySessionReason (context, runState, hasErrors) {
   if (runState.totalTestCount > 0 || runState.numSkippedSuites > 0) {
     return 'all_tests_skipped'
   }
-  if (context.normalizedConfig?.shard) {
+  if (runState.hadShard || context.normalizedConfig?.shard) {
     return 'zero_test_shard'
   }
   if (runState.reportedFiles.size === 0) {
@@ -990,21 +1065,22 @@ function instrumentRunTests (exports) {
     const isSuitesSkippingEnabled = Boolean(
       libraryConfig.isItrEnabled && libraryConfig.isSuitesSkippingEnabled
     ) && !disableTestImpactAnalysis
-    const isKnownTestsEnabled = Boolean(libraryConfig.isKnownTestsEnabled)
-    const isEarlyFlakeDetectionEnabled = Boolean(libraryConfig.isEarlyFlakeDetectionEnabled)
     const isImpactedTestsEnabled = Boolean(libraryConfig.isImpactedTestsEnabled)
     const isTestManagementTestsEnabled = Boolean(libraryConfig.isTestManagementEnabled)
     const isFlakyTestRetriesEnabled = Boolean(libraryConfig.isFlakyTestRetriesEnabled)
 
     const [skippableRes, knownRes, modifiedRes, tmRes] = await Promise.all([
       isSuitesSkippingEnabled ? publishAsync(skippableSuitesCh) : Promise.resolve(),
-      (isEarlyFlakeDetectionEnabled || isKnownTestsEnabled || isImpactedTestsEnabled)
+      (libraryConfig.isEarlyFlakeDetectionEnabled || libraryConfig.isKnownTestsEnabled || isImpactedTestsEnabled)
         ? publishAsync(knownTestsCh)
         : Promise.resolve(),
       isImpactedTestsEnabled ? publishAsync(modifiedFilesCh) : Promise.resolve(),
       isTestManagementTestsEnabled ? publishAsync(testManagementTestsCh) : Promise.resolve(),
     ])
 
+    const hasKnownTestsData = Boolean(knownRes?.knownTests) && !knownRes?.err
+    const isKnownTestsEnabled = hasKnownTestsData && Boolean(libraryConfig.isKnownTestsEnabled)
+    const isEarlyFlakeDetectionEnabled = hasKnownTestsData && Boolean(libraryConfig.isEarlyFlakeDetectionEnabled)
     const knownTests = extractKnownTestsForRstest(knownRes?.knownTests)
     const modifiedFiles = normalizeModifiedFilesMap(modifiedRes?.modifiedFiles, repositoryRoot)
     const testManagementTests = extractTestManagementForRstest(tmRes?.testManagementTests)
@@ -1045,6 +1121,7 @@ function instrumentRunTests (exports) {
       isFlakyTestRetriesEnabled,
       coverageResolver,
       reportedFiles: new Set(),
+      reportedSuitePaths: new Set(),
       hasAnyFailedSuite: false,
       hasAnyPassedSuite: false,
       totalTestCount: 0,
@@ -1059,6 +1136,25 @@ function instrumentRunTests (exports) {
       applyTiaSuiteSkipping(context, runState)
     }
 
+    // Evaluate the EFD faulty-session threshold up front so workers do not schedule
+    // EFD repetitions when new suites already exceed the threshold.
+    if (isEarlyFlakeDetectionEnabled) {
+      const discoveredSuitePaths = new Set()
+      for (const project of projects) {
+        if (!project) continue
+        for (const absPath of discoverProjectTestFiles(project, context.rootPath, context.fileFilters)) {
+          discoveredSuitePaths.add(getTestSuitePath(absPath, repositoryRoot))
+        }
+      }
+      if (discoveredSuitePaths.size > 0) {
+        runState.isEarlyFlakeDetectionFaulty = getIsFaultyEarlyFlakeDetection(
+          [...discoveredSuitePaths],
+          knownTests,
+          libraryConfig.earlyFlakeDetectionFaultyThreshold
+        )
+      }
+    }
+
     const userCoverageConfig = context.normalizedConfig?.coverage
     const isUserV8CoverageEnabled = Boolean(
       userCoverageConfig?.enabled && (userCoverageConfig.provider === 'v8' || !userCoverageConfig.provider)
@@ -1067,13 +1163,23 @@ function instrumentRunTests (exports) {
     // Write setup config file for worker processes.
     const defaultRetry = typeof context.normalizedConfig?.retry === 'number' ? context.normalizedConfig.retry : 0
     const defaultRepeats = typeof context.normalizedConfig?.repeats === 'number' ? context.normalizedConfig.repeats : 0
+    const projectDefaults = projects
+      .filter(Boolean)
+      .map(project => ({
+        name: project.name || '',
+        rootPath: normalizeFilePath(project.rootPath || project.normalizedConfig?.root || context.rootPath || ''),
+        retry: typeof project.normalizedConfig?.retry === 'number' ? project.normalizedConfig.retry : defaultRetry,
+        repeats: typeof project.normalizedConfig?.repeats === 'number'
+          ? project.normalizedConfig.repeats
+          : defaultRepeats,
+      }))
     const workerConfigPayload = {
       repositoryRoot,
       isCodeCoverageEnabled,
       isUserV8CoverageEnabled,
       isKnownTestsEnabled,
       isEarlyFlakeDetectionEnabled,
-      isEarlyFlakeDetectionFaulty: false,
+      isEarlyFlakeDetectionFaulty: runState.isEarlyFlakeDetectionFaulty,
       earlyFlakeDetectionRetryPolicy: libraryConfig.earlyFlakeDetectionRetryPolicy || EMPTY_EFD_RETRY_POLICY,
       isFlakyTestRetriesEnabled,
       flakyTestRetriesCount: libraryConfig.flakyTestRetriesCount || 0,
@@ -1087,6 +1193,7 @@ function instrumentRunTests (exports) {
       testManagementTests,
       projectRetry: defaultRetry,
       projectRepeats: defaultRepeats,
+      projectDefaults,
     }
 
     const tempConfig = writeWorkerConfigFile(workerConfigPayload)
@@ -1097,23 +1204,33 @@ function instrumentRunTests (exports) {
       getProcessEnv()[RSTEST_CONFIG_FILE_ENV] = tempConfig.configPath
     }
 
-    // Inject our setup file and (when TIA coverage is enabled) sourcemap capture plugin.
+    // Enable task declaration locations so Datadog reports accurate test.source.start lines
+    // even when users keep Rstest's default `includeTaskLocation: false`.
+    if (context.normalizedConfig) {
+      context.normalizedConfig.includeTaskLocation = true
+    }
+
+    // Inject our setup file (Node projects only) and (when TIA coverage is enabled) sourcemap plugin.
     const sourceMapPlugin = isCodeCoverageEnabled
       ? createSourceMapCapturePlugin(coverageResolver)
       : null
 
     const injectSetupFile = (cfg) => {
-      if (!cfg) return
-      if (!Array.isArray(cfg.setupFiles)) {
-        cfg.setupFiles = []
-      }
-      if (!cfg.setupFiles.includes(RSTEST_SETUP_FILE)) {
-        cfg.setupFiles.unshift(RSTEST_SETUP_FILE)
+      if (!cfg || cfg.browser?.enabled) return
+      const setupFiles = Array.isArray(cfg.setupFiles) ? cfg.setupFiles : []
+      if (!setupFiles.includes(RSTEST_SETUP_FILE)) {
+        cfg.setupFiles = [RSTEST_SETUP_FILE, ...setupFiles]
       }
     }
 
     injectSetupFile(context.normalizedConfig)
     for (const project of projects) {
+      if (project?.normalizedConfig) {
+        project.normalizedConfig.includeTaskLocation = true
+      }
+      if (project?.runtimeConfig) {
+        project.runtimeConfig.includeTaskLocation = true
+      }
       injectSetupFile(project?.normalizedConfig)
       if (sourceMapPlugin && !project?.normalizedConfig?.browser?.enabled && project?.normalizedConfig) {
         if (!Array.isArray(project.normalizedConfig.plugins)) {
@@ -1143,14 +1260,21 @@ function instrumentRunTests (exports) {
       runError = err
       throw err
     } finally {
+      if (runState.originalShard && context.normalizedConfig) {
+        context.normalizedConfig.shard = runState.originalShard
+      }
       exitWorkerEnvIsolation()
       if (tempConfig) {
         delete getProcessEnv()[RSTEST_CONFIG_FILE_ENV]
         cleanupTempDir(tempConfig.tempDir)
       }
 
-      if (isEarlyFlakeDetectionEnabled && runState.reportedFiles.size > 0) {
-        const projectSuites = [...runState.reportedFiles].map(
+      if (
+        isEarlyFlakeDetectionEnabled &&
+        !runState.isEarlyFlakeDetectionFaulty &&
+        runState.reportedSuitePaths.size > 0
+      ) {
+        const projectSuites = [...runState.reportedSuitePaths].map(
           filePath => getTestSuitePath(filePath, repositoryRoot)
         )
         runState.isEarlyFlakeDetectionFaulty = getIsFaultyEarlyFlakeDetection(

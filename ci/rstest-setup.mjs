@@ -10,6 +10,27 @@ const IS_NODE_ENV = typeof process !== 'undefined' && Boolean(process.versions?.
 
 const RETRY_THRESHOLDS_MS = [5000, 10_000, 30_000, 300_000]
 
+// Capture real wall-clock and monotonic timers before any test file can install fake timers.
+const REAL_DATE_NOW = Date.now.bind(Date)
+const INIT_WALL_MS = REAL_DATE_NOW()
+const INIT_HRTIME_NS = typeof process !== 'undefined' && typeof process.hrtime?.bigint === 'function'
+  ? process.hrtime.bigint()
+  : null
+const REAL_PERF_NOW = typeof performance !== 'undefined' && typeof performance.now === 'function'
+  ? performance.now.bind(performance)
+  : null
+const INIT_PERF_MS = REAL_PERF_NOW ? REAL_PERF_NOW() : 0
+
+function getMonotonicMs () {
+  if (INIT_HRTIME_NS !== null) {
+    return Number(process.hrtime.bigint() - INIT_HRTIME_NS) / 1e6
+  }
+  if (REAL_PERF_NOW) {
+    return REAL_PERF_NOW() - INIT_PERF_MS
+  }
+  return REAL_DATE_NOW() - INIT_WALL_MS
+}
+
 let cachedConfig
 let inspectorSessionPromise
 
@@ -207,21 +228,22 @@ async function takeV8Coverage () {
 
 function preserveFnSignature (wrappedFn, originalFn) {
   if (typeof originalFn !== 'function') return wrappedFn
+  const sourceFn = originalFn[TEST_ANNOTATIONS_SYMBOL]?.source || originalFn
   try {
     const props = {
       toString: {
         configurable: true,
-        value: () => Function.prototype.toString.call(originalFn),
+        value: () => Function.prototype.toString.call(sourceFn),
       },
       length: {
         configurable: true,
-        value: originalFn.length,
+        value: sourceFn.length,
       },
     }
-    if (originalFn.name) {
+    if (sourceFn.name) {
       props.name = {
         configurable: true,
-        value: originalFn.name,
+        value: sourceFn.name,
       }
     }
     Object.defineProperties(wrappedFn, props)
@@ -368,6 +390,9 @@ function createWrappedTestFn (originalFn, plan) {
     // EFD short-circuit for extra scheduled repeats beyond duration-determined count.
     if (mode === 'efd' && determinedEfdRetries !== undefined && attemptIdx > determinedEfdRetries) {
       ensureMeta()
+      if (isFails) {
+        throw new Error('__dd_rstest_fails_pass__')
+      }
       return
     }
 
@@ -377,12 +402,19 @@ function createWrappedTestFn (originalFn, plan) {
       ensureMeta()
       if (isQuarantined && !annotations?.mustFail) {
         if (taskMeta) taskMeta.__ddTestOptQuarantinedFailed = true
+        if (isFails) {
+          throw new Error('__dd_rstest_fails_pass__')
+        }
+        return
+      }
+      if (isFails) {
         return
       }
       throw savedDynamicAtrError
     }
 
-    const startTime = Date.now()
+    const startMono = getMonotonicMs()
+    const startTime = Math.round(INIT_WALL_MS + startMono)
     let thrownError
     let didThrow = false
     let didSkip = false
@@ -398,8 +430,9 @@ function createWrappedTestFn (originalFn, plan) {
       thrownError = err
     }
 
-    const finishTime = Date.now()
-    const durationMs = Math.max(0, finishTime - startTime)
+    const finishMono = getMonotonicMs()
+    const finishTime = Math.round(INIT_WALL_MS + finishMono)
+    const durationMs = Math.max(0, Math.round(finishMono - startMono))
 
     if (didSkip) {
       attempts.push({
@@ -493,7 +526,7 @@ function createWrappedTestFn (originalFn, plan) {
       ensureMeta()
 
       if (effectiveFailed) {
-        savedDynamicAtrError = thrownError
+        savedDynamicAtrError = effectiveError
         if (attemptIdx >= budget && isQuarantined && !annotations?.mustFail) {
           if (taskMeta) taskMeta.__ddTestOptQuarantinedFailed = true
           if (isFails) {
@@ -525,10 +558,48 @@ function createWrappedTestFn (originalFn, plan) {
   return preserveFnSignature(wrapped, originalFn)
 }
 
-function createTestPlan ({ config, suitePath, testName, options, fn, suiteInfo, isFails }) {
+function getEffectiveProjectDefaults (api, config, testPath) {
+  let retry = config.projectRetry ?? 0
+  let repeats = config.projectRepeats ?? 0
+
+  if (Array.isArray(config.projectDefaults) && config.projectDefaults.length > 0 && testPath) {
+    const normalizedPath = testPath.replaceAll('\\', '/')
+    let bestMatch = null
+    let bestLen = -1
+    for (const proj of config.projectDefaults) {
+      if (!proj?.rootPath) continue
+      const rootPrefix = proj.rootPath.endsWith('/') ? proj.rootPath : `${proj.rootPath}/`
+      const isUnderRoot = normalizedPath === proj.rootPath || normalizedPath.startsWith(rootPrefix)
+      if (isUnderRoot && proj.rootPath.length > bestLen) {
+        bestMatch = proj
+        bestLen = proj.rootPath.length
+      }
+    }
+    if (bestMatch) {
+      if (typeof bestMatch.retry === 'number') retry = bestMatch.retry
+      if (typeof bestMatch.repeats === 'number') repeats = bestMatch.repeats
+    }
+  }
+
+  try {
+    const liveConfig = api?.rstest?.getConfig?.()
+    if (typeof liveConfig?.retry === 'number') {
+      retry = liveConfig.retry
+    }
+    if (typeof liveConfig?.repeats === 'number') {
+      repeats = liveConfig.repeats
+    }
+  } catch {}
+
+  return { retry, repeats }
+}
+
+function createTestPlan ({ api, config, testPath, suitePath, testName, options, fn, suiteInfo, isFails }) {
   const annotations = readAnnotations(fn, suiteInfo.annotations)
   const tmInfo = lookupTestManagement(config, suitePath, testName)
-  const isAttemptToFix = Boolean(config.isTestManagementTestsEnabled && tmInfo.isAttemptToFix)
+  const isAttemptToFix = Boolean(
+    config.isTestManagementTestsEnabled && tmInfo.isAttemptToFix && !annotations?.noAutoRetry
+  )
   const isQuarantined = Boolean(config.isTestManagementTestsEnabled && tmInfo.isQuarantined)
   const isDisabled = Boolean(config.isTestManagementTestsEnabled && tmInfo.isDisabled)
 
@@ -539,12 +610,13 @@ function createTestPlan ({ config, suitePath, testName, options, fn, suiteInfo, 
   )
   const isModified = Boolean(config.isImpactedTestsEnabled && isModifiedSuite(config, suitePath))
 
+  const projectDefaults = getEffectiveProjectDefaults(api, config, testPath)
   const explicitRetry = typeof options?.retry === 'number' ? options.retry : undefined
-  const nativeRetryCount = explicitRetry ?? suiteInfo.retry ?? config.projectRetry ?? 0
+  const nativeRetryCount = explicitRetry ?? suiteInfo.retry ?? projectDefaults.retry
   const hasNativeRetry = nativeRetryCount > 0
 
   const explicitRepeats = typeof options?.repeats === 'number' ? options.repeats : undefined
-  const nativeRepeats = explicitRepeats ?? suiteInfo.repeats ?? config.projectRepeats ?? 0
+  const nativeRepeats = explicitRepeats ?? suiteInfo.repeats ?? projectDefaults.repeats
   const hasNativeRepeats = nativeRepeats > 0
 
   const mustFail = Boolean(annotations?.mustFail)
@@ -591,7 +663,7 @@ function createTestPlan ({ config, suitePath, testName, options, fn, suiteInfo, 
   if (
     config.isEarlyFlakeDetectionEnabled &&
     !config.isEarlyFlakeDetectionFaulty &&
-    isNew &&
+    (isNew || isModified) &&
     !hasDynamicName &&
     !hasNativeRetry &&
     !hasNativeRepeats &&
@@ -657,24 +729,184 @@ function createTestPlan ({ config, suitePath, testName, options, fn, suiteInfo, 
   }
 }
 
-function wrapTestCallable (origFn, api, config, suiteStack, flags = {}) {
+function formatParameterizedTestName (template, param, index, isFor) {
+  if (typeof template !== 'string') return String(template)
+  const values = !isFor && Array.isArray(param) ? param : [param]
+  let argIdx = 0
+  let formatted = template.replaceAll(/%([%#sdifjop])/g, (match, spec) => {
+    if (spec === '%') return '%'
+    if (spec === '#') return String(index)
+    if (argIdx >= values.length) return match
+    const val = values[argIdx++]
+    if (spec === 'j') {
+      try {
+        return JSON.stringify(val)
+      } catch {
+        return String(val)
+      }
+    }
+    if (spec === 'i') return String(Number.parseInt(String(val), 10))
+    if (spec === 'd' || spec === 'f') return String(Number(val))
+    return String(val)
+  })
+  if (param && typeof param === 'object' && !Array.isArray(param)) {
+    formatted = formatted.replaceAll(/\$([A-Za-z0-9_.$]+)/g, (match, keyPath) => {
+      if (keyPath === '#') return String(index)
+      let current = param
+      for (const segment of keyPath.split('.')) {
+        if (current && typeof current === 'object' && Object.hasOwn(current, segment)) {
+          current = current[segment]
+        } else {
+          return match
+        }
+      }
+      return String(current)
+    })
+  }
+  return formatted
+}
+
+function captureDeclarationLine (testPath) {
+  if (!testPath) return
+  const normalizedTestPath = testPath.replaceAll('\\', '/')
+  const stack = new Error('dd-trace:location').stack
+  if (!stack) return
+  for (const rawLine of stack.split('\n')) {
+    const normalized = rawLine.replaceAll('\\', '/')
+    if (!normalized.includes(normalizedTestPath)) continue
+    const idx = normalized.indexOf(normalizedTestPath)
+    const after = normalized.slice(idx + normalizedTestPath.length)
+    const match = /^:(\d+)(?::\d+)?/.exec(after)
+    if (match) {
+      const lineNum = Number.parseInt(match[1], 10)
+      if (lineNum > 0) return lineNum
+    }
+  }
+}
+
+function attachStartLineMeta (options, startLine) {
+  if (!startLine || startLine <= 0) return options
+  return {
+    ...options,
+    meta: {
+      ...options?.meta,
+      __ddTestOptStartLine: startLine,
+    },
+  }
+}
+
+function createDisabledOptions (options, plan, startLine) {
+  return {
+    ...options,
+    meta: {
+      ...options?.meta,
+      ...(startLine && startLine > 0 ? { __ddTestOptStartLine: startLine } : undefined),
+      __ddTestOptDisabled: true,
+      __ddTestOptMeta: {
+        mode: 'disabled',
+        isDisabled: true,
+        isNew: plan.isNew,
+        hasDynamicName: plan.hasDynamicName,
+        isModified: plan.isModified,
+        isQuarantined: plan.isQuarantined,
+        isAttemptToFix: false,
+        annotations: plan.annotations,
+      },
+    },
+  }
+}
+
+function buildPlanOptions (options, plan, startLine) {
+  const withLine = attachStartLineMeta(options, startLine)
+  if (plan.overrideRetry === undefined && plan.overrideRepeats === undefined) {
+    return withLine
+  }
+  const next = { ...withLine }
+  if (plan.overrideRetry !== undefined) next.retry = plan.overrideRetry
+  if (plan.overrideRepeats !== undefined) next.repeats = plan.overrideRepeats
+  return next
+}
+
+function wrapParameterizedMethod (origMethod, origFn, api, config, suiteStack, flags, isFor) {
+  return function (...caseArgs) {
+    const cases = caseArgs[0]
+    if (!Array.isArray(cases) || flags.isSkip || flags.isTodo) {
+      return origMethod.apply(origFn, caseArgs)
+    }
+
+    return function (...regArgs) {
+      const parsed = extractTestArgs(regArgs)
+      if (typeof parsed.name !== 'string' || typeof parsed.fn !== 'function') {
+        const registerRaw = origMethod.apply(origFn, caseArgs)
+        return registerRaw(...regArgs)
+      }
+
+      const suiteInfo = getSuiteContextInfo(suiteStack)
+      const testPath = getCurrentTestPath(api)
+      const startLine = captureDeclarationLine(testPath)
+      const suitePath = getRelativeSuitePath(testPath, config.repositoryRoot)
+      const skipParent = typeof origFn.skip === 'function' ? origFn.skip : api.test.skip
+      const skipMethod = isFor ? skipParent?.for : skipParent?.each
+
+      for (let i = 0; i < cases.length; i++) {
+        const param = cases[i]
+        const expandedName = formatParameterizedTestName(parsed.name, param, i, isFor)
+        const fullTestName = suiteInfo.parentNames.length > 0
+          ? `${suiteInfo.parentNames.join(' ')} ${expandedName}`
+          : expandedName
+
+        const plan = createTestPlan({
+          api,
+          config,
+          testPath,
+          suitePath,
+          testName: fullTestName,
+          options: parsed.options,
+          fn: parsed.fn,
+          suiteInfo,
+          isFails: Boolean(flags.isFails),
+        })
+
+        if (plan.mode === 'disabled' && typeof skipMethod === 'function') {
+          const disabledOptions = createDisabledOptions(parsed.options, plan, startLine)
+          const singleArgs = buildTestArgs(regArgs, parsed, disabledOptions, parsed.fn)
+          const registerSkipped = skipMethod.call(skipParent, [param])
+          registerSkipped(...singleArgs)
+          continue
+        }
+
+        const wrappedFn = createWrappedTestFn(parsed.fn, plan)
+        const newOptions = buildPlanOptions(parsed.options, plan, startLine)
+        const singleArgs = buildTestArgs(regArgs, parsed, newOptions, wrappedFn)
+        const registerCase = origMethod.call(origFn, [param])
+        registerCase(...singleArgs)
+      }
+    }
+  }
+}
+
+function wrapTestCallable (origFn, api, config, suiteStack, flags = {}, callReceiver = origFn) {
   if (typeof origFn !== 'function' || origFn[WRAPPED_SYMBOL]) return origFn
 
   const wrappedTest = function (...args) {
+    const thisArg = this === wrappedTest ? callReceiver : this
     const parsed = extractTestArgs(args)
     if (flags.isSkip || flags.isTodo || typeof parsed.name !== 'string') {
-      return origFn.apply(this, args)
+      return origFn.apply(thisArg, args)
     }
 
     const suiteInfo = getSuiteContextInfo(suiteStack)
     const testPath = getCurrentTestPath(api)
+    const startLine = captureDeclarationLine(testPath)
     const suitePath = getRelativeSuitePath(testPath, config.repositoryRoot)
     const fullTestName = suiteInfo.parentNames.length > 0
       ? `${suiteInfo.parentNames.join(' ')} ${parsed.name}`
       : parsed.name
 
     const plan = createTestPlan({
+      api,
       config,
+      testPath,
       suitePath,
       testName: fullTestName,
       options: parsed.options,
@@ -685,39 +917,18 @@ function wrapTestCallable (origFn, api, config, suiteStack, flags = {}) {
 
     if (plan.mode === 'disabled') {
       const skipTarget = typeof origFn.skip === 'function' ? origFn.skip : api.test.skip
-      const disabledOptions = {
-        ...parsed.options,
-        meta: {
-          ...parsed.options?.meta,
-          __ddTestOptDisabled: true,
-          __ddTestOptMeta: {
-            mode: 'disabled',
-            isDisabled: true,
-            isNew: plan.isNew,
-            hasDynamicName: plan.hasDynamicName,
-            isModified: plan.isModified,
-            isQuarantined: plan.isQuarantined,
-            isAttemptToFix: false,
-            annotations: plan.annotations,
-          },
-        },
-      }
-      return skipTarget.apply(this, buildTestArgs(args, parsed, disabledOptions, parsed.fn))
+      const disabledOptions = createDisabledOptions(parsed.options, plan, startLine)
+      return skipTarget.apply(thisArg, buildTestArgs(args, parsed, disabledOptions, parsed.fn))
     }
 
     if (typeof parsed.fn !== 'function') {
-      return origFn.apply(this, args)
+      return origFn.apply(thisArg, args)
     }
 
     const wrappedFn = createWrappedTestFn(parsed.fn, plan)
-    let newOptions = parsed.options
-    if (plan.overrideRetry !== undefined || plan.overrideRepeats !== undefined) {
-      newOptions = { ...parsed.options }
-      if (plan.overrideRetry !== undefined) newOptions.retry = plan.overrideRetry
-      if (plan.overrideRepeats !== undefined) newOptions.repeats = plan.overrideRepeats
-    }
+    const newOptions = buildPlanOptions(parsed.options, plan, startLine)
 
-    return origFn.apply(this, buildTestArgs(args, parsed, newOptions, wrappedFn))
+    return origFn.apply(thisArg, buildTestArgs(args, parsed, newOptions, wrappedFn))
   }
 
   Object.defineProperty(wrappedTest, WRAPPED_SYMBOL, { value: true })
@@ -729,43 +940,43 @@ function wrapTestCallable (origFn, api, config, suiteStack, flags = {}) {
       if (typeof value !== 'function') return value
 
       if (prop === 'skip' || prop === 'todo') {
-        return wrapTestCallable(value.bind(origFn), api, config, suiteStack, {
+        return wrapTestCallable(value, api, config, suiteStack, {
           ...flags,
           isSkip: prop === 'skip',
           isTodo: prop === 'todo',
-        })
+        }, origFn)
       }
       if (prop === 'fails') {
-        return wrapTestCallable(value.bind(origFn), api, config, suiteStack, {
+        return wrapTestCallable(value, api, config, suiteStack, {
           ...flags,
           isFails: true,
-        })
+        }, origFn)
       }
       if (prop === 'only' || prop === 'concurrent' || prop === 'sequential') {
-        return wrapTestCallable(value.bind(origFn), api, config, suiteStack, flags)
+        return wrapTestCallable(value, api, config, suiteStack, flags, origFn)
       }
       if (prop === 'runIf' || prop === 'skipIf' || prop === 'extend') {
         return (...modArgs) => {
           const derived = value.apply(origFn, modArgs)
-          return wrapTestCallable(derived, api, config, suiteStack, flags)
+          return wrapTestCallable(derived, api, config, suiteStack, flags, derived)
         }
       }
       if (prop === 'each' || prop === 'for') {
-        // Leave `each`/`for` intact; their callbacks still register tasks and are reported via reporter.
-        return value.bind(origFn)
+        return wrapParameterizedMethod(value, origFn, api, config, suiteStack, flags, prop === 'for')
       }
       return value.bind(origFn)
     },
   })
 }
 
-function wrapDescribeCallable (origDescribe, api, config, suiteStack) {
+function wrapDescribeCallable (origDescribe, api, config, suiteStack, callReceiver = origDescribe) {
   if (typeof origDescribe !== 'function' || origDescribe[WRAPPED_SYMBOL]) return origDescribe
 
   const wrappedDescribe = function (...args) {
+    const thisArg = this === wrappedDescribe ? callReceiver : this
     const parsed = extractTestArgs(args)
     if (typeof parsed.name !== 'string' || typeof parsed.fn !== 'function') {
-      return origDescribe.apply(this, args)
+      return origDescribe.apply(thisArg, args)
     }
 
     const annotations = readAnnotations(parsed.fn)
@@ -778,14 +989,27 @@ function wrapDescribeCallable (origDescribe, api, config, suiteStack) {
 
     const wrappedSuiteFn = function (...suiteArgs) {
       suiteStack.push(entry)
+      let popped = false
+      const pop = () => {
+        if (!popped) {
+          popped = true
+          suiteStack.pop()
+        }
+      }
       try {
-        return parsed.fn.apply(this, suiteArgs)
-      } finally {
-        suiteStack.pop()
+        const result = parsed.fn.apply(this, suiteArgs)
+        if (result && typeof result.then === 'function') {
+          return result.finally(pop)
+        }
+        pop()
+        return result
+      } catch (err) {
+        pop()
+        throw err
       }
     }
 
-    return origDescribe.apply(this, buildTestArgs(args, parsed, parsed.options, wrappedSuiteFn))
+    return origDescribe.apply(thisArg, buildTestArgs(args, parsed, parsed.options, wrappedSuiteFn))
   }
 
   Object.defineProperty(wrappedDescribe, WRAPPED_SYMBOL, { value: true })
@@ -797,12 +1021,12 @@ function wrapDescribeCallable (origDescribe, api, config, suiteStack) {
       if (typeof value !== 'function') return value
 
       if (prop === 'only' || prop === 'concurrent' || prop === 'sequential') {
-        return wrapDescribeCallable(value.bind(origDescribe), api, config, suiteStack)
+        return wrapDescribeCallable(value, api, config, suiteStack, origDescribe)
       }
       if (prop === 'runIf' || prop === 'skipIf') {
         return (...modArgs) => {
           const derived = value.apply(origDescribe, modArgs)
-          return wrapDescribeCallable(derived, api, config, suiteStack)
+          return wrapDescribeCallable(derived, api, config, suiteStack, derived)
         }
       }
       return value.bind(origDescribe)
@@ -830,6 +1054,8 @@ async function installSetup () {
   if (!config || !api) return
 
   // Per-suite V8 code coverage collection for Test Impact Analysis (Node workers only).
+  // Start and drain the inspector here (before the test file module is evaluated) so top-level
+  // imports and module initialization are included in the suite's coverage snapshot.
   // Skip when @rstest/coverage-v8 is enabled so we do not reset its inspector counters;
   // the main process falls back to entrypoint source-map coverage in that case.
   if (
@@ -838,8 +1064,8 @@ async function installSetup () {
     IS_NODE_ENV &&
     typeof api.beforeAll === 'function'
   ) {
-    api.beforeAll(async (suiteContext) => {
-      await drainV8Coverage()
+    await drainV8Coverage()
+    api.beforeAll((suiteContext) => {
       return async () => {
         const entries = await takeV8Coverage()
         if (suiteContext && typeof suiteContext === 'object') {
