@@ -997,6 +997,7 @@ describe('TracerProxy', () => {
 
         const descriptor = Reflect.getOwnPropertyDescriptor(proxy, 'openfeature')
         assert.strictEqual(typeof descriptor.get, 'function')
+        assert.strictEqual(descriptor.enumerable, false)
         sinon.assert.notCalled(OpenFeatureProvider)
         sinon.assert.notCalled(openfeature.enable)
       })
