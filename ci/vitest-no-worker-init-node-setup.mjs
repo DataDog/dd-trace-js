@@ -6,6 +6,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { captureDeclarations } from './vitest-no-worker-init-annotations.mjs'
 
+// Every test file has its own VM context, but they share the worker's process object.
+const COVERAGE_SESSION = Symbol.for('dd-trace.vitest.coverage-session')
 const worker = globalThis.__vitest_worker__
 // This setup file runs without dd-trace, so config/helper.js is unavailable.
 // eslint-disable-next-line eslint-rules/eslint-process-env
@@ -38,11 +40,10 @@ if (worker && (isNoWorkerInitActive || isVmWorker)) {
   globalThis[Symbol.for('dd-trace.vitest.skip-task')] = skip => skip('Skipped by Datadog Test Optimization')
   captureDeclarations(vitest.test, vitestRunner.getCurrentSuite)
 
+  const { parseProvidedContextValue, setup } = await import('./vitest-no-worker-init-setup.mjs')
   if (isVmWorker) {
-    collectVmCoverage(vitest)
+    collectVmCoverage(vitest, parseProvidedContextValue)
   }
-
-  const { setup } = await import('./vitest-no-worker-init-setup.mjs')
   setup()
 }
 
@@ -52,16 +53,22 @@ if (worker && (isNoWorkerInitActive || isVmWorker)) {
  * VM pool workers run without dd-trace, so the main-process reporter turns the file list into TIA coverage.
  *
  * @param {typeof import('vitest')} vitest
+ * @param {(value: object | string | undefined) => object | string} parseProvidedContextValue
  */
-function collectVmCoverage (vitest) {
+function collectVmCoverage (vitest, parseProvidedContextValue) {
+  // A suite that fails to load never reaches the hook that closes its session, so the next suite in the worker does.
+  disconnect(process[COVERAGE_SESSION])
+
   let isCodeCoverageEnabled = false
   let repositoryRoot
   try {
     isCodeCoverageEnabled = vitest.inject('_ddIsCodeCoverageEnabled') === true
-    repositoryRoot = vitest.inject('_ddRepositoryRoot')
+    repositoryRoot = parseProvidedContextValue(vitest.inject('_ddRepositoryRoot'))
   } catch {}
   // Setup files evaluated in parallel can run before coverage starts, and their dependencies would be missing.
-  if (!isCodeCoverageEnabled || !repositoryRoot || worker.config?.sequence?.setupFiles === 'parallel') return
+  // The main process does not skip these suites either.
+  if (!isCodeCoverageEnabled || typeof repositoryRoot !== 'string' ||
+    worker.config?.sequence?.setupFiles === 'parallel') return
 
   // Vitest's V8 provider owns precise coverage: enabling the profiler in a second session and disconnecting it
   // resets Vitest's counters, so only read them.
@@ -71,6 +78,7 @@ function collectVmCoverage (vitest) {
   try {
     session = new inspector.Session()
     session.connect()
+    process[COVERAGE_SESSION] = session
     if (!usesVitestV8Coverage) {
       session.post('Profiler.enable')
       session.post('Profiler.startPreciseCoverage', { callCount: false, detailed: false })
@@ -152,6 +160,7 @@ function getCoveredFiles (coverage, repositoryRoot) {
  * @param {import('node:inspector').Session | undefined} session
  */
 function disconnect (session) {
+  process[COVERAGE_SESSION] = undefined
   try {
     session?.disconnect()
   } catch {}

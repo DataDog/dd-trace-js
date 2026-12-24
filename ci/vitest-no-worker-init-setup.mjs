@@ -1,6 +1,8 @@
 const { afterEach, beforeAll, beforeEach, inject } =
   globalThis[Symbol.for('dd-trace.vitest.api')] || await import('vitest')
 
+const SERIALIZED_CONTEXT_PREFIX = '\0dd-vitest-context:'
+
 /**
  * Registers execution hooks with fresh state for each spec, while keeping the implementation module cached.
  */
@@ -8,7 +10,6 @@ export function setup () {
   // Instrumentation-less setup for DD_EXPERIMENTAL_TEST_OPT_VITEST_NO_WORKER_INIT.
   // It applies Test Optimization execution changes without initializing dd-trace and also supports Browser Mode.
   const VITEST_NO_WORKER_INIT_ACTIVE_ENV = 'DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE'
-  const SERIALIZED_CONTEXT_PREFIX = '\0dd-vitest-context:'
   const providedContext = getProvidedContext()
   const isNoWorkerInitActive = providedContext.isActive ?? getIsNoWorkerInitActive()
   const attemptToFixTests = providedContext.attemptToFixTests || {}
@@ -839,21 +840,21 @@ export function setup () {
       }
     }
   }
+}
 
-  /**
-   * Restore context serialized to keep Vitest's inline browser bootstrap script valid.
-   *
-   * @param {object|string|undefined} value
-   * @returns {object}
-   */
-  function parseProvidedContextValue (value) {
-    if (typeof value !== 'string' || !value.startsWith(SERIALIZED_CONTEXT_PREFIX)) return value || {}
+/**
+ * Restore context serialized to keep Vitest's inline browser bootstrap script valid.
+ *
+ * @param {object|string|undefined} value
+ * @returns {object|string}
+ */
+export function parseProvidedContextValue (value) {
+  if (typeof value !== 'string' || !value.startsWith(SERIALIZED_CONTEXT_PREFIX)) return value || {}
 
-    try {
-      return JSON.parse(value.slice(SERIALIZED_CONTEXT_PREFIX.length))
-    } catch {
-      return {}
-    }
+  try {
+    return JSON.parse(value.slice(SERIALIZED_CONTEXT_PREFIX.length))
+  } catch {
+    return {}
   }
 }
 

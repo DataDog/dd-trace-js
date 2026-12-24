@@ -433,6 +433,7 @@ function applySuiteSkipping (ctx, testSpecifications, frameworkVersion) {
   resetAppliedSuiteSkippingState()
   const skippableSuiteSet = new Set(skippableSuites.map(testSuite => testSuite.replaceAll('\\', '/')))
   const typecheckTestSuites = getTypecheckTestSuites(testSpecifications)
+  const defaultPool = safeConfig(ctx)?.pool
   const currentSkippedSuites = []
   const testSpecificationsToRun = []
 
@@ -444,7 +445,8 @@ function applySuiteSkipping (ctx, testSpecifications, frameworkVersion) {
     }
 
     const { testSuite, testSuiteAbsolutePath } = testSpecificationSuite
-    const shouldSkip = !typecheckTestSuites.has(testSuite) && skippableSuiteSet.has(testSuite)
+    const shouldSkip = !typecheckTestSuites.has(testSuite) && skippableSuiteSet.has(testSuite) &&
+      !isVmTestSpecificationWithoutCoverage(testSpecification, defaultPool)
     const isUnskippable = isMarkedAsUnskippable({ path: testSuiteAbsolutePath })
 
     if (isUnskippable) {
@@ -1527,6 +1529,20 @@ function isVmTestSpecification (testSpecification, defaultPool) {
   }
 
   return noWorkerInit.isVmPool(getTestSpecificationPool(testSpecification) || defaultPool)
+}
+
+/**
+ * Returns whether a VM pool specification cannot report complete coverage, so TIA must not skip it.
+ *
+ * Setup files evaluated in parallel can run before the VM worker starts collecting coverage. Coverage reported with
+ * another configuration can still make the suite skippable.
+ *
+ * @param {object} testSpecification
+ * @param {string|undefined} defaultPool
+ */
+function isVmTestSpecificationWithoutCoverage (testSpecification, defaultPool) {
+  return safeConfig(getTestSpecificationProject(testSpecification))?.sequence?.setupFiles === 'parallel' &&
+    isVmTestSpecification(testSpecification, defaultPool)
 }
 
 /**

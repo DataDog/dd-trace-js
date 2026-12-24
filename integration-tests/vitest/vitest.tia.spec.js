@@ -1,7 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { exec } = require('node:child_process')
+const { exec, execSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
 const { inspect } = require('node:util')
@@ -1164,6 +1164,84 @@ versions.forEach((version) => {
           }, {
             env: { POOL_CONFIG: vmPool, VITEST_SETUP_FILES_SEQUENCE: 'parallel' },
           })
+
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
+        })
+
+        for (const [pool, isSkipped] of [[nodePool, true], [vmPool, false]]) {
+          const behavior = isSkipped ? 'skips' : 'does not skip'
+          vmPoolIt(`${behavior} suites returned by TIA in ${pool} when setup files run in parallel`, async () => {
+            receiver.setSuitesToSkip([{
+              type: 'suite',
+              attributes: { suite: secondSuite },
+            }])
+
+            await runTiaTests((payloads) => {
+              const { events, testSuiteEvents } = getTiaPayloads(payloads)
+              const suite = testSuiteEvents.find(({ content }) => content.meta[TEST_SUITE] === secondSuite).content
+              const testSession = events.find(event => event.type === 'test_session_end').content
+
+              assert.strictEqual(suite.meta[TEST_STATUS], isSkipped ? 'skip' : 'pass', testOutput)
+              assert.strictEqual(suite.meta[TEST_SKIPPED_BY_ITR], isSkipped ? 'true' : undefined)
+              assert.strictEqual(testSession.metrics[TEST_ITR_SKIPPING_COUNT], isSkipped ? 1 : 0)
+            }, {
+              env: { POOL_CONFIG: pool, VITEST_SETUP_FILES_SEQUENCE: 'parallel' },
+            })
+
+            assert.strictEqual(childProcess.exitCode, 0, testOutput)
+          })
+        }
+
+        vmPoolIt(`closes the inspector session of a suite that fails to load in ${vmPool}`, async () => {
+          const suitePrefix = 'ci-visibility/vitest-tests/tia-collection-failure-'
+
+          await runTiaTests((payloads) => {
+            const { testSuiteEvents, coverageBySuite } = getTiaPayloads(payloads)
+            const statuses = new Map(testSuiteEvents.map(({ content }) => [
+              content.meta[TEST_SUITE],
+              content.meta[TEST_STATUS],
+            ]))
+
+            assert.strictEqual(statuses.get(`${suitePrefix}first.mjs`), 'fail', testOutput)
+            // This suite checks that the session of the previous one was closed.
+            assert.strictEqual(statuses.get(`${suitePrefix}second.mjs`), 'pass', testOutput)
+            assert.strictEqual(coverageBySuite.has(`${suitePrefix}first.mjs`), false)
+            assert.deepStrictEqual(coverageBySuite.get(`${suitePrefix}second.mjs`), [`${suitePrefix}second.mjs`])
+          }, {
+            command: './node_modules/.bin/vitest run --maxWorkers=1 --no-file-parallelism',
+            env: { POOL_CONFIG: vmPool, TEST_DIR: `${suitePrefix}*.mjs` },
+          })
+
+          assert.strictEqual(childProcess.exitCode, 1, testOutput)
+        })
+
+        vmPoolIt(`reports covered files in ${vmPool} when the repository path has a closing script tag`, async () => {
+          const parentDirectory = path.join(cwd, '<')
+          const repository = path.join(parentDirectory, 'script-repository')
+          fs.mkdirSync(path.join(repository, 'ci-visibility/vitest-tests'), { recursive: true })
+
+          try {
+            for (const filename of ['vitest.config.mjs', firstSuite, 'ci-visibility/vitest-tests/sum.mjs']) {
+              fs.copyFileSync(path.join(cwd, filename), path.join(repository, filename))
+            }
+            execSync('git init', { cwd: repository, stdio: 'ignore' })
+
+            await runTiaTests((payloads) => {
+              const { coverageBySuite } = getTiaPayloads(payloads)
+
+              assert.deepStrictEqual(
+                coverageBySuite.get(firstSuite),
+                [firstSuite, 'ci-visibility/vitest-tests/sum.mjs'].sort(),
+                testOutput
+              )
+            }, {
+              command: '../../node_modules/.bin/vitest run',
+              currentWorkingDirectory: repository,
+              env: { POOL_CONFIG: vmPool, TEST_DIR: firstSuite },
+            })
+          } finally {
+            fs.rmSync(parentDirectory, { force: true, recursive: true })
+          }
 
           assert.strictEqual(childProcess.exitCode, 0, testOutput)
         })
