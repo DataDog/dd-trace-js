@@ -4,6 +4,17 @@ const assert = require('node:assert/strict')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
+const RstestPlugin = require('../src')
+const {
+  DD_CAPABILITIES_AUTO_TEST_RETRIES,
+  DD_CAPABILITIES_EARLY_FLAKE_DETECTION,
+  DD_CAPABILITIES_FAILED_TEST_REPLAY,
+  DD_CAPABILITIES_IMPACTED_TESTS,
+  DD_CAPABILITIES_TEST_IMPACT_ANALYSIS,
+  DD_CAPABILITIES_TEST_MANAGEMENT_ATTEMPT_TO_FIX,
+  DD_CAPABILITIES_TEST_MANAGEMENT_DISABLE,
+  DD_CAPABILITIES_TEST_MANAGEMENT_QUARANTINE,
+} = require('../../dd-trace/src/plugins/util/test')
 const {
   createSourceMapCoverageResolver,
   getRstestTestName,
@@ -145,6 +156,36 @@ describe('datadog-plugin-rstest utilities', () => {
       const escapedBracket = globPatternToRegExp(String.raw`routes/\[id\].test.ts`)
       assert.strictEqual(escapedBracket.test('routes/[id].test.ts'), true)
       assert.strictEqual(escapedBracket.test('routes/i.test.ts'), false)
+    })
+  })
+
+  describe('RstestPlugin#getLibraryCapabilitiesTags', () => {
+    it('advertises supported Test Optimization capabilities for Node runs', () => {
+      const caps = RstestPlugin.prototype.getLibraryCapabilitiesTags.call({ constructor: RstestPlugin }, '1.0.0', {})
+      assert.strictEqual(caps[DD_CAPABILITIES_TEST_IMPACT_ANALYSIS], '1')
+      assert.strictEqual(caps[DD_CAPABILITIES_EARLY_FLAKE_DETECTION], '1')
+      assert.strictEqual(caps[DD_CAPABILITIES_AUTO_TEST_RETRIES], '1')
+      assert.strictEqual(caps[DD_CAPABILITIES_IMPACTED_TESTS], '1')
+      assert.strictEqual(caps[DD_CAPABILITIES_TEST_MANAGEMENT_QUARANTINE], '1')
+      assert.strictEqual(caps[DD_CAPABILITIES_TEST_MANAGEMENT_DISABLE], '1')
+      assert.strictEqual(caps[DD_CAPABILITIES_TEST_MANAGEMENT_ATTEMPT_TO_FIX], '5')
+      assert.strictEqual(caps[DD_CAPABILITIES_FAILED_TEST_REPLAY], undefined)
+    })
+
+    it('omits worker-enforced capabilities for browser-only runs', () => {
+      const caps = RstestPlugin.prototype.getLibraryCapabilitiesTags.call(
+        { constructor: RstestPlugin },
+        '1.0.0',
+        { disableTestImpactAnalysis: true, isBrowserOnlyRun: true }
+      )
+      assert.strictEqual(caps[DD_CAPABILITIES_TEST_IMPACT_ANALYSIS], undefined)
+      assert.strictEqual(caps[DD_CAPABILITIES_EARLY_FLAKE_DETECTION], undefined)
+      assert.strictEqual(caps[DD_CAPABILITIES_AUTO_TEST_RETRIES], undefined)
+      assert.strictEqual(caps[DD_CAPABILITIES_TEST_MANAGEMENT_QUARANTINE], undefined)
+      assert.strictEqual(caps[DD_CAPABILITIES_TEST_MANAGEMENT_DISABLE], undefined)
+      assert.strictEqual(caps[DD_CAPABILITIES_TEST_MANAGEMENT_ATTEMPT_TO_FIX], undefined)
+      assert.strictEqual(caps[DD_CAPABILITIES_FAILED_TEST_REPLAY], undefined)
+      assert.strictEqual(caps[DD_CAPABILITIES_IMPACTED_TESTS], '1')
     })
   })
 })

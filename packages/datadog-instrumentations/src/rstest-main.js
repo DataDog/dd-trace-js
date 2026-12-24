@@ -346,6 +346,175 @@ function extractEntryPath (entryValue) {
 }
 
 /**
+ * Returns whether Rstest's `--onlyFailures` selection is active for this run.
+ * Mirrors Rstest's `runTests` / `nodeExecutor` scope guards.
+ *
+ * @param {object} context
+ */
+function isOnlyFailuresActive (context) {
+  return Boolean(
+    context?.normalizedConfig?.onlyFailures &&
+    context.command !== 'watch' &&
+    !context.relatedMode &&
+    !context.normalizedConfig.testNamePattern &&
+    (!Array.isArray(context.fileFilters) || context.fileFilters.length === 0)
+  )
+}
+
+/**
+ * Filters candidate per-project test entries using Rstest's sequence cache
+ * (`node_modules/.cache/.rstest-results/results.json`), matching Rstest's
+ * `applyOnlyFailuresSelection` semantics. Used on Rstest 0.12 where
+ * `onTestRunStart` is invoked without a selected-files payload.
+ *
+ * @param {Map<string, Set<string>>} entriesByProject
+ * @param {string} rootPath
+ * @returns {string[]}
+ */
+function selectOnlyFailuresFromCache (entriesByProject, rootPath) {
+  const allPaths = []
+  for (const paths of entriesByProject.values()) {
+    for (const p of paths) allPaths.push(p)
+  }
+  if (!rootPath || allPaths.length === 0) return allPaths
+
+  let parsed
+  try {
+    const cacheFile = path.join(rootPath, 'node_modules', '.cache', '.rstest-results', 'results.json')
+    parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'))
+  } catch {
+    return allPaths
+  }
+
+  if (
+    !parsed ||
+    (parsed.version !== 1 && parsed.version !== 2) ||
+    typeof parsed.files !== 'object' ||
+    parsed.files === null
+  ) {
+    return allPaths
+  }
+
+  let failedCount = 0
+  const selected = []
+  for (const [projectName, paths] of entriesByProject.entries()) {
+    let covered = false
+    const failedForProject = []
+    for (const absPath of paths) {
+      const rel = normalizeFilePath(path.relative(rootPath, absPath))
+      const hint = parsed.files[`${projectName}\0${rel}`]
+      if (hint !== undefined) {
+        covered = true
+        if (hint && hint.failed === true) {
+          failedForProject.push(absPath)
+        }
+      }
+    }
+    if (covered) {
+      failedCount += failedForProject.length
+      for (const p of failedForProject) selected.push(p)
+    } else {
+      for (const p of paths) selected.push(p)
+    }
+  }
+
+  return failedCount > 0 ? selected : allPaths
+}
+
+function isJsAssetFilename (file) {
+  return typeof file === 'string' &&
+    (file.endsWith('.js') || file.endsWith('.mjs') || file.endsWith('.cjs'))
+}
+
+/**
+ * Collects all JS/MJS/CJS asset filenames reachable from a compiled Rspack entrypoint,
+ * including transitively imported async chunks (while avoiding the shared runtime chunk's
+ * cross-entrypoint async chunks).
+ *
+ * @param {object} entrypoint
+ * @returns {string[]}
+ */
+function collectEntrypointJsFiles (entrypoint) {
+  const files = new Set()
+  const visited = new Set()
+  const queue = [entrypoint]
+
+  while (queue.length > 0) {
+    const group = queue.shift()
+    if (!group || visited.has(group)) continue
+    visited.add(group)
+
+    if (typeof group.getFiles === 'function') {
+      for (const file of group.getFiles()) {
+        if (isJsAssetFilename(file)) files.add(file)
+      }
+    } else if (group.chunks) {
+      for (const chunk of group.chunks) {
+        if (!chunk?.files) continue
+        for (const file of chunk.files) {
+          if (isJsAssetFilename(file)) files.add(file)
+        }
+      }
+    }
+
+    const children = typeof group.getChildren === 'function'
+      ? group.getChildren()
+      : group.childrenIterable
+    if (children) {
+      for (const child of children) {
+        if (child && !visited.has(child)) {
+          queue.push(child)
+        }
+      }
+    }
+  }
+
+  const epChunk = typeof entrypoint?.getEntrypointChunk === 'function'
+    ? entrypoint.getEntrypointChunk()
+    : null
+  const rtChunk = typeof entrypoint?.getRuntimeChunk === 'function'
+    ? entrypoint.getRuntimeChunk()
+    : null
+  if (epChunk && epChunk !== rtChunk && typeof epChunk.getAllAsyncChunks === 'function') {
+    for (const asyncChunk of epChunk.getAllAsyncChunks()) {
+      if (!asyncChunk?.files) continue
+      for (const file of asyncChunk.files) {
+        if (isJsAssetFilename(file)) files.add(file)
+      }
+    }
+  }
+
+  return [...files]
+}
+
+/**
+ * Resolves the compiled output roots (`output.distPath.root`) configured across the run
+ * so worker V8 coverage filtering can retain compiled test bundles even when emitted
+ * under `node_modules`.
+ *
+ * @param {object} context
+ * @param {object[]} projects
+ * @returns {string[]}
+ */
+function collectCompiledOutputRoots (context, projects) {
+  const roots = new Set()
+  const addRoot = (distPath, baseDir) => {
+    const raw = typeof distPath === 'string' ? distPath : distPath?.root
+    if (typeof raw !== 'string' || !raw) return
+    const resolved = path.isAbsolute(raw) ? raw : path.resolve(baseDir, raw)
+    roots.add(normalizeFilePath(resolved))
+  }
+  const rootDir = context.rootPath || process.cwd()
+  addRoot(context.normalizedConfig?.output?.distPath, rootDir)
+  for (const project of projects) {
+    if (!project) continue
+    const projRoot = project.rootPath || project.normalizedConfig?.root || rootDir
+    addRoot(project.normalizedConfig?.output?.distPath, projRoot)
+  }
+  return [...roots]
+}
+
+/**
  * Creates an Rsbuild plugin that:
  * 1. Filters TIA-skippable suites directly out of Rstest's resolved `config.entry`
  *    (preserving native sharding, `includeSource`, `blob` reporter, and literal filenames).
@@ -383,6 +552,10 @@ function createTestOptimizationPlugin ({
           handler: (config, { environment }) => {
             try {
               const envName = environment?.name || '__default__'
+              const matchedProject = projects.find(
+                p => p && (p.environmentName === envName || p.name === envName)
+              )
+              const projectName = matchedProject?.name || (projects.length === 1 ? projects[0]?.name : '') || envName
               const entry = config?.entry
               if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return
 
@@ -407,6 +580,12 @@ function createTestOptimizationPlugin ({
 
                 const suitePath = getTestSuitePath(absPath, runState.repositoryRoot)
                 runState.selectedShardSuites.add(suitePath)
+                let projectEntries = runState.selectedEntriesByProject.get(projectName)
+                if (!projectEntries) {
+                  projectEntries = new Set()
+                  runState.selectedEntriesByProject.set(projectName, projectEntries)
+                }
+                projectEntries.add(absPath)
 
                 if (
                   runState.isSuitesSkippingEnabled &&
@@ -431,8 +610,16 @@ function createTestOptimizationPlugin ({
               }
 
               if (runState.isEarlyFlakeDetectionEnabled && runState.selectedShardSuites.size > 0) {
+                const candidateSuites = isOnlyFailuresActive(context)
+                  ? [
+                      ...new Set(
+                        selectOnlyFailuresFromCache(runState.selectedEntriesByProject, context.rootPath)
+                          .map(p => getTestSuitePath(p, runState.repositoryRoot))
+                      ),
+                    ]
+                  : [...runState.selectedShardSuites]
                 const faulty = getIsFaultyEarlyFlakeDetection(
-                  [...runState.selectedShardSuites],
+                  candidateSuites,
                   runState.knownTests,
                   earlyFlakeDetectionFaultyThreshold
                 )
@@ -528,10 +715,7 @@ function createTestOptimizationPlugin ({
                     : []
                 const testFilePath = imports[0]
                 if (typeof testFilePath !== 'string') continue
-                const files = typeof entrypoint.getFiles === 'function' ? entrypoint.getFiles() : []
-                const distPaths = files
-                  .filter(f => f.endsWith('.js') || f.endsWith('.mjs') || f.endsWith('.cjs'))
-                  .map(f => path.join(outputPath, f))
+                const distPaths = collectEntrypointJsFiles(entrypoint).map(f => path.join(outputPath, f))
                 coverageResolver.registerEntryAssets(testFilePath, distPaths)
               }
             }
@@ -708,12 +892,14 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
     ? taskMeta.__ddTestOptAttempts
     : null
 
-  const tmProps = isTestManagementTestsEnabled
+  const applyTestManagement = isTestManagementTestsEnabled && !browserCtx?.isBrowserMode
+  const tmProps = applyTestManagement
     ? (testManagementTests[suitePath]?.[testName] || {})
     : {}
-  const isAttemptToFix = Boolean(optMeta.isAttemptToFix ?? tmProps.isAttemptToFix)
-  const isQuarantined = Boolean(optMeta.isQuarantined ?? tmProps.isQuarantined)
-  const isDisabled = Boolean(taskMeta.__ddTestOptDisabled || optMeta.isDisabled || tmProps.isDisabled)
+  const isAttemptToFix = applyTestManagement && Boolean(optMeta.isAttemptToFix ?? tmProps.isAttemptToFix)
+  const isQuarantined = applyTestManagement && Boolean(optMeta.isQuarantined ?? tmProps.isQuarantined)
+  const isDisabled = applyTestManagement &&
+    Boolean(taskMeta.__ddTestOptDisabled || optMeta.isDisabled || tmProps.isDisabled)
   const annotations = optMeta.annotations
   const mustFail = Boolean(annotations?.mustFail)
 
@@ -1000,6 +1186,7 @@ function createDatadogRstestReporter (context, runState, options = {}) {
         testSessionId: runState.testSessionId,
         testModuleId: runState.testModuleId,
         disableTestImpactAnalysis: runState.disableTestImpactAnalysis,
+        isBrowserOnlyRun: runState.isBrowserOnlyRun,
         isCodeCoverageEnabled: runState.isCodeCoverageEnabled,
         coverageLibrary: 'v8',
         itrCorrelationId: runState.itrCorrelationId,
@@ -1073,17 +1260,23 @@ function createDatadogRstestReporter (context, runState, options = {}) {
     },
   }
 
-  // Refine EFD faulty-session admission from Rstest's final selected files (after
-  // sharding, `--onlyFailures`, and any other runtime selection) before workers run.
-  if (runState.isEarlyFlakeDetectionEnabled) {
+  // Refine EFD faulty-session admission from Rstest's final selected files when
+  // `--onlyFailures` is active (attached only for that mode so ordinary multi-project
+  // runs keep Rstest 1.0's build-and-test overlap).
+  if (runState.isEarlyFlakeDetectionEnabled && isOnlyFailuresActive(context)) {
     reporter.onTestRunStart = function onTestRunStart (payload) {
       try {
         const files = Array.isArray(payload?.files) ? payload.files : []
-        if (files.length === 0) return
         const selectedSuites = new Set()
-        for (const file of files) {
-          if (typeof file?.testPath !== 'string' || !file.testPath) continue
-          selectedSuites.add(getTestSuitePath(file.testPath, runState.repositoryRoot))
+        if (files.length > 0) {
+          for (const file of files) {
+            if (typeof file?.testPath !== 'string' || !file.testPath) continue
+            selectedSuites.add(getTestSuitePath(file.testPath, runState.repositoryRoot))
+          }
+        } else if (runState.selectedEntriesByProject.size > 0) {
+          for (const absPath of selectOnlyFailuresFromCache(runState.selectedEntriesByProject, context.rootPath)) {
+            selectedSuites.add(getTestSuitePath(absPath, runState.repositoryRoot))
+          }
         }
         if (selectedSuites.size === 0) return
         const faulty = getIsFaultyEarlyFlakeDetection(
@@ -1226,12 +1419,14 @@ function instrumentRunTests (exports) {
       libraryConfig.isItrEnabled && libraryConfig.isSuitesSkippingEnabled
     ) && !disableTestImpactAnalysis
     const isImpactedTestsEnabled = Boolean(libraryConfig.isImpactedTestsEnabled)
-    const isTestManagementTestsEnabled = Boolean(libraryConfig.isTestManagementEnabled)
-    const isFlakyTestRetriesEnabled = Boolean(libraryConfig.isFlakyTestRetriesEnabled)
+    const isTestManagementTestsEnabled = Boolean(libraryConfig.isTestManagementEnabled) && !isBrowserOnlyRun
+    const isFlakyTestRetriesEnabled = Boolean(libraryConfig.isFlakyTestRetriesEnabled) && !isBrowserOnlyRun
 
     const [skippableRes, knownRes, modifiedRes, tmRes] = await Promise.all([
       isSuitesSkippingEnabled ? publishAsync(skippableSuitesCh) : Promise.resolve(),
-      (libraryConfig.isEarlyFlakeDetectionEnabled || libraryConfig.isKnownTestsEnabled || isImpactedTestsEnabled)
+      ((libraryConfig.isEarlyFlakeDetectionEnabled && !isBrowserOnlyRun) ||
+        libraryConfig.isKnownTestsEnabled ||
+        isImpactedTestsEnabled)
         ? publishAsync(knownTestsCh)
         : Promise.resolve(),
       isImpactedTestsEnabled ? publishAsync(modifiedFilesCh) : Promise.resolve(),
@@ -1240,7 +1435,9 @@ function instrumentRunTests (exports) {
 
     const hasKnownTestsData = Boolean(knownRes?.knownTests) && !knownRes?.err
     const isKnownTestsEnabled = hasKnownTestsData && Boolean(libraryConfig.isKnownTestsEnabled)
-    const isEarlyFlakeDetectionEnabled = hasKnownTestsData && Boolean(libraryConfig.isEarlyFlakeDetectionEnabled)
+    const isEarlyFlakeDetectionEnabled = hasKnownTestsData &&
+      Boolean(libraryConfig.isEarlyFlakeDetectionEnabled) &&
+      !isBrowserOnlyRun
     const knownTests = extractKnownTestsForRstest(knownRes?.knownTests)
     const modifiedFiles = normalizeModifiedFilesMap(modifiedRes?.modifiedFiles, repositoryRoot)
     const testManagementTests = extractTestManagementForRstest(tmRes?.testManagementTests)
@@ -1261,6 +1458,7 @@ function instrumentRunTests (exports) {
       testModuleId: sessionConfigRes?.testModuleId,
       requestErrorTags,
       disableTestImpactAnalysis,
+      isBrowserOnlyRun,
       isCodeCoverageEnabled,
       isSuitesSkippingEnabled,
       isSuitesSkipped: false,
@@ -1284,6 +1482,7 @@ function instrumentRunTests (exports) {
       reportedSuitePaths: new Set(),
       seenEntryKeys: new Set(),
       selectedShardSuites: new Set(),
+      selectedEntriesByProject: new Map(),
       skippedSuitesList: [],
       totalShardCandidateFiles: 0,
       publishedItrSkipped: false,
@@ -1310,8 +1509,24 @@ function instrumentRunTests (exports) {
       const targetEntries = shard && shard.count > 1
         ? getShardedEntries(discoveredEntries, shard, context.rootPath)
         : discoveredEntries
+      let candidatePaths
+      if (isOnlyFailuresActive(context)) {
+        const entriesByProject = new Map()
+        for (const entry of targetEntries) {
+          const projectName = entry.project?.name || ''
+          let set = entriesByProject.get(projectName)
+          if (!set) {
+            set = new Set()
+            entriesByProject.set(projectName, set)
+          }
+          set.add(entry.testPath)
+        }
+        candidatePaths = selectOnlyFailuresFromCache(entriesByProject, context.rootPath)
+      } else {
+        candidatePaths = targetEntries.map(entry => entry.testPath)
+      }
       const discoveredSuitePaths = new Set(
-        targetEntries.map(entry => getTestSuitePath(entry.testPath, repositoryRoot))
+        candidatePaths.map(testPath => getTestSuitePath(testPath, repositoryRoot))
       )
       if (discoveredSuitePaths.size > 0) {
         runState.isEarlyFlakeDetectionFaulty = getIsFaultyEarlyFlakeDetection(
@@ -1340,7 +1555,9 @@ function instrumentRunTests (exports) {
         : defaultRepeats,
     }))
     const workerConfigPayload = {
+      frameworkVersion,
       repositoryRoot,
+      compiledOutputRoots: collectCompiledOutputRoots(context, activeProjects),
       isCodeCoverageEnabled,
       isUserV8CoverageEnabled,
       isKnownTestsEnabled,

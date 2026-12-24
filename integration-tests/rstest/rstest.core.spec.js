@@ -1733,6 +1733,13 @@ fxTest('annotated fixture preventFailureSuppression', preventFailureSuppression(
     })
 
     it('preserves enclosing suite policy for deferred nested describe and parameterized titles', async () => {
+      const installedVersion = JSON.parse(
+        fs.readFileSync(path.join(cwd, 'node_modules', '@rstest', 'core', 'package.json'), 'utf8')
+      ).version
+      const isPreV1 = Number.parseInt(installedVersion.split('.')[0], 10) < 1
+      const disabledObjectTitle = isPreV1 ? 'row [object Object] 1' : 'row { a: 1 } 1'
+      const passedObjectTitle = isPreV1 ? 'row [object Object] 2' : 'row { a: 2 } 2'
+
       receiver.setSettings({
         itr_enabled: false,
         test_management: {
@@ -1744,7 +1751,7 @@ fxTest('annotated fixture preventFailureSuppression', preventFailureSuppression(
         rstest: {
           'rstest-fixtures/nested-and-format.test.mjs': {
             'outer beta inner leaf': { properties: { disabled: true } },
-            'row { a: 1 }': { properties: { disabled: true } },
+            [disabledObjectTitle]: { properties: { disabled: true } },
             'case 12.5': { properties: { disabled: true } },
             'for row 1': { properties: { disabled: true } },
           },
@@ -1764,7 +1771,7 @@ describe.each(['alpha', 'beta'])('outer %s', (label) => {
   })
 })
 
-test.each([{ a: 1 }, { a: 2 }])('row %O', (row) => {
+test.each([[{ a: 1 }, 1], [{ a: 2 }, 2]])('row %O %i', (row) => {
   expect(row.a).toBe(2)
 })
 
@@ -1798,8 +1805,8 @@ test.for([[1, 2], [3, 4]])('for row %j', (pair) => {
 
       assertPassed('outer alpha inner leaf')
       assertDisabled('outer beta inner leaf')
-      assertDisabled('row { a: 1 }')
-      assertPassed('row { a: 2 }')
+      assertDisabled(disabledObjectTitle)
+      assertPassed(passedObjectTitle)
       assertDisabled('case 12.5')
       assertPassed('case 4.25')
       assertDisabled('for row 1')
@@ -1807,12 +1814,6 @@ test.for([[1, 2], [3, 4]])('for row %j', (pair) => {
     })
 
     it('preserves onlyFailures selection under TIA and refines EFD admission on selected suites', async () => {
-      const installedVersion = JSON.parse(
-        fs.readFileSync(path.join(cwd, 'node_modules', '@rstest', 'core', 'package.json'), 'utf8')
-      ).version
-      if (Number.parseInt(installedVersion.split('.')[0], 10) < 1) {
-        return
-      }
       const cacheDir = path.join(cwd, 'node_modules', '.cache', '.rstest-results')
       fs.rmSync(cacheDir, { recursive: true, force: true })
 
@@ -1949,6 +1950,212 @@ test('skippable with virtual setup', () => { expect(true).toBe(true) })
       const { testSession, tests } = assertCompleteSession(events, testOutput)
       assert.strictEqual(tests.length, 0, testOutput)
       assert.strictEqual(testSession.meta[TEST_SESSION_EMPTY_REASON], 'all_tests_skipped', testOutput)
+    })
+
+    it('includes async chunks in TIA coverage fallback when user @rstest/coverage-v8 is enabled', async () => {
+      receiver.setSettings({
+        itr_enabled: true,
+        code_coverage: true,
+        tests_skipping: false,
+        require_git: false,
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/v8-async-*.test.mjs'],
+  coverage: {
+    enabled: true,
+    provider: 'v8',
+    reporters: ['json-summary'],
+  },
+}\n`,
+        'v8-async-dep.mjs': `export function computeLazy (x) {
+  return x + 5
+}
+`,
+        'v8-async-loader.test.mjs': `import { expect, test } from '@rstest/core'
+
+test('dynamically imports dependency under user v8 coverage', async () => {
+  const mod = await import('./v8-async-dep.mjs')
+  expect(mod.computeLazy(10)).toBe(15)
+})
+`,
+        'v8-async-unrelated.test.mjs': `import { expect, test } from '@rstest/core'
+
+test('does not import async dependency', () => {
+  expect(2 + 2).toBe(4)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest(
+        'run --config rstest-fixtures/rstest.config.mjs',
+        {},
+        ({ url }) => url.endsWith('/api/v2/citestcycle') || url.endsWith('/api/v2/citestcov')
+      )
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads
+        .filter(({ url }) => url.endsWith('/api/v2/citestcycle'))
+        .flatMap(({ payload }) => payload.events)
+      const { testSuites } = assertCompleteSession(events, testOutput)
+      const loaderSuite = testSuites.find(s => s.meta[TEST_SUITE]?.endsWith('v8-async-loader.test.mjs'))
+      const unrelatedSuite = testSuites.find(s => s.meta[TEST_SUITE]?.endsWith('v8-async-unrelated.test.mjs'))
+      assert.ok(loaderSuite, testOutput)
+      assert.ok(unrelatedSuite, testOutput)
+
+      const covEntries = payloads
+        .filter(({ url }) => url.endsWith('/api/v2/citestcov'))
+        .flatMap(({ payload }) => payload)
+        .flatMap(({ content }) => content.coverages || [])
+      const loaderCov = covEntries.find(c => Number(c.test_suite_id) === Number(loaderSuite.test_suite_id))
+      const unrelatedCov = covEntries.find(c => Number(c.test_suite_id) === Number(unrelatedSuite.test_suite_id))
+      assert.ok(loaderCov, testOutput)
+      assert.ok(unrelatedCov, testOutput)
+
+      const loaderFiles = (loaderCov.files || []).map(f => f.filename)
+      const unrelatedFiles = (unrelatedCov.files || []).map(f => f.filename)
+      assert.ok(
+        loaderFiles.some(f => f.endsWith('rstest-fixtures/v8-async-dep.mjs')),
+        `expected v8-async-dep.mjs in user-v8 fallback coverage, got: ${JSON.stringify(loaderFiles)}`
+      )
+      assert.strictEqual(
+        unrelatedFiles.some(f => f.endsWith('rstest-fixtures/v8-async-dep.mjs')),
+        false,
+        `expected unrelated suite not to inherit async chunk, got: ${JSON.stringify(unrelatedFiles)}`
+      )
+    })
+
+    it('skips surplus repeat hooks after quarantined failure and uses runner retryCount', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        test_management: {
+          enabled: true,
+          attempt_to_fix_retries: 0,
+        },
+      })
+      receiver.setTestManagementTests({
+        rstest: {
+          'rstest-fixtures/quarantine-hooks.test.mjs': {
+            'quarantined repeat skips surplus hooks': {
+              properties: { quarantined: true },
+            },
+            'quarantined afterEach failure counts toward retry budget': {
+              properties: { quarantined: true },
+            },
+          },
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/quarantine-hooks.test.mjs'],
+}\n`,
+        'quarantine-hooks.test.mjs': `import { afterEach, beforeEach, expect, test } from '@rstest/core'
+
+let bodyRan = false
+let afterEachFailureInjected = false
+
+beforeEach(() => {
+  bodyRan = false
+})
+
+afterEach((ctx) => {
+  if (ctx?.task?.name === 'quarantined repeat skips surplus hooks') {
+    expect(bodyRan).toBe(true)
+  }
+  if (ctx?.task?.name === 'quarantined afterEach failure counts toward retry budget' && !afterEachFailureInjected) {
+    afterEachFailureInjected = true
+    throw new Error('first attempt teardown failed')
+  }
+})
+
+test('quarantined repeat skips surplus hooks', { repeats: 2 }, () => {
+  bodyRan = true
+  throw new Error('quarantined failure on first repeat')
+})
+
+let hookBudgetCalls = 0
+test('quarantined afterEach failure counts toward retry budget', { retry: 1 }, () => {
+  hookBudgetCalls++
+  if (hookBudgetCalls === 1) {
+    // First body passes; afterEach throws so Rstest consumes retry 1.
+    expect(true).toBe(true)
+    return
+  }
+  // Second body fails on Rstest's final retry (task.retryCount === 1); must be suppressed.
+  throw new Error('final retry body failure')
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const repeatRuns = tests.filter(t => t.meta[TEST_NAME] === 'quarantined repeat skips surplus hooks')
+      assert.strictEqual(repeatRuns.length, 1, testOutput)
+      assert.strictEqual(repeatRuns[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(repeatRuns[0].meta[TEST_FINAL_STATUS], 'skip', testOutput)
+
+      const budgetRuns = tests.filter(
+        t => t.meta[TEST_NAME] === 'quarantined afterEach failure counts toward retry budget'
+      )
+      assert.strictEqual(budgetRuns.length, 2, testOutput)
+      assert.strictEqual(budgetRuns.at(-1).meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(budgetRuns.at(-1).meta[TEST_FINAL_STATUS], 'skip', testOutput)
+    })
+
+    it('skips beforeEach and afterEach hooks on surplus EFD repeats', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        known_tests_enabled: true,
+        early_flake_detection: {
+          enabled: true,
+          // <5s schedules 2 EFD repeats, >=5s resolves to 0 retries so surplus repeats are cancelled.
+          slow_test_retries: { '5s': 2, '10s': 0, '30s': 0, '5m': 0 },
+          faulty_session_threshold: 100,
+        },
+      })
+      receiver.setKnownTests({ rstest: {} })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/efd-surplus-hooks.test.mjs'],
+  testTimeout: 15000,
+}\n`,
+        'efd-surplus-hooks.test.mjs': `import { afterEach, beforeEach, expect, test } from '@rstest/core'
+
+let bodyCompleted = false
+let beforeCount = 0
+let afterCount = 0
+
+beforeEach(() => {
+  beforeCount++
+  bodyCompleted = false
+})
+
+afterEach(() => {
+  afterCount++
+  expect(bodyCompleted).toBe(true)
+})
+
+test('slow new test cancels surplus EFD repeat hooks', async () => {
+  await new Promise(resolve => setTimeout(resolve, 5050))
+  bodyCompleted = true
+  expect(beforeCount).toBe(1)
+  expect(afterCount).toBe(0)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const runs = tests.filter(t => t.meta[TEST_NAME] === 'slow new test cancels surplus EFD repeat hooks')
+      assert.strictEqual(runs.length, 1, testOutput)
+      assert.strictEqual(runs[0].meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(runs[0].meta[TEST_EARLY_FLAKE_ABORT_REASON], 'slow', testOutput)
     })
   })
 })

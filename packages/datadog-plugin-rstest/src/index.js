@@ -16,6 +16,11 @@ const {
 const { COMPONENT } = require('../../dd-trace/src/constants')
 const CiPlugin = require('../../dd-trace/src/plugins/ci_plugin')
 const {
+  DD_CAPABILITIES_AUTO_TEST_RETRIES,
+  DD_CAPABILITIES_EARLY_FLAKE_DETECTION,
+  DD_CAPABILITIES_TEST_MANAGEMENT_ATTEMPT_TO_FIX,
+  DD_CAPABILITIES_TEST_MANAGEMENT_DISABLE,
+  DD_CAPABILITIES_TEST_MANAGEMENT_QUARANTINE,
   TEST_EARLY_FLAKE_ABORT_REASON,
   TEST_EARLY_FLAKE_ENABLED,
   TEST_MANAGEMENT_ENABLED,
@@ -123,6 +128,7 @@ class RstestPlugin extends CiPlugin {
         testSuiteAbsolutePath,
         frameworkVersion,
         disableTestImpactAnalysis,
+        isBrowserOnlyRun,
         isBrowserMode,
         browserDriver,
         browserName,
@@ -154,6 +160,7 @@ class RstestPlugin extends CiPlugin {
       if (this.tracer._exporter?.addMetadataTags) {
         const libraryCapabilitiesTags = this.getLibraryCapabilitiesTags(frameworkVersion, {
           disableTestImpactAnalysis,
+          isBrowserOnlyRun,
         })
         this.tracer._exporter.addMetadataTags({
           [TEST_LEVELS_METADATA]: {
@@ -532,13 +539,25 @@ class RstestPlugin extends CiPlugin {
    * @param {string} frameworkVersion - The Rstest version.
    * @param {object} [ctx] - Diagnostic channel context.
    * @param {boolean} [ctx.disableTestImpactAnalysis] - Whether TIA is unsupported for this run.
+   * @param {boolean} [ctx.isBrowserOnlyRun] - Whether all active projects run in browser mode.
    * @returns {Record<string, string|undefined>}
    */
   getLibraryCapabilitiesTags (frameworkVersion, ctx = {}) {
-    return getDefaultLibraryCapabilitiesTags(this.constructor.id, frameworkVersion, {
+    const tags = getDefaultLibraryCapabilitiesTags(this.constructor.id, frameworkVersion, {
       omitFailedTestReplay: true,
-      omitTestImpactAnalysis: ctx.disableTestImpactAnalysis,
+      omitTestImpactAnalysis: ctx.disableTestImpactAnalysis || ctx.isBrowserOnlyRun,
     })
+    if (ctx.isBrowserOnlyRun) {
+      return {
+        ...tags,
+        [DD_CAPABILITIES_EARLY_FLAKE_DETECTION]: undefined,
+        [DD_CAPABILITIES_AUTO_TEST_RETRIES]: undefined,
+        [DD_CAPABILITIES_TEST_MANAGEMENT_QUARANTINE]: undefined,
+        [DD_CAPABILITIES_TEST_MANAGEMENT_DISABLE]: undefined,
+        [DD_CAPABILITIES_TEST_MANAGEMENT_ATTEMPT_TO_FIX]: undefined,
+      }
+    }
+    return tags
   }
 
   /**

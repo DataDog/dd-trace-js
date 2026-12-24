@@ -7,6 +7,8 @@ const PROJECT_INDEX_SYMBOL = Symbol.for('dd-trace:rstest-project-index')
 const TEST_EACH_CONTEXT_SYMBOL = Symbol.for('rstest.test.each.context')
 const DYNAMIC_NAME_LEADING_DIGIT_RE = /^\d/
 const DYNAMIC_NAME_FOUR_DIGITS_RE = /\d{4}/
+const NODE_MODULES_RE = /(?:^|[/\\])node_modules(?:[/\\]|$)/
+const RSTEST_TEMP_RE = /[/\\]\.rstest-temp(?:[/\\]|$)/
 const IS_NODE_ENV = typeof process !== 'undefined' && Boolean(process.versions?.node)
 
 const RETRY_THRESHOLDS_MS = [5000, 10_000, 30_000, 300_000]
@@ -36,6 +38,35 @@ function getMonotonicMs () {
 let cachedConfig
 let inspectorSessionPromise
 let nodeUtilFormat = null
+let usesLegacyFormatName = false
+let compiledOutputRoots = []
+
+function isRstestPreV1 (frameworkVersion) {
+  if (typeof frameworkVersion !== 'string' || !frameworkVersion) return false
+  const major = Number.parseInt(frameworkVersion.split('.')[0], 10)
+  return Number.isFinite(major) && major < 1
+}
+
+function isCompiledOutputUrl (url) {
+  if (RSTEST_TEMP_RE.test(url)) return true
+  if (compiledOutputRoots.length === 0) return false
+  let normalizedUrl = normalizePath(url)
+  if (normalizedUrl.startsWith('file://')) {
+    try {
+      normalizedUrl = normalizePath(decodeURIComponent(new URL(url).pathname))
+    } catch {
+      normalizedUrl = normalizedUrl.slice('file://'.length)
+    }
+  }
+  for (const root of compiledOutputRoots) {
+    if (!root) continue
+    const prefix = root.endsWith('/') ? root : `${root}/`
+    if (normalizedUrl === root || normalizedUrl.startsWith(prefix)) {
+      return true
+    }
+  }
+  return false
+}
 
 async function loadConfig () {
   if (cachedConfig !== undefined) return cachedConfig
@@ -207,10 +238,11 @@ async function takeV8Coverage () {
     const entries = []
     for (const script of result) {
       const url = script?.url
-      // Retain compiled bundles (including those emitted under `node_modules/.rstest-temp`)
-      // so the main process can map V8 offsets back to original repository sources via
-      // source maps before excluding `node_modules` paths.
+      // Skip Node builtins and external dependencies under `node_modules`, while retaining
+      // compiled test bundles emitted under `.rstest-temp` or configured `output.distPath.root`
+      // so the main process can map V8 offsets back to original repository sources via source maps.
       if (!url || url.startsWith('node:')) continue
+      if (NODE_MODULES_RE.test(url) && !isCompiledOutputUrl(url)) continue
       const offsets = new Set()
       if (Array.isArray(script.functions)) {
         for (const fn of script.functions) {
@@ -340,31 +372,34 @@ function isSkipError (err) {
   return Boolean(err && typeof err === 'object' && err.name === 'TestSkipError')
 }
 
-function extractTaskMetaFromContext (candidate) {
+function extractTaskFromContext (candidate) {
   if (
     candidate &&
     (typeof candidate === 'object' || typeof candidate === 'function') &&
     candidate.task &&
-    typeof candidate.task === 'object' &&
-    candidate.task.meta &&
-    typeof candidate.task.meta === 'object'
+    typeof candidate.task === 'object'
   ) {
-    return candidate.task.meta
+    return candidate.task
+  }
+  return null
+}
+
+function getActiveTask (args, contextArgIndex = 0) {
+  if (typeof contextArgIndex === 'number' && contextArgIndex >= 0) {
+    const task = extractTaskFromContext(args[contextArgIndex])
+    if (task) return task
+  }
+  const firstTask = extractTaskFromContext(args[0])
+  if (firstTask) return firstTask
+  if (args.length > 1) {
+    return extractTaskFromContext(args.at(-1))
   }
   return null
 }
 
 function getActiveTaskMeta (args, contextArgIndex = 0) {
-  if (typeof contextArgIndex === 'number' && contextArgIndex >= 0) {
-    const meta = extractTaskMetaFromContext(args[contextArgIndex])
-    if (meta) return meta
-  }
-  const firstMeta = extractTaskMetaFromContext(args[0])
-  if (firstMeta) return firstMeta
-  if (args.length > 1) {
-    return extractTaskMetaFromContext(args.at(-1))
-  }
-  return null
+  const task = getActiveTask(args, contextArgIndex)
+  return task && task.meta && typeof task.meta === 'object' ? task.meta : null
 }
 
 function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
@@ -420,8 +455,10 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
     }
 
     // Once a quarantined normal/native-retry repeat exhausts its retry budget and is
-    // suppressed to keep the process green, short-circuit any remaining scheduled repeats.
+    // suppressed to keep the process green, short-circuit any remaining scheduled repeats
+    // (along with their beforeEach/afterEach hooks via `__ddTestOptSkipCurrentAttemptHooks`).
     if (mode === 'normal' && quarantinedTerminallyFailed) {
+      if (taskMeta) taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
       ensureMeta()
       if (isFails) {
         throw new Error('__dd_rstest_fails_pass__')
@@ -431,6 +468,7 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
 
     // EFD short-circuit for extra scheduled repeats beyond duration-determined count.
     if (mode === 'efd' && determinedEfdRetries !== undefined && attemptIdx > determinedEfdRetries) {
+      if (taskMeta) taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
       ensureMeta()
       if (isFails) {
         throw new Error('__dd_rstest_fails_pass__')
@@ -441,6 +479,7 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
     // Dynamic ATR short-circuit for extra scheduled retries beyond duration-determined budget.
     if (mode === 'atr' && isDynamicAtrEnabled && determinedDynamicAtrRetries !== undefined &&
       attemptIdx > determinedDynamicAtrRetries) {
+      if (taskMeta) taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
       ensureMeta()
       if (isQuarantined && !annotations?.mustFail) {
         if (taskMeta) taskMeta.__ddTestOptQuarantinedFailed = true
@@ -523,6 +562,9 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
           efdAbortReason = 'slow'
         }
       }
+      if (determinedEfdRetries !== undefined && attemptIdx >= determinedEfdRetries && taskMeta) {
+        taskMeta.__ddTestOptStopAfterCurrentAttempt = true
+      }
       ensureMeta()
 
       const shouldPassToRunner = attemptIdx < determinedEfdRetries ||
@@ -570,7 +612,19 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
 
       if (effectiveFailed) {
         savedDynamicAtrError = effectiveError
-        if (attemptIdx >= budget && isQuarantined && !annotations?.mustFail) {
+        const runnerRetryIndex = getActiveTask(args, contextArgIndex)?.retryCount
+        const effectiveRetryIdx = Number.isInteger(runnerRetryIndex)
+          ? Math.max(attemptIdx, runnerRetryIndex)
+          : attemptIdx
+        if (
+          isDynamicAtrEnabled &&
+          determinedDynamicAtrRetries !== undefined &&
+          effectiveRetryIdx >= budget &&
+          taskMeta
+        ) {
+          taskMeta.__ddTestOptStopAfterCurrentAttempt = true
+        }
+        if (effectiveRetryIdx >= budget && isQuarantined && !annotations?.mustFail) {
           if (taskMeta) taskMeta.__ddTestOptQuarantinedFailed = true
           if (isFails) {
             throw new Error('__dd_rstest_fails_pass__')
@@ -583,15 +637,21 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
     }
 
     // Normal or native retries (with optional quarantine suppression).
-    // Track failures within the current repeat so each repeat keeps its full native retry budget.
+    // Prefer Rstest's per-repeat `task.retryCount` (which advances even when a hook such as
+    // `afterEach` fails after a passing body) and fall back to our per-repeat body failure count.
     ensureMeta()
     if (effectiveFailed) {
-      const failIdx = repeatFailIndex++
+      const runnerRetryIndex = getActiveTask(args, contextArgIndex)?.retryCount
+      const callbackFailIndex = repeatFailIndex++
+      const failIdx = Number.isInteger(runnerRetryIndex) ? runnerRetryIndex : callbackFailIndex
       if (isQuarantined && !annotations?.mustFail) {
         const nativeBudget = typeof nativeRetryCount === 'number' && nativeRetryCount > 0 ? nativeRetryCount : 0
         if (failIdx >= nativeBudget) {
           quarantinedTerminallyFailed = true
-          if (taskMeta) taskMeta.__ddTestOptQuarantinedFailed = true
+          if (taskMeta) {
+            taskMeta.__ddTestOptQuarantinedFailed = true
+            taskMeta.__ddTestOptStopAfterCurrentAttempt = true
+          }
           if (isFails) {
             throw new Error('__dd_rstest_fails_pass__')
           }
@@ -838,8 +898,8 @@ function replaceIndexSpecifiers (template, index) {
     .replaceAll('__dd_rstest_escaped_pct__', '%%')
 }
 
-function formatParameterizedValue (spec, val) {
-  if (spec === 'c') return ''
+function formatParameterizedValue (spec, val, legacy = usesLegacyFormatName) {
+  if (spec === 'c') return legacy ? String(val) : ''
   if (spec === 'j') {
     try {
       return JSON.stringify(val)
@@ -848,7 +908,7 @@ function formatParameterizedValue (spec, val) {
     }
   }
   if (spec === 's') {
-    if (Array.isArray(val)) return String(val)
+    if (legacy || Array.isArray(val)) return String(val)
     if (val && typeof val === 'object' && nodeUtilFormat) {
       try {
         return nodeUtilFormat('%s', val)
@@ -857,6 +917,7 @@ function formatParameterizedValue (spec, val) {
     return String(val)
   }
   if (spec === 'o' || spec === 'O') {
+    if (legacy) return String(val)
     if (nodeUtilFormat) {
       try {
         return nodeUtilFormat(`%${spec}`, val)
@@ -1542,6 +1603,30 @@ function wrapDescribeCallable (origDescribe, api, config, suiteStack, flags = {}
   })
 }
 
+function wrapLifecycleHook (origHook, isBeforeEach) {
+  if (typeof origHook !== 'function' || origHook[WRAPPED_SYMBOL]) return origHook
+  const wrappedHookRegistrar = function (fn, ...rest) {
+    if (typeof fn !== 'function') {
+      return origHook.call(this, fn, ...rest)
+    }
+    const wrappedCallback = function (...args) {
+      const taskMeta = getActiveTaskMeta(args, 0)
+      if (isBeforeEach) {
+        if (taskMeta?.__ddTestOptStopAfterCurrentAttempt) {
+          taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
+          return
+        }
+      } else if (taskMeta?.__ddTestOptSkipCurrentAttemptHooks) {
+        return
+      }
+      return fn.apply(this, args)
+    }
+    return origHook.call(this, preserveFnSignature(wrappedCallback, fn), ...rest)
+  }
+  Object.defineProperty(wrappedHookRegistrar, WRAPPED_SYMBOL, { value: true })
+  return wrappedHookRegistrar
+}
+
 function getApiContainers () {
   const containers = []
   const byPkgKey = globalThis['@rstest/core']
@@ -1560,6 +1645,9 @@ async function installSetup () {
   const containers = getApiContainers()
   const api = containers[0]
   if (!config || !api) return
+
+  usesLegacyFormatName = isRstestPreV1(config.frameworkVersion)
+  compiledOutputRoots = Array.isArray(config.compiledOutputRoots) ? config.compiledOutputRoots : []
 
   if (IS_NODE_ENV && !nodeUtilFormat) {
     try {
@@ -1609,6 +1697,16 @@ async function installSetup () {
       const orig = container[key]
       if (typeof orig === 'function' && !orig[WRAPPED_SYMBOL]) {
         const wrapped = wrapDescribeCallable(orig, container, config, suiteStack)
+        container[key] = wrapped
+        if (globalThis[key] === orig) {
+          globalThis[key] = wrapped
+        }
+      }
+    }
+    for (const key of ['beforeEach', 'afterEach']) {
+      const orig = container[key]
+      if (typeof orig === 'function' && !orig[WRAPPED_SYMBOL]) {
+        const wrapped = wrapLifecycleHook(orig, key === 'beforeEach')
         container[key] = wrapped
         if (globalThis[key] === orig) {
           globalThis[key] = wrapped
