@@ -231,28 +231,79 @@ function parseSource (file, source) {
 }
 
 /**
- * Check deleted ranges against the original declarations. A hunk can span several
- * adjacent tests, but any uncovered line may have held shared setup.
+ * Only a deletion inside a surviving test needs a gap marker. When a hunk removes
+ * whole declarations, no survivor owns that gap. Other code, even on the same
+ * line as a test, can be shared setup and keeps the file eligible.
  * @param {string} file
  * @param {string} source
- * @param {{ start: number, end: number }[]} ranges
+ * @param {{ start: number, end: number, gap?: number }[]} ranges
+ * @param {number[]} lines
+ * @returns {number[]}
  */
-function removedOnlyTests (file, source, ranges) {
+function getSurvivingTestChanges (file, source, ranges, lines) {
   try {
-    const { declarations } = indexCalls(file, source)
+    const starts = getLineStarts(source)
+    const calls = []
+    visitTestCalls(file, source, ({ start, end }) => calls.push({ start, end }))
+    let deleted
     let index = 0
-    for (const { start, end } of ranges) {
-      let line = start
-      while (line <= end) {
-        while (declarations[index]?.endLine < line) index++
-        const declaration = declarations[index]
-        if (!declaration || declaration.line > line) return false
-        line = declaration.endLine + 1
+    for (const { start, end, gap } of ranges) {
+      const from = starts[start - 1]
+      const to = starts[end] ?? source.length
+      if (from === undefined || end > starts.length) return [0]
+      while (calls[index]?.end <= from) index++
+      let cursor = from
+      let complete = true
+      while (calls[index]?.start < to) {
+        const call = calls[index]
+        if (call.start > cursor && !/^[\s;]*$/.test(source.slice(cursor, call.start))) return [0]
+        if (call.start < from || call.end > to) complete = false
+        cursor = Math.max(cursor, call.end)
+        if (cursor >= to) break
+        index++
+      }
+      if (cursor === from || (cursor < to && !/^[\s;]*$/.test(source.slice(cursor, to)))) return [0]
+      if (gap !== undefined && complete) {
+        deleted ??= new Set()
+        deleted.add(gap)
       }
     }
-    return true
+    return deleted ? lines.filter(line => !deleted.has(line)) : lines
   } catch {
-    return false
+    return [0]
+  }
+}
+
+/** @param {string} source */
+function getLineStarts (source) {
+  const starts = [0]
+  for (const match of source.matchAll(/\r\n|[\n\r\u2028\u2029]/g)) starts.push(match.index + match[0].length)
+  return starts
+}
+
+/**
+ * @param {string} file
+ * @param {string} source
+ * @param {(call: import('estree').CallExpression & { start: number, end: number }, isRow: boolean) => void} visit
+ */
+function visitTestCalls (file, source, visit) {
+  const { query } = require('../../../../vendor/dist/esquery')
+  const program = parseSource(file, source)
+  if (!program) return
+  const rows = new Set()
+  for (const node of query(program, 'VariableDeclarator, CallExpression')) {
+    if (node.type === 'VariableDeclarator') {
+      // Jest and Vitest also allow assigning the result of test.each(...) before calling it.
+      if (node.id.type === 'Identifier' && node.init?.type === 'CallExpression' && isTestDeclaration(node.init)) {
+        rows.add(node.id.name)
+      }
+      continue
+    }
+    const { callee } = node
+    const mochaEach = callee.object?.type === 'CallExpression' && callee.property.name === 'it'
+    const row = callee.type === 'Identifier' && rows.has(callee.name)
+    if (!mochaEach && !row && !isTestDeclaration(callee)) continue
+    visit(node, mochaEach || row || callee.type === 'CallExpression' || callee.type === 'TaggedTemplateExpression')
   }
 }
 
@@ -265,12 +316,7 @@ function indexCalls (file, source) {
   const declarations = []
   const byTitle = new Map()
   let hasComputedTitle = false
-  const { query } = require('../../../../vendor/dist/esquery')
-  const program = parseSource(file, source)
-  if (!program) return { calls, declarations, byTitle }
-
-  const starts = [0]
-  for (const match of source.matchAll(/\r\n|[\n\r\u2028\u2029]/g)) starts.push(match.index + match[0].length)
+  const starts = getLineStarts(source)
 
   /**
    * @param {number} line
@@ -288,19 +334,7 @@ function indexCalls (file, source) {
     if (candidates.at(-1)?.start !== start) candidates.push({ start, open, declaration })
   }
 
-  const rows = new Set()
-  for (const node of query(program, 'VariableDeclarator, CallExpression')) {
-    if (node.type === 'VariableDeclarator') {
-      // Jest and Vitest also allow assigning the result of test.each(...) before calling it.
-      if (node.id.type === 'Identifier' && node.init?.type === 'CallExpression' && isTestDeclaration(node.init)) {
-        rows.add(node.id.name)
-      }
-      continue
-    }
-    const { start, end, callee, arguments: args } = node
-    const mochaEach = callee.object?.type === 'CallExpression' && callee.property.name === 'it'
-    const row = callee.type === 'Identifier' && rows.has(callee.name)
-    if (!mochaEach && !row && !isTestDeclaration(callee)) continue
+  visitTestCalls(file, source, ({ start, end, callee, arguments: args }, parameterized) => {
     const offset = callee.object?.type === 'CallExpression' ? callee.property.start : start
     const line = lineAt(starts, offset)
     const endLine = lineAt(starts, end - 1)
@@ -314,7 +348,7 @@ function indexCalls (file, source) {
     let prefix
     let isRow = false
     if (first?.type === 'TemplateLiteral' && first.expressions.length) prefix = first.quasis[0].value.cooked
-    if (title && (mochaEach || row || callee.type === 'CallExpression' || callee.type === 'TaggedTemplateExpression')) {
+    if (title && parameterized) {
       const placeholder = title.search(/[%$]/)
       if (placeholder !== -1) {
         isRow = true
@@ -334,7 +368,7 @@ function indexCalls (file, source) {
       const method = callee.property?.start ?? callee.end
       addCall(callLine, method - starts[callLine - 1] + 1, open, declaration)
     }
-  }
+  })
   return { calls, declarations, byTitle, hasComputedTitle }
 }
 
@@ -355,11 +389,11 @@ function lineAt (starts, offset) {
 
 module.exports = {
   clearTestSourceCache,
+  getSurvivingTestChanges,
   getTestDeclaration,
   getTestDeclarationLines,
   getTestImpact,
   getTestSourceEnd,
   getUnchangedTestTitles,
   isTestImpacted,
-  removedOnlyTests,
 }

@@ -754,6 +754,7 @@ describe('getGitDiff', () => {
     cachedExecStub.resetHistory()
     getGitDiff('base-commit', 'target-commit', undefined, { paths: ['src/a.js'], skipFetchCheck: true })
     sinon.assert.calledWith(cachedExecStub, 'git', [
+      '--literal-pathspecs',
       '-c',
       'core.quotepath=false',
       'diff',

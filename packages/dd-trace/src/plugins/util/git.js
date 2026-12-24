@@ -454,6 +454,8 @@ function buildDiffFlags (baseCommit, targetCommit, options) {
     flags.push(targetCommit)
   }
   if (!options?.nameOnly && options?.paths?.length) {
+    // Discovered spec names can contain glob characters, e.g. route parameters in brackets.
+    flags.unshift('--literal-pathspecs')
     flags.push('--', ...options.paths)
   }
   return flags

@@ -995,6 +995,47 @@ describe('selected checkout context', () => {
     assert.deepStrictEqual(impacts, expected)
   })
 
+  it('drops only complete test deletions and keeps other edits and shared deletions', async () => {
+    const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
+    const first = 'it("first", fn)'
+    const last = 'it("last", fn)'
+    const removed = ['it("deleted", () => {', '  check()', '});']
+    const body = ['it("edited", () => {', '  keep()', '  remove()', '})']
+    const files = {
+      'middle.js': [first, ...removed, last],
+      'multiple.js': [first, '', ...removed, '', 'it.skip("other", fn)', last],
+      'separate.js': [first, ...removed, ...body, last],
+      'setup.js': [first, ...removed, 'installSharedSetup()', last],
+      'same-line.js': [first, 'installSharedSetup(); it("deleted", fn)', last],
+      'literal[1].js': [first, ...removed, last],
+      'literal1.js': [first, 'installSharedSetup()', last],
+    }
+    const write = (name, lines) => fs.writeFileSync(path.join(root, name), `${lines.join('\n')}\n`)
+    for (const [name, lines] of Object.entries(files)) write(name, lines)
+    git(root, ['add', '--', '*.js'])
+    git(root, ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'commit', '--no-verify', '-m', 'add declarations'])
+    const base = git(root, ['rev-parse', 'HEAD'])
+    for (const name of Object.keys(files)) write(name, [first, last])
+    write('separate.js', [first, body[0], body[1], body[3], last])
+    assert.match(git(root, ['diff', '-U0', '--', 'middle.js']), /@@ -2,3 \+1,0 @@/)
+    const modified = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': base },
+      gitRoot: root,
+      testFramework: 'mocha',
+      candidateFiles: Object.keys(files).filter(name => name !== 'literal1.js'),
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    assert.deepStrictEqual(modified, {
+      'middle.js': [],
+      'multiple.js': [],
+      'separate.js': [3.5],
+      'setup.js': [0],
+      'same-line.js': [0],
+      'literal[1].js': [],
+    })
+  })
+
   for (const scoped of [false, true]) {
     it(`preserves declaration impact without Git diff prefixes (scoped=${scoped})`, async () => {
       const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
@@ -1323,7 +1364,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'line-v5',
+          'line-v6',
           null,
         ])
         cacheFilePaths.push(getCachePath(expectedKey))
@@ -1370,7 +1411,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'line-v5',
+          'line-v6',
           null,
         ])
         cacheFilePaths.push(getCachePath(newExpectedKey))

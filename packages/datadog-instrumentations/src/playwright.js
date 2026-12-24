@@ -128,8 +128,7 @@ let knownTests = {}
 let isTestManagementTestsEnabled = false
 let testManagementAttemptToFixRetries = 0
 let testManagementTests = {}
-let isImpactedTestsEnabled = false
-let modifiedFiles = {}
+let impactRepositoryRoot
 let playwrightRunSummary
 let recordedTestOptimizationExecutions = new Set()
 let testsReportedInGenerateSummary = new Set()
@@ -2064,15 +2063,14 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
     flakyTestRetriesCount = 0
     isDynamicAtrEnabled = false
     dynamicAtrBuckets = undefined
+    impactRepositoryRoot = undefined
     if (!libraryConfigurationCh.hasSubscribers) {
       // Instrumentation hooks still run when the plugin is disabled between runs.
       isKnownTestsEnabled = false
       isEarlyFlakeDetectionEnabled = false
       isTestManagementTestsEnabled = false
-      isImpactedTestsEnabled = false
       knownTests = {}
       testManagementTests = {}
-      modifiedFiles = {}
       return runAllTests.apply(this, arguments)
     }
 
@@ -2117,8 +2115,9 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
       isFailureVideoUploadSupported,
     })
 
+    const isTestOptimizationSupported = satisfies(playwrightVersion, MINIMUM_SUPPORTED_VERSION_RANGE_EFD)
     try {
-      const { err, libraryConfig } = await getChannelPromise(
+      const { err, libraryConfig, repositoryRoot } = await getChannelPromise(
         libraryConfigurationCh,
         { frameworkVersion: playwrightVersion }
       )
@@ -2133,13 +2132,14 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
         dynamicAtrBuckets = libraryConfig.dynamicAtrBuckets
         isTestManagementTestsEnabled = libraryConfig.isTestManagementEnabled
         testManagementAttemptToFixRetries = libraryConfig.testManagementAttemptToFixRetries
-        isImpactedTestsEnabled = libraryConfig.isImpactedTestsEnabled
+        if (isTestOptimizationSupported && libraryConfig.isImpactedTestsEnabled) {
+          impactRepositoryRoot = repositoryRoot || process.cwd()
+        }
       }
     } catch (e) {
       isEarlyFlakeDetectionEnabled = false
       isKnownTestsEnabled = false
       isTestManagementTestsEnabled = false
-      isImpactedTestsEnabled = false
       log.error('Playwright session start error', e)
     }
 
@@ -2149,22 +2149,17 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
       isFailureVideoUploadSupported,
     })
 
-    const isTestOptimizationSupported = satisfies(playwrightVersion, MINIMUM_SUPPORTED_VERSION_RANGE_EFD)
     const shouldGetKnownTests = isKnownTestsEnabled && isTestOptimizationSupported
     const shouldGetTestManagementTests = isTestManagementTestsEnabled && isTestOptimizationSupported
-    const shouldGetImpactedTests = isImpactedTestsEnabled && isTestOptimizationSupported
 
     const {
       knownTestsResponse,
       testManagementTestsResponse,
-      modifiedFilesResponse,
     } = await getTestOptimizationRequestResults({
       isKnownTestsEnabled: shouldGetKnownTests,
       isTestManagementTestsEnabled: shouldGetTestManagementTests,
-      isImpactedTestsEnabled: shouldGetImpactedTests,
       getKnownTests: () => getChannelPromise(knownTestsCh),
       getTestManagementTests: () => getChannelPromise(testManagementTestsCh),
-      getModifiedFiles: () => getChannelPromise(modifiedFilesCh),
     })
 
     if (shouldGetKnownTests) {
@@ -2201,21 +2196,6 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
       } catch (err) {
         isTestManagementTestsEnabled = false
         log.error('Playwright test management tests error', err)
-      }
-    }
-
-    if (shouldGetImpactedTests) {
-      try {
-        const { err, modifiedFiles: receivedModifiedFiles } =
-          modifiedFilesResponse || await getChannelPromise(modifiedFilesCh)
-        if (err) {
-          isImpactedTestsEnabled = false
-        } else {
-          modifiedFiles = receivedModifiedFiles
-        }
-      } catch (err) {
-        isImpactedTestsEnabled = false
-        log.error('Playwright impacted tests error', err)
       }
     }
 
@@ -2276,6 +2256,7 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
       }
       restoreReporterConsoleError?.()
       activeDispatcher = undefined
+      impactRepositoryRoot = undefined
     }
 
     // Tests that have only skipped tests may reach this point
@@ -2574,7 +2555,8 @@ createRootSuiteCh.subscribe({
     if (ctx.error) {
       return
     }
-    processRootSuite(ctx.result || ctx.arguments?.[0])
+    // Orchestrion returns ctx.result from the promise chain, so dispatch waits for the scoped patch.
+    ctx.result = processRootSuite(ctx.result, ctx.arguments?.[0])
   },
 })
 
@@ -2881,18 +2863,38 @@ function applyRetriesToTests (
   }
 }
 
-function processRootSuite (createRootSuiteReturnValue) {
-  if (!createRootSuiteReturnValue) {
-    return createRootSuiteReturnValue
+/**
+ * @param {Array<{ _requireFile?: string, location?: { file?: string } }>} tests
+ * @param {string} repositoryRoot
+ */
+async function getModifiedFilesForTests (tests, repositoryRoot) {
+  const files = new Set()
+  for (const test of tests) {
+    // A change to shared setup in the loading suite can also affect imported declarations.
+    if (test._requireFile) files.add(test._requireFile)
+    if (test.location?.file) files.add(test.location.file)
   }
+  // An empty candidate list would request a repository-wide patch.
+  if (!files.size) return
 
-  // From v1.56.0 on, createRootSuite returns `{ rootSuite, topLevelProjects }`
-  const rootSuite = createRootSuiteReturnValue.rootSuite || createRootSuiteReturnValue
+  try {
+    const candidateFiles = Array.from(files, file => getTestSuitePath(file, repositoryRoot))
+    const response = await getChannelPromise(modifiedFilesCh, { candidateFiles })
+    if (!response?.err) return response?.modifiedFiles
+  } catch (err) {
+    log.error('Playwright impacted tests error: %s', err)
+  }
+}
+
+async function processRootSuite (createRootSuiteReturnValue, testRun) {
+  // Playwright 1.56 wrapped the returned suite; 1.60+ assigns it to testRun and returns void.
+  const rootSuite = createRootSuiteReturnValue?.rootSuite ?? createRootSuiteReturnValue ?? testRun?.rootSuite
   if (typeof rootSuite?.allTests !== 'function') {
     return createRootSuiteReturnValue
   }
 
   const allTests = rootSuite.allTests()
+  const modifiedFiles = impactRepositoryRoot && await getModifiedFilesForTests(allTests, impactRepositoryRoot)
   const excludedSerialSuites = new Set()
   for (const test of allTests) {
     if (!getTestAnnotations(test.fn).noAutoRetry) continue
@@ -2965,7 +2967,8 @@ function processRootSuite (createRootSuiteReturnValue) {
 
   const efdTests = new Set()
   const serialSuites = new Set()
-  if (isImpactedTestsEnabled) {
+  const impactedFiles = new Set()
+  if (modifiedFiles) {
     for (const test of allTests) {
       isModifiedCh.publish({
         filePath: test._requireFile,
@@ -2974,7 +2977,9 @@ function processRootSuite (createRootSuiteReturnValue) {
         modifiedFiles,
         onDone: (isModified) => { test._ddIsModified = isModified },
       })
-      if (!test._ddIsModified || !shouldRunEarlyFlakeDetection() || test._ddIsAutomaticRetryExcluded ||
+      if (!test._ddIsModified) continue
+      if (isKnownTestsEnabled) impactedFiles.add(test._requireFile)
+      if (!shouldRunEarlyFlakeDetection() || test._ddIsAutomaticRetryExcluded ||
         test.expectedStatus === 'skipped' || test._ddIsAttemptToFix) continue
       const serial = getOutermostSerialSuite(test)
       if (serial) serialSuites.add(serial)
@@ -3003,7 +3008,10 @@ function processRootSuite (createRootSuiteReturnValue) {
       if (!newTest._ddIsAutomaticRetryExcluded &&
         shouldRunEarlyFlakeDetection() && newTest.expectedStatus !== 'skipped' &&
         !newTest._ddIsAttemptToFix) {
-        efdTests.add(newTest)
+        // The edited declaration can be outside the new dependent's serial group.
+        const serial = impactedFiles.has(newTest._requireFile) && getOutermostSerialSuite(newTest)
+        if (serial) serialSuites.add(serial)
+        else efdTests.add(newTest)
       }
     }
   }

@@ -4426,12 +4426,14 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
 
     for (const [scenario, parallel] of [
       ['body', false], ['body', true], ['header and body', false], ['replace shared setup', false],
+      ['delete standalone test', false],
     ]) {
       const run = parallel ? parallelIt : it
       run(`checks impact with duplicate titles (${scenario}, parallel=${parallel})`, async () => {
         const known = ['first same title', 'edited', 'second same title', 'known one', 'known two', 'known three']
           .map(name => `ranges ${name}`)
         const shared = scenario === 'replace shared setup'
+        const deleted = scenario === 'delete standalone test'
         if (shared) known.push('ranges inserted')
         const files = ['./test-impacted-test/duplicate-titles']
         if (parallel) files.push('./test-impacted-test/parallel-helper')
@@ -4452,6 +4454,7 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
           let updated = source.replace('1 + 2', '2 + 1')
           if (scenario === 'header and body') updated = updated.replace('function ()', 'function()')
           if (shared) updated = source.replace('registerSetup(() => {})', "it('inserted', () => {\n    return 1\n  })")
+          if (deleted) updated = source.replace("  it('known two', () => {})\n", '')
           fs.writeFileSync(file, updated)
           childProcess = exec(runTestsCommand, {
             cwd,
@@ -4468,10 +4471,14 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
               const events = payloads.flatMap(({ payload }) => payload.events)
               const tests = events.filter(event => event.type === 'test' &&
                 event.content.meta[TEST_SOURCE_FILE] === duplicateSuite).map(event => event.content.meta)
-              assert.strictEqual(tests.length, shared ? 24 : 11)
+              assert.strictEqual(tests.length, shared ? 24 : deleted ? 8 : 11)
               for (const name of [...known, 'ranges new']) {
                 const attempts = tests.filter(meta => meta[TEST_NAME] === name)
-                const edited = shared || name === 'ranges edited'
+                if (deleted && name === 'ranges known two') {
+                  assert.strictEqual(attempts.length, 0)
+                  continue
+                }
+                const edited = shared || (!deleted && name === 'ranges edited')
                 const added = name === 'ranges new'
                 assert.strictEqual(attempts.length, edited || added ? 3 : 1, name)
                 for (const [index, meta] of attempts.entries()) {

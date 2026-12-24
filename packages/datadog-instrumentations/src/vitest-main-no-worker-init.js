@@ -8,6 +8,7 @@ const satisfies = require('../../../vendor/dist/semifies')
 const { getDynamicAtrRetryCount } = require('../../dd-trace/src/ci-visibility/dynamic-atr-retries')
 const { EMPTY_EFD_RETRY_POLICY, hasEfdRetries } = require('../../dd-trace/src/ci-visibility/efd-retry-policy')
 const { RUM_TEST_EXECUTION_ID_COOKIE_NAME } = require('../../dd-trace/src/ci-visibility/rum')
+const { clearTestSourceCache } = require('../../dd-trace/src/ci-visibility/test-source')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../dd-trace/src/config/helper')
 const log = require('../../dd-trace/src/log')
 const {
@@ -851,6 +852,8 @@ function createMainProcessReporter (reporterState) {
       runState.finishedTaskIds.clear()
       runState.taskAttemptStatuses.clear()
       runState.tasksWithRecordedFinalAttempt.clear()
+      // Watch reruns reuse the session, so cached titles can point to pre-edit declarations.
+      clearTestSourceCache()
     },
 
     onFinished (files) {

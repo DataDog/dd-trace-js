@@ -6,7 +6,7 @@ const { URL } = require('url')
 const { stripVTControlCharacters } = require('node:util')
 const { getLageTestSessionName } = require('../../ci-visibility/lage')
 const resolveRunfilePath = require('../../ci-visibility/resolve-runfile-path')
-const { getTestSourceEnd, removedOnlyTests } = require('../../ci-visibility/test-source')
+const { getSurvivingTestChanges, getTestSourceEnd } = require('../../ci-visibility/test-source')
 const log = require('../../log')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../config/helper')
 const { decodeFileUrl, getSegment } = require('../../util')
@@ -3531,8 +3531,12 @@ async function getModifiedFilesForCheckout ({
     }
     for (const [file, { id, ranges }] of removals) {
       const original = originals?.get(id)
-      if (original === undefined) patchUnavailable = true
-      if (original === undefined || !removedOnlyTests(file, original, ranges)) modified[file] = [0]
+      if (original === undefined) {
+        patchUnavailable = true
+        modified[file] = [0]
+      } else {
+        modified[file] = getSurvivingTestChanges(file, original, ranges, modified[file])
+      }
     }
     return modified
   }
@@ -3567,7 +3571,7 @@ async function getModifiedFilesForCheckout ({
     pullRequestBaseBranchHeadSha || '',
     ciGitMergeCommitSha || '',
     hasExplicitBaseBranchOverride,
-    isLineLevel ? (testFramework === 'cucumber' ? 'line-v2' : 'line-v5') : 'file',
+    isLineLevel ? (testFramework === 'cucumber' ? 'line-v2' : 'line-v6') : 'file',
     normalizedCandidateFiles || null,
   ])
 
@@ -3591,7 +3595,7 @@ async function getModifiedFilesForCheckout ({
 
 /**
  * @param {string} diff
- * @param {Map<string, { id?: string, ranges: { start: number, end: number }[] }>} [removals]
+ * @param {Map<string, { id?: string, ranges: { start: number, end: number, gap?: number }[] }>} [removals]
  */
 function getModifiedFilesFromDiff (diff, removals) {
   if (!diff) return null
@@ -3634,7 +3638,11 @@ function getModifiedFilesFromDiff (diff, removals) {
       if (removals && removed && /\.[cm]?[jt]sx?$/i.test(currentFile)) {
         if (!removals.has(currentFile)) removals.set(currentFile, { id, ranges: [] })
         const oldStart = Number(lineMatch.groups.oldStart)
-        removals.get(currentFile).ranges.push({ start: oldStart, end: oldStart + removed - 1 })
+        removals.get(currentFile).ranges.push({
+          start: oldStart,
+          end: oldStart + removed - 1,
+          gap: count === 0 ? start + 0.5 : undefined,
+        })
       }
       for (let j = 0; j < count; j++) result[currentFile].push(start + j)
     }

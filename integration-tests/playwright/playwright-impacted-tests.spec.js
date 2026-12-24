@@ -36,6 +36,7 @@ const { PLAYWRIGHT_VERSION } = process.env
 const NUM_RETRIES_EFD = 3
 const IMPACTED_SOURCE = 'ci-visibility/playwright-tests-impacted-tests/impacted-cases.js'
 const SERIAL_SOURCE = 'ci-visibility/playwright-serial-impacted/serial-test.js'
+const NEW_SERIAL_SOURCE = 'ci-visibility/playwright-serial-new/serial-new-test.js'
 const CHANGED_TEST = 'impacted test should be impacted'
 const UNCHANGED_TEST = 'impacted test unchanged sibling'
 
@@ -116,7 +117,9 @@ versions.forEach((version) => {
         const serial = path.join(cwd, SERIAL_SOURCE)
         fs.writeFileSync(serial, fs.readFileSync(serial, 'utf8')
           .replace('toBe(true)', 'toBeTruthy()').replace('1 + 1', '2 + 0'))
-        execSync(`git add ${IMPACTED_SOURCE} ${SERIAL_SOURCE}`, { cwd, stdio: 'ignore' })
+        const newSerial = path.join(cwd, NEW_SERIAL_SOURCE)
+        fs.writeFileSync(newSerial, fs.readFileSync(newSerial, 'utf8').replace('1 + 1', '2 + 0'))
+        execSync(`git add ${IMPACTED_SOURCE} ${SERIAL_SOURCE} ${NEW_SERIAL_SOURCE}`, { cwd, stdio: 'ignore' })
         execSync('git commit -m "modify selected test bodies" --no-verify', { cwd, stdio: 'ignore' })
       })
 
@@ -202,9 +205,10 @@ versions.forEach((version) => {
         }
       }
 
-      for (const { scenario, newPrerequisite, slowMember, slowRetries = 1, atf, faulty, staticSkip } of [
+      for (const { scenario, newPrerequisite, newDependent, slowMember, slowRetries = 1, atf, faulty, staticSkip } of [
         { scenario: 'known prerequisite' },
         { scenario: 'new prerequisite', newPrerequisite: true },
+        { scenario: 'new dependent with only an independent edit', newDependent: true },
         { scenario: 'statically skipped sibling', staticSkip: true },
         { scenario: 'faulty session', faulty: true },
         { scenario: 'slow prerequisite', slowMember: 'prerequisite' },
@@ -214,9 +218,11 @@ versions.forEach((version) => {
       ]) {
         it(`never retries a serial dependent alone (${scenario})`, async (receiver, run) => {
           const names = ['serial prerequisite', 'serial nested dependent', 'independent']
-          const known = newPrerequisite ? names.slice(1) : [...names]
+          const source = newDependent ? NEW_SERIAL_SOURCE : SERIAL_SOURCE
+          const newName = newPrerequisite ? names[0] : newDependent ? names[1] : undefined
+          const known = names.filter(name => name !== newName)
           if (staticSkip) known.push('serial skipped sibling')
-          receiver.setKnownTests({ playwright: faulty ? {} : { 'serial-test.js': known } })
+          receiver.setKnownTests({ playwright: faulty ? {} : { [path.basename(source)]: known } })
           if (atf) {
             receiver.setTestManagementTests({
               playwright: {
@@ -238,7 +244,7 @@ versions.forEach((version) => {
             cwd,
             env: {
               ...getCiVisAgentlessConfig(receiver.port),
-              TEST_DIR: path.dirname(SERIAL_SOURCE),
+              TEST_DIR: path.dirname(source),
               SLOW_SERIAL_MEMBER: slowMember,
               STATIC_SERIAL_SKIP: staticSkip ? '1' : undefined,
               PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
@@ -272,8 +278,9 @@ versions.forEach((version) => {
                 assert.strictEqual(attempts.filter(meta => meta[TEST_FINAL_STATUS] === 'pass').length, 1, name)
                 for (const meta of attempts) {
                   assert.strictEqual(meta[TEST_STATUS], 'pass', name)
-                  assert.strictEqual(meta[TEST_IS_MODIFIED], index === 0 ? undefined : 'true', name)
-                  assert.strictEqual(meta[TEST_IS_NEW], newPrerequisite && index === 0 ? 'true' : undefined, name)
+                  const modified = index === 2 || (index === 1 && !newDependent)
+                  assert.strictEqual(meta[TEST_IS_MODIFIED], modified ? 'true' : undefined, name)
+                  assert.strictEqual(meta[TEST_IS_NEW], name === newName ? 'true' : undefined, name)
                 }
               }
             })
