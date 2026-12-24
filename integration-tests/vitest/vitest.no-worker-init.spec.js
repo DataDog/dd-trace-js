@@ -2838,15 +2838,17 @@ describe('impacted test', () => {
               url === '/api/v2/citestcov' ||
               url === '/api/v2/ci/tests/skippable',
             payloads => {
-              assert.strictEqual(payloads.some(({ url }) => url === '/api/v2/citestcov'), false)
-              assert.strictEqual(payloads.some(({ url }) => url === '/api/v2/ci/tests/skippable'), false)
+              // TIA is available for VM pools in default mode; no-worker mode still disables it.
+              const isTiaExpected = !noWorkerInitRequested
+              assert.strictEqual(payloads.some(({ url }) => url === '/api/v2/citestcov'), isTiaExpected)
+              assert.strictEqual(payloads.some(({ url }) => url === '/api/v2/ci/tests/skippable'), isTiaExpected)
 
               const cyclePayloads = payloads.filter(({ url }) => url === '/api/v2/citestcycle')
               const metadataDicts = cyclePayloads.flatMap(({ payload }) => payload.metadata)
               assert.ok(metadataDicts.length > 0, `Expected ${metadataDicts.length} > 0`)
               metadataDicts.forEach(metadata => {
                 assert.ok(!Object.hasOwn(metadata.test, DD_CAPABILITIES_FAILED_TEST_REPLAY))
-                assert.ok(!Object.hasOwn(metadata.test, DD_CAPABILITIES_TEST_IMPACT_ANALYSIS))
+                assert.strictEqual(Object.hasOwn(metadata.test, DD_CAPABILITIES_TEST_IMPACT_ANALYSIS), isTiaExpected)
               })
 
               const events = getEvents(cyclePayloads)
