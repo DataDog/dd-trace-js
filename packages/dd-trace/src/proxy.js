@@ -406,7 +406,7 @@ class Tracer extends NoopProxy {
         return provider
       },
       configurable: true,
-      enumerable: true,
+      enumerable: false,
     })
   }
 
