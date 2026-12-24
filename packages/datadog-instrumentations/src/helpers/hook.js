@@ -11,7 +11,8 @@ const { isNodeBuiltinModuleName } = require('./shared-utils')
 
 const VERSION_CACHE_IDLE_TIMEOUT_MS = 1000
 // The experimental Bun ESM/CJS instrumentation loads the CommonJS files of instrumented packages itself.
-const isRequireHookEnabled = process.versions.bun === undefined || !require('./bun/state').lock()
+const bunState = process.versions.bun === undefined ? undefined : require('./bun/state')
+const isRequireHookEnabled = !bunState?.lock()
 
 /**
  * @param {string} moduleBaseDir
@@ -19,7 +20,8 @@ const isRequireHookEnabled = process.versions.bun === undefined || !require('./b
  */
 function getVersion (moduleBaseDir) {
   if (moduleBaseDir) {
-    return requirePackageJson(moduleBaseDir, /** @type {import('module').Module} */ (module)).version
+    return bunState?.getBundledVersion(moduleBaseDir) ??
+      requirePackageJson(moduleBaseDir, /** @type {import('module').Module} */ (module)).version
   }
 
   // In a packaged Electron binary, built-in modules (like 'electron', 'electron/main') have no

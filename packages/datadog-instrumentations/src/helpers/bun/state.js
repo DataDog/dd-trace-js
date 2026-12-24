@@ -8,6 +8,23 @@ let active = false
 let locked = false
 /** @type {(() => void)|undefined} */
 let instrumentBuiltinsFn
+/** @type {Map<string, string>|undefined} */
+let bundledVersions
+
+/**
+ * Standalone builds have no package.json on disk for import-in-the-middle hooks.
+ * @param {string} baseDir
+ * @param {string} version
+ */
+function registerVersion (baseDir, version) {
+  bundledVersions ??= new Map()
+  bundledVersions.set(baseDir, version)
+}
+
+/** @param {string} baseDir */
+function getBundledVersion (baseDir) {
+  return bundledVersions?.get(baseDir)
+}
 
 function isActive () {
   return active
@@ -45,4 +62,4 @@ function instrumentBuiltins () {
   fn?.()
 }
 
-module.exports = { activate, instrumentBuiltins, isActive, isLocked, lock }
+module.exports = { activate, instrumentBuiltins, isActive, isLocked, lock, registerVersion, getBundledVersion }
