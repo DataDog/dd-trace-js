@@ -33,6 +33,9 @@ const {
   VITEST_WORKER_TRACE_PAYLOAD_CODE,
   VITEST_WORKER_COVERAGE_PAYLOAD_CODE,
   VITEST_WORKER_TELEMETRY_PAYLOAD_CODE,
+  NODE_TEST_WORKER_TRACE_PAYLOAD_CODE,
+  NODE_TEST_WORKER_LOGS_PAYLOAD_CODE,
+  NODE_TEST_WORKER_TELEMETRY_PAYLOAD_CODE,
 } = require('../../../../src/plugins/util/test')
 
 function makeSpan (type = 'test', name = 'vitest.test') {
@@ -390,6 +393,39 @@ describe('CI Visibility Test Worker Exporter', () => {
       playwrightWorkerExporter.export(trace)
       playwrightWorkerExporter.flush()
       sinon.assert.notCalled(send)
+    })
+  })
+
+  context('when the process is a node:test worker', () => {
+    beforeEach(() => {
+      process.env._DD_TEST_OPTIMIZATION_NODE_TEST_WORKER = '1'
+    })
+
+    afterEach(() => {
+      delete process.env._DD_TEST_OPTIMIZATION_NODE_TEST_WORKER
+    })
+
+    it('sends traces, logs and telemetry with their own codes', () => {
+      const trace = [makeSpan('test', 'first')]
+      const logMessage = { message: 'test log' }
+      const telemetry = { type: 'ciVisEvent', name: 'test_event' }
+      const exporter = new TestWorkerCiVisibilityExporter()
+
+      exporter.export(trace)
+      exporter.exportDiLogs({}, logMessage)
+      exporter.exportTelemetry(telemetry)
+      exporter.flush()
+
+      const messages = new Map(send.args.map(([[code, data]]) => [code, data]))
+      assert.deepStrictEqual([...messages.keys()].sort(), [
+        NODE_TEST_WORKER_TRACE_PAYLOAD_CODE,
+        NODE_TEST_WORKER_LOGS_PAYLOAD_CODE,
+        NODE_TEST_WORKER_TELEMETRY_PAYLOAD_CODE,
+      ])
+      assert.deepStrictEqual(
+        messages.get(NODE_TEST_WORKER_TRACE_PAYLOAD_CODE),
+        JSON.parse(JSON.stringify([trace]))
+      )
     })
   })
 

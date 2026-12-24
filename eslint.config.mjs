@@ -67,6 +67,7 @@ const PROCESS_ENV_DISABLE_ALLOW_FILES = [
   'packages/datadog-instrumentations/src/helpers/bundler-log.js',
   'packages/datadog-instrumentations/src/cypress-config.js',
   'packages/datadog-instrumentations/src/mocha/main.js',
+  'packages/datadog-instrumentations/src/node-test.js', // Keeps its worker marker from reaching other processes.
   'packages/datadog-instrumentations/src/vitest.js',
   'packages/dd-trace/src/ci-visibility/test-optimization-cache.js',
   'packages/dd-trace/src/ci-visibility/test-optimization-http-cache.js',
@@ -1202,6 +1203,17 @@ export default [
     files: ['packages/datadog-plugin-jest/test/fixtures/**/*.js'],
     rules: {
       'jsdoc/valid-types': 'off',
+    },
+  },
+  {
+    name: 'dd-trace/test-optimization/node-test-fixtures',
+    files: [
+      'integration-tests/ci-visibility/automatic-log-submission-node-test/**/*.js',
+      'integration-tests/ci-visibility/node-test/**/*.{js,mjs}',
+    ],
+    rules: {
+      'jsdoc/valid-types': 'off', // The `@datadog {"unskippable": true}` tag is not a type.
+      'n/no-unsupported-features/node-builtins': 'off', // They only run where node:test is supported.
     },
   },
   {

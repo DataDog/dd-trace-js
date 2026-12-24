@@ -111,6 +111,7 @@ describe('CiPlugin', () => {
     ['mocha_worker', 'mocha'],
     ['cucumber_worker', 'cucumber'],
     ['playwright_worker', 'playwright'],
+    ['node_test_worker', 'node-test'],
   ]) {
     it(`defers git, repository root, and CODEOWNERS discovery in ${framework} workers`, () => {
       const cwd = sinon.stub(process, 'cwd').returns('/worker-cwd')

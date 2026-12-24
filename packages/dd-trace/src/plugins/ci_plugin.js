@@ -135,6 +135,7 @@ const FRAMEWORK_TO_TRIMMED_COMMAND = {
   cucumber: 'cucumber-js',
   playwright: 'playwright test',
   jest: 'jest',
+  'node-test': 'node --test',
   webdriverio: 'wdio',
 }
 
@@ -144,6 +145,7 @@ const WORKER_EXPORTER_TO_TEST_FRAMEWORK = {
   cucumber_worker: 'cucumber',
   mocha_worker: 'mocha',
   playwright_worker: 'playwright',
+  node_test_worker: 'node-test',
 }
 
 const TEST_FRAMEWORKS_TO_SKIP_GIT_METADATA_EXTRACTION = new Set([
@@ -152,7 +154,11 @@ const TEST_FRAMEWORKS_TO_SKIP_GIT_METADATA_EXTRACTION = new Set([
   'mocha',
   'cucumber',
   'playwright',
+  'node-test',
 ])
+
+// These frameworks do not merge the line coverage of skipped suites into the session coverage.
+const TEST_FRAMEWORKS_WITHOUT_LINE_COVERAGE_BACKFILL = new Set(['vitest', 'node-test'])
 
 function withTimeout (promise, timeoutMs) {
   return new Promise(resolve => {
@@ -308,7 +314,7 @@ module.exports = class CiPlugin extends Plugin {
         {
           ...this.testConfiguration,
           isCoverageReportUploadEnabled: this.libraryConfig?.isCoverageReportUploadEnabled,
-          isLineCoverageSupported: this.constructor.id !== 'vitest',
+          isLineCoverageSupported: !TEST_FRAMEWORKS_WITHOUT_LINE_COVERAGE_BACKFILL.has(this.constructor.id),
         },
         (err, skippableSuites, itrCorrelationId, skippableSuitesCoverage) => {
           if (err) {
@@ -795,9 +801,9 @@ module.exports = class CiPlugin extends Plugin {
 
     for (let i = 0; i < trace.length; i++) {
       const span = trace[i]
-      // Only test hooks run in Cucumber and Mocha workers, so the test events do not have the
+      // Only test hooks run in Cucumber, Mocha and node:test workers, so the test events do not have the
       // test session, test module and test suite ids. We have to update them in the main process.
-      if (span.name !== 'cucumber.test' && span.name !== 'mocha.test') continue
+      if (span.name !== 'cucumber.test' && span.name !== 'mocha.test' && span.name !== 'node-test.test') continue
 
       const testFramework = this.testFramework || this.constructor.id
       const meta = span.meta

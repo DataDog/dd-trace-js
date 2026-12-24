@@ -150,6 +150,7 @@
 /packages/datadog-plugin-cypress/ @DataDog/ci-app-libraries
 /packages/datadog-plugin-playwright/ @DataDog/ci-app-libraries
 /packages/datadog-plugin-vitest/ @DataDog/ci-app-libraries
+/packages/datadog-plugin-node-test/ @DataDog/ci-app-libraries
 /packages/datadog-plugin-nyc/ @DataDog/ci-app-libraries
 /packages/dd-trace/src/plugins/util/git.js @DataDog/ci-app-libraries
 /packages/dd-trace/src/plugins/ci_plugin.js @DataDog/ci-app-libraries
@@ -200,6 +201,8 @@
 /packages/datadog-instrumentations/src/vitest-main-no-worker-init.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/src/vitest-util.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/src/vitest-worker.js @DataDog/ci-app-libraries
+/packages/datadog-instrumentations/src/node-test.js @DataDog/ci-app-libraries
+/packages/datadog-instrumentations/src/node-test/ @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/src/cucumber-worker-threads.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/src/cypress-config.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/src/cypress-legacy-finalizers.js @DataDog/ci-app-libraries
@@ -209,6 +212,7 @@
 /packages/datadog-instrumentations/src/nyc.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/src/jest/coverage-backfill.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/test/vitest-main.spec.js @DataDog/ci-app-libraries
+/packages/datadog-instrumentations/test/node-test/ @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/test/webdriverio.spec.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/test/nyc.spec.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/test/fixtures/jasmine-core.js @DataDog/ci-app-libraries
@@ -222,6 +226,7 @@
 /integration-tests/mocha/ @DataDog/ci-app-libraries
 /integration-tests/playwright/ @DataDog/ci-app-libraries
 /integration-tests/vitest/ @DataDog/ci-app-libraries
+/integration-tests/node-test/ @DataDog/ci-app-libraries
 /integration-tests/webdriverio/ @DataDog/ci-app-libraries
 /integration-tests/vitest.config.mjs @DataDog/ci-app-libraries
 /integration-tests/vitest.second-project.config.mjs @DataDog/ci-app-libraries

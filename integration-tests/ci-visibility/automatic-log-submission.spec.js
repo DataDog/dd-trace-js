@@ -20,6 +20,7 @@ const webAppServer = require('./web-app-server')
 
 const isLatestCucumberSupported = NODE_MAJOR === 22 || NODE_MAJOR === 24 || NODE_MAJOR >= 26
 const playwrightDependency = `@playwright/test@${getLatestPlaywrightSpecifier()}`
+const supportsNodeTestForceExit = NODE_MAJOR >= 22
 const vitestDependency = NODE_MAJOR <= 18 ? 'vitest@3.2.6' : 'vitest'
 
 describe('test optimization automatic log submission', () => {
@@ -101,6 +102,22 @@ describe('test optimization automatic log submission', () => {
         DD_TRACE_DEBUG: '1',
       }),
     },
+    {
+      name: 'node:test',
+      command: 'node --test ./ci-visibility/automatic-log-submission-node-test/test.js',
+      loggerNames: ['winston', 'bunyan', 'pino'],
+    },
+    ...(supportsNodeTestForceExit
+      ? [{
+          name: 'node:test --test-force-exit',
+          command: 'node --test --test-force-exit ./ci-visibility/automatic-log-submission-node-test/test.js',
+          loggerNames: ['winston', 'bunyan', 'pino'],
+        }, {
+          name: 'node:test without --test',
+          command: 'node --test-force-exit ./ci-visibility/automatic-log-submission-node-test/test.js',
+          loggerNames: ['bunyan'],
+        }]
+      : []),
   ]
 
   const loggers = {
@@ -303,6 +320,13 @@ describe('test optimization automatic log submission', () => {
       command: 'node ./node_modules/jest/bin/jest --config ' +
         './ci-visibility/automatic-log-submission-console-jest/config.js --forceExit --runInBand',
       expectedMessage: 'Jest console warning: details',
+      expectedStatus: 'warn',
+    },
+    {
+      name: 'node:test console',
+      command: `node --test ${supportsNodeTestForceExit ? '--test-force-exit ' : ''}` +
+        './ci-visibility/automatic-log-submission-node-test/console.js',
+      expectedMessage: 'node:test console warning: details',
       expectedStatus: 'warn',
     },
   ]
