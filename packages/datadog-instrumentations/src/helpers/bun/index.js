@@ -1,10 +1,7 @@
 'use strict'
 
-const satisfies = require('../../../../../vendor/dist/semifies')
+const { activate, isSupportedBun, SUPPORTED_BUN_RANGE } = require('./runtime')
 const state = require('./state')
-
-// Bun 1.5.0 includes the onLoad fixes for CommonJS source and undefined fallthrough (oven-sh/bun#44833).
-const SUPPORTED_BUN_RANGE = '>=1.5.0'
 
 let isRequested = false
 
@@ -25,7 +22,7 @@ function register () {
     }
 
     if (require('./loader').install()) {
-      state.activate(() => require('./builtins').instrument())
+      activate()
       return true
     }
     return false
@@ -38,11 +35,6 @@ function register () {
     )
   }
   return false
-}
-
-function isSupportedBun () {
-  const version = process.versions.bun
-  return version !== undefined && satisfies(version, SUPPORTED_BUN_RANGE)
 }
 
 module.exports = { register }
