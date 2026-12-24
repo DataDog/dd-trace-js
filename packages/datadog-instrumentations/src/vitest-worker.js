@@ -19,6 +19,7 @@ const {
   EMPTY_EFD_RETRY_POLICY,
 } = require('../../dd-trace/src/ci-visibility/efd-retry-policy')
 const { getDynamicAtrRetryCount } = require('../../dd-trace/src/ci-visibility/dynamic-atr-retries')
+const { clearTestSourceCache } = require('../../dd-trace/src/ci-visibility/test-source')
 const {
   DYNAMIC_NAME_RE,
   getTestSuitePath,
@@ -1138,6 +1139,8 @@ function getStartTestsWrapper (frameworkVersion) {
     if (!testSuiteFinishCh.hasSubscribers) {
       return startTests.apply(this, arguments)
     }
+    // Vitest calls startTests once per file. Reused workers cannot see the main process's watch invalidation.
+    clearTestSourceCache()
     const runner = arguments[1]
     if (runner?.config) runner.config.includeTaskLocation = true
     // Vitest 3+ exposes the only awaited worker-shutdown boundary; older versions keep timer/before-exit behavior.
