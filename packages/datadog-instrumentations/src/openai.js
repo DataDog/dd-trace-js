@@ -1,6 +1,8 @@
 'use strict'
 
 const dc = require('dc-polyfill')
+
+const satisfies = require('../../../vendor/dist/semifies')
 const shimmer = require('../../datadog-shimmer')
 const { addHook } = require('./helpers/instrument')
 const { patchRealtimeEmitter, patchRealtimeTransport, realtimeEnabled } = require('./openai-realtime')
@@ -295,15 +297,17 @@ for (const extension of extensions) {
 for (const extension of extensions) {
   for (const shim of V4_PACKAGE_SHIMS) {
     const { file, targetClass, baseResource, methods, versions, streamedResponse, interceptChannel } = shim
-    addHook({ name: 'openai', file: file + extension, versions: versions || ['>=4'] }, exports => {
+    addHook({ name: 'openai', file: file + extension, versions: versions || ['>=4'] }, (exports, version) => {
       const targetPrototype = exports[targetClass].prototype
+      // OpenAI 7.80 maps chat SSE chunks directly in Symbol.asyncIterator, bypassing `iterator`.
+      // Older SDKs call `iterator` directly from tee(), so keep wrapping it there.
+      const mappedChat = baseResource === 'chat.completions' && satisfies(version, '>=7.80.0')
+      const iteratorKey = mappedChat ? Symbol.asyncIterator : 'iterator'
 
       for (const methodName of methods) {
         shimmer.wrap(targetPrototype, methodName, methodFn => function (...args) {
-          // The OpenAI library lets you set `stream: true` on the options arg to any method
-          // However, we only want to handle streamed responses in specific cases
-          // chat.completions and completions
-          const stream = streamedResponse && getOption(args, 'stream', false)
+          // Only instrument streaming for resources that return an SDK stream.
+          const streamKey = streamedResponse && getOption(args, 'stream', false) ? iteratorKey : undefined
 
           const tracing = ch.start.hasSubscribers
           const intercepted = interceptChannel?.hasSubscribers
@@ -334,7 +338,7 @@ for (const extension of extensions) {
             // pagination page types reach the prototype wrappers above. A method that resolves to
             // a plain value has none, and a WeakMap rejects a non-object key.
             if (apiProm?.responsePromise) {
-              responsePromiseContexts.set(apiProm.responsePromise, { ctx, stream, interceptCtx, tracing })
+              responsePromiseContexts.set(apiProm.responsePromise, { ctx, streamKey, interceptCtx, tracing })
             }
 
             ch.end.publish(ctx)
@@ -383,17 +387,17 @@ if (realtimeEnabled()) {
 }
 
 function handleUnwrappedAPIPromise (apiProm, state) {
-  const { ctx, stream, interceptCtx, tracing } = state
+  const { ctx, streamKey, interceptCtx, tracing } = state
 
   return heldUntil(apiProm, interceptCtx?.beforeResult?.())
     .then(([{ response, options }, body]) => {
-      if (stream) {
+      if (streamKey) {
         return Promise.resolve(interceptCtx?.onResult ? interceptCtx.onResult(body) : body).then(streamBody => {
           if (!tracing) return streamBody
 
           const wrapIterator = wrapStreamIterator(response, options, ctx)
-          if (streamBody.iterator) {
-            shimmer.wrap(streamBody, 'iterator', wrapIterator)
+          if (streamBody[streamKey]) {
+            shimmer.wrap(streamBody, streamKey, wrapIterator)
           } else {
             shimmer.wrap(streamBody.response.body, Symbol.asyncIterator, wrapIterator)
           }
