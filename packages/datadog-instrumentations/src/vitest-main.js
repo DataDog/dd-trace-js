@@ -928,11 +928,33 @@ async function runMainProcessSetup (
       testManagementTestsBySuite,
       modifiedFiles
     )
+    provideTestProperties()
+  }
+
+  function provideTestProperties () {
     if (!shouldInstallNoWorkerInit) {
       setProvidedContext(ctx, {
         _ddTestPropertiesByFilepath: testPropertiesByFilepath,
       }, 'Could not send test properties to workers so some Test Optimization features will not work.')
     }
+  }
+
+  async function refreshTestImpact () {
+    const response = await getModifiedFiles().catch(err => ({ err }))
+    const changes = !response?.err && response?.modifiedFiles
+    // Filepath aliases share one entry between the reporter and the setup file.
+    for (const properties of new Set(Object.values(testPropertiesByFilepath))) {
+      if (changes) {
+        const lines = changes[properties.testSuite]
+        properties.unchangedTitles = lines && getUnchangedTestTitles(
+          path.resolve(repositoryRoot, properties.testSuite), lines, true
+        )
+      } else if (properties.unchangedTitles) {
+        // A failed diff cannot justify excluding any test in a previously changed file.
+        properties.unchangedTitles = {}
+      }
+    }
+    provideTestProperties()
   }
 
   if (shouldInstallNoWorkerInit || shouldInstallBrowserReporter || shouldInstallVmReporter) {
@@ -956,6 +978,7 @@ async function runMainProcessSetup (
       testPropertiesByFilepath: testPropertiesByFilepath || {},
       testSessionConfiguration,
     }, {
+      refreshTestImpact: isImpactedTestsEnabled && testPropertiesByFilepath ? refreshTestImpact : undefined,
       reserveEarlyFlakeDetectionSuite,
       shouldReportTestModule,
       state: activeNoWorkerInitState,

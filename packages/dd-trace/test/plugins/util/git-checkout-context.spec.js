@@ -1036,6 +1036,30 @@ describe('selected checkout context', () => {
     })
   })
 
+  it('matches added and removed Git lines across JavaScript separators and shared call sites', async () => {
+    const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
+    const file = 'separators.js'
+    const first = 'it("first", fn)'
+    const second = 'it("second", () => {'
+    const last = 'it("last", fn)'
+    const prefix = 'const text = `a\u2028b`'
+    const write = lines => fs.writeFileSync(path.join(root, file), `${lines.join('\n')}\n`)
+    write([prefix, first, second, '  check(1)', '  check(2)', '})', last])
+    git(root, ['add', '--', file])
+    git(root, ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'commit', '--no-verify', '-m', 'tests with a line separator'])
+    const base = git(root, ['rev-parse', 'HEAD'])
+    write([prefix, first, second, '  check(2)', '})', last])
+    const modified = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': base },
+      gitRoot: root,
+      testFramework: 'mocha',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    assert.deepStrictEqual(modified[file], [3.5])
+    assert.deepStrictEqual(getTestImpact(path.join(root, file), modified[file]), { 3: false, 4: true, 7: false })
+  })
+
   for (const scoped of [false, true]) {
     it(`preserves declaration impact without Git diff prefixes (scoped=${scoped})`, async () => {
       const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
@@ -1364,7 +1388,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'line-v6',
+          'line-v7',
           null,
         ])
         cacheFilePaths.push(getCachePath(expectedKey))
@@ -1411,7 +1435,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'line-v6',
+          'line-v7',
           null,
         ])
         cacheFilePaths.push(getCachePath(newExpectedKey))

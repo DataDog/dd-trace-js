@@ -1,10 +1,14 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 
 const proxyquire = require('proxyquire').noPreserveCache()
 
+const { createEfdRetryPolicy } = require('../../dd-trace/src/ci-visibility/efd-retry-policy')
+const { getUnchangedTestTitles } = require('../../dd-trace/src/ci-visibility/test-source')
 const {
   getProvidedContext,
   libraryConfigurationCh,
@@ -801,20 +805,25 @@ describe('vitest main instrumentation', () => {
             },
           }
         },
-        knownTestsCh: noopChannel,
+        knownTestsCh: createChannel(undefined, () => ({ knownTests: options.knownTests })),
         libraryConfigurationCh: createChannel(libraryConfigurationRequests, () => ({
           libraryConfig: typeof libraryConfig === 'function' ? libraryConfig() : libraryConfig,
           requestErrorTags: {},
         })),
-        modifiedFilesCh: createChannel(modifiedFilesRequests, () => ({ modifiedFiles: options.modifiedFiles })),
+        modifiedFilesCh: createChannel(modifiedFilesRequests, () => ({
+          err: options.diffError,
+          modifiedFiles: options.modifiedFiles,
+        })),
         setProvidedContext (ctx, values) {
-          providedContexts.set(ctx, { ...(providedContexts.get(ctx) || {}), ...values })
+          const provided = providedContexts.get(ctx) || {}
+          realVitestUtil.setProvidedContext({ getRootProject: () => ({ _provided: provided }) }, values)
+          providedContexts.set(ctx, provided)
         },
         testErrorCh: noopChannel,
         testManagementTestsCh: noopChannel,
         testPassCh: noopChannel,
         testSessionConfigurationCh: createChannel(undefined, () => ({
-          repositoryRoot: '/repo',
+          repositoryRoot: options.repositoryRoot || '/repo',
           testCommand: 'vitest',
           testModuleId: 'module-id',
           testSessionId: 'session-id',
@@ -851,7 +860,7 @@ describe('vitest main instrumentation', () => {
 
       proxyquire('../src/vitest-main', {
         '../../dd-trace/src/ci-visibility/test-source': {
-          getUnchangedTestTitles: options.getUnchangedTestTitles,
+          getUnchangedTestTitles: options.getUnchangedTestTitles || getUnchangedTestTitles,
         },
         './helpers/instrument': {
           addHook (target, hook) {
@@ -1231,6 +1240,129 @@ describe('vitest main instrumentation', () => {
         ['unknown declaration', true],
         ['missing location', true],
         ['unchanged file', false],
+      ])
+    })
+
+    it('refreshes browser EFD scheduling and reported impact on same-spec watch reruns', async () => {
+      const repositoryRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dd-vitest-watch-')))
+      const suite = 'watch.test.mjs'
+      const filepath = path.join(repositoryRoot, suite)
+      // Force Vitest's browser-safe setup context to be a serialized snapshot, not a shared reference.
+      const names = ['first', 'second', 'known </script>', 'new']
+      const options = {
+        repositoryRoot,
+        useRealNoWorkerInit: true,
+        libraryConfig: {
+          isImpactedTestsEnabled: true,
+          isKnownTestsEnabled: true,
+          isEarlyFlakeDetectionEnabled: true,
+          earlyFlakeDetectionRetryPolicy: createEfdRetryPolicy({ '5s': 2 }),
+        },
+        knownTests: { vitest: { [suite]: names.slice(0, 3) } },
+      }
+      const harness = createVitestMainHarness(options)
+      const project = { config: { browser: { enabled: true } } }
+      const specs = [{ moduleId: filepath, pool: 'browser', project }]
+      let beforeAllHook
+      let provided
+      let setup
+      const api = Symbol.for('dd-trace.vitest.api')
+      const previousApi = globalThis[api]
+      class Vitest {
+        /** @param {typeof specs} specifications */
+        async runFiles (specifications) {
+          const [reporter] = this.reporters
+          await reporter.onTestRunStart(specifications)
+          provided = structuredClone(harness.providedContexts.get(this))
+          setup()
+          const file = { id: suite, filepath, pool: 'browser' }
+          file.tasks = names.map((name, index) => ({
+            file,
+            name,
+            id: name,
+            type: 'test',
+            location: { line: index + 1, column: 1 },
+            meta: {},
+            result: { state: 'pass' },
+          }))
+          await beforeAllHook({}, file)
+          reporter.onTestModuleEnd({ id: suite, moduleId: filepath, project, task: file })
+          reporter.onTestRunEnd()
+          const reports = harness.testStartPayloads.splice(0)
+          assert.deepStrictEqual(reports.map(test => test.testName), names)
+          assert.deepStrictEqual(reports.filter(test => test.isNew).map(test => test.testName), ['new'])
+          return {
+            retries: file.tasks.map(task => task.repeats || 0),
+            modified: reports.filter(test => test.isModified).map(test => test.testName),
+          }
+        }
+      }
+      harness.cliApiHook({ async startVitest () {}, Vitest }, '3.2.6')
+      const vitest = Object.assign(new Vitest(), harness.createVitestContext({ watch: true }))
+
+      /** @param {number} changedLine */
+      async function run (changedLine) {
+        fs.writeFileSync(filepath, names.map((name, index) =>
+          `test('${name}', () => ${index + 1 === changedLine ? 2 : 1})`).join('\n'))
+        options.modifiedFiles = changedLine ? { [suite]: [changedLine] } : {}
+        await vitest.reporters[0]?.onWatcherRerun([filepath])
+        return vitest.runFiles(specs)
+      }
+
+      try {
+        globalThis[api] = {
+          afterEach () {},
+          beforeEach () {},
+          beforeAll (hook) { beforeAllHook = hook },
+          inject: key => provided[key],
+        }
+        setup = (await import('../../../ci/vitest-no-worker-init-setup.mjs?watch')).setup
+        assert.deepStrictEqual(await run(1), { retries: [2, 0, 0, 2], modified: ['first'] })
+        assert.deepStrictEqual(await run(2), { retries: [0, 2, 0, 2], modified: ['second'] })
+        options.diffError = new Error('Git unavailable')
+        assert.deepStrictEqual(await run(1), { retries: [2, 2, 2, 2], modified: names })
+        options.diffError = undefined
+        assert.deepStrictEqual(await run(0), { retries: [0, 0, 0, 2], modified: [] })
+        assert.deepStrictEqual(harness.modifiedFilesRequests.map(request => request.candidateFiles),
+          [[suite], [suite], [suite], [suite]])
+        assert.strictEqual(harness.libraryConfigurationRequests.length, 1)
+        assert.strictEqual(harness.libraryConfigurationRequests[0].disableTestImpactAnalysis, true)
+      } finally {
+        if (previousApi === undefined) delete globalThis[api]
+        else globalThis[api] = previousApi
+        fs.rmSync(repositoryRoot, { recursive: true, force: true })
+      }
+    })
+
+    it('requests one scoped diff per no-worker watch run only while impacted tests are enabled', async () => {
+      const libraryConfig = { isImpactedTestsEnabled: true }
+      const harness = createVitestMainHarness({
+        libraryConfig,
+        modifiedFiles: {},
+        shouldUseNoWorkerInit: true,
+        useRealNoWorkerInit: true,
+      })
+      class Vitest {
+        /** @param {object[]} specs */
+        async runFiles (specs) {
+          const [reporter] = this.reporters
+          await reporter.onTestRunStart(specs)
+          reporter.onTestRunEnd()
+        }
+      }
+      harness.cliApiHook({ async startVitest () {}, Vitest }, '5.1.2')
+      const vitest = Object.assign(new Vitest(), harness.createVitestContext({ watch: true }))
+      const project = { config: { pool: 'forks' } }
+      const first = { moduleId: '/repo/first.mjs', project }
+      const second = { moduleId: '/repo/second.mjs', project }
+      await vitest.runFiles([first, second])
+      for (const spec of [second, second, first, first]) {
+        if (spec === first) libraryConfig.isImpactedTestsEnabled = false
+        await vitest.reporters[0].onWatcherRerun([spec.moduleId])
+        await vitest.runFiles([spec])
+      }
+      assert.deepStrictEqual(harness.modifiedFilesRequests.map(request => request.candidateFiles), [
+        ['first.mjs', 'second.mjs'], ['second.mjs'], ['second.mjs'],
       ])
     })
 

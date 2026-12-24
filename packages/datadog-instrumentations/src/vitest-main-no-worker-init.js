@@ -444,7 +444,7 @@ function configure (ctx, frameworkVersion, testSpecifications, setupData, option
       ]
     : undefined
 
-  setProvidedContext(ctx, {
+  const setupContext = {
     _ddVitestWorkerSetup: {
       isActive: true,
       attemptToFixRetries: state.testManagementAttemptToFixRetries,
@@ -463,9 +463,17 @@ function configure (ctx, frameworkVersion, testSpecifications, setupData, option
       rumTestExecutionIdCookieName: RUM_TEST_EXECUTION_ID_COOKIE_NAME,
       testPropertiesByFilepath: testPropertiesByFilepath || {},
     },
-  }, 'Could not send Vitest setup context, so main-process execution changes will not work.')
+  }
+  const provideSetup = () => setProvidedContext(ctx, setupContext,
+    'Could not send Vitest setup context, so main-process execution changes will not work.')
+  provideSetup()
 
   installMainProcessReporter(ctx, frameworkVersion, testSessionConfiguration || {}, setupData, state, {
+    refreshTestImpact: options.refreshTestImpact && (async () => {
+      await options.refreshTestImpact()
+      // Browser-safe context may be a serialized string rather than a reference to the updated map.
+      provideSetup()
+    }),
     shouldReportTestModule,
   })
 }
@@ -722,6 +730,8 @@ function installMainProcessReporter (
   const reporterState = {
     frameworkVersion,
     isActive: true,
+    needsImpactRefresh: false,
+    refreshTestImpact: options.refreshTestImpact,
     shouldReportTestModule: options.shouldReportTestModule,
     state,
     testSessionConfiguration,
@@ -789,6 +799,12 @@ function createMainProcessReporter (reporterState) {
 
       runState = createMainProcessReporterRunState()
       runStateStack.push(runState)
+      // Vitest awaits run start before serializing the pool context. A changed spec set
+      // has already reconfigured this reporter and obtained a fresh diff in runFiles.
+      if (reporterState.needsImpactRefresh) {
+        reporterState.needsImpactRefresh = false
+        return reporterState.refreshTestImpact()
+      }
     },
 
     onTestRunEnd () {
@@ -854,6 +870,7 @@ function createMainProcessReporter (reporterState) {
       runState.tasksWithRecordedFinalAttempt.clear()
       // Watch reruns reuse the session, so cached titles can point to pre-edit declarations.
       clearTestSourceCache()
+      reporterState.needsImpactRefresh = isReporterActive() && !!reporterState.refreshTestImpact
     },
 
     onFinished (files) {

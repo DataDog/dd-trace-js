@@ -3571,7 +3571,7 @@ async function getModifiedFilesForCheckout ({
     pullRequestBaseBranchHeadSha || '',
     ciGitMergeCommitSha || '',
     hasExplicitBaseBranchOverride,
-    isLineLevel ? (testFramework === 'cucumber' ? 'line-v2' : 'line-v6') : 'file',
+    isLineLevel ? (testFramework === 'cucumber' ? 'line-v2' : 'line-v7') : 'file',
     normalizedCandidateFiles || null,
   ])
 

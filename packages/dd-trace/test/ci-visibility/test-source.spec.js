@@ -72,6 +72,38 @@ describe('Test Optimization declaration ranges', () => {
     assert.deepStrictEqual(getTestImpact('spec.js', [0]), {})
   })
 
+  it('rejects shared code before, between or after declarations only on changed lines', () => {
+    const { getTestImpact } = lookup([
+      'beforeEach(setup); it("first", fn)',
+      'it("second", fn); install(); it("third", fn)',
+      'it("fourth", () => {',
+      '  check()',
+      '}); afterEach(cleanup)',
+      'it("one", fn); it("two", fn);',
+      'it("last", fn)',
+    ].join('\n'))
+    for (const line of [1, 2, 5]) assert.deepStrictEqual(getTestImpact('spec.js', [line]), {})
+    assert.deepStrictEqual(getTestImpact('spec.js', [4]), { 1: false, 2: false, 3: true, 6: false, 7: false })
+    assert.deepStrictEqual(getTestImpact('spec.js', [6]), { 1: false, 2: false, 3: false, 6: true, 7: false })
+  })
+
+  it('keeps Git LF positions separate from JavaScript source ranges', () => {
+    for (const separator of ['\u2028', '\u2029', '\r']) {
+      const { getTestImpact, getTestSourceEnd, getUnchangedTestTitles, isTestImpacted } = lookup([
+        `const text = \`a${separator}b\``,
+        'it("first", fn)',
+        `it("second", () => {${separator}  check()`,
+        '})',
+        'it("third", fn)',
+      ].join('\r\n'))
+      const lines = [3]
+      assert.strictEqual(getTestSourceEnd('spec.js', 4), 6)
+      assert.deepStrictEqual(getTestImpact('spec.js', lines), { 3: false, 4: true, 7: false })
+      assert.strictEqual(isTestImpacted('spec.js', lines, { line: 4 }, 'second'), true)
+      assert.deepStrictEqual(getUnchangedTestTitles('spec.js', lines), { 3: 'first', 7: 'third' })
+    }
+  })
+
   it('does not rule tests out when the declaration is unknown or parsing fails', () => {
     for (const source of ['custom("one", fn)\nit("two", fn)', 'invalid syntax']) {
       const { isTestImpacted } = lookup(source)
@@ -150,8 +182,35 @@ describe('Test Optimization declaration ranges', () => {
     ].join('\n'))
     assert.strictEqual(getTestDeclaration('spec.js', 99, 1, 'row 1'), undefined)
     assert.strictEqual(isTestImpacted('spec.js', [1], { line: 2 }, 'row 1'), true)
-    assert.deepStrictEqual(getUnchangedTestTitles('spec.js', [1]), {})
+    assert.deepStrictEqual(getUnchangedTestTitles('spec.js', [1]), { 3: 'literal' })
     assert.deepStrictEqual(getUnchangedTestTitles('spec.js', [2]), { 3: 'literal' })
+  })
+
+  it('limits a changed table to names that can collide with its fixed prefix', () => {
+    const { getTestImpact, getTestDeclarationLines, getUnchangedTestTitles, isTestImpacted } = lookup([
+      'test.each([1, 2])("case %i", fn)',
+      'test("case 1", fn)',
+      'test("healthcheck", fn)',
+      'test.each([2])("case alt %i", fn)',
+      'test.each([3])("other %i", fn)',
+      'test.each([4])("%i", fn)',
+    ].join('\n'))
+    const file = 'spec.js'
+    const lines = [1]
+    assert.strictEqual(isTestImpacted(file, lines, { line: 2 }, 'case 1'), true)
+    assert.strictEqual(isTestImpacted(file, lines, { line: 3 }, 'healthcheck'), false)
+    assert.strictEqual(isTestImpacted(file, lines, { line: 6 }, 'case 2'), true)
+    const titles = getUnchangedTestTitles(file, lines, true)
+    assert.strictEqual(titles[1], undefined)
+    assert.strictEqual(titles[2], undefined)
+    assert.strictEqual(titles[3], 'healthcheck')
+    assert.strictEqual(titles[4], undefined)
+    assert.strictEqual(titles[5].prefix, 'other ')
+    const byTitle = getTestDeclarationLines(file, getTestImpact(file, lines))
+    assert.strictEqual(byTitle.get('case 1'), undefined)
+    assert.strictEqual(byTitle.get('healthcheck'), 3)
+    assert.strictEqual(isTestImpacted(file, [6], { line: 3 }, 'healthcheck'), true)
+    assert.deepStrictEqual(getUnchangedTestTitles(file, [6], true), {})
   })
 
   it('sends one row guard per unambiguous call site, retaining changed literal identities', () => {
@@ -167,13 +226,15 @@ describe('Test Optimization declaration ranges', () => {
     ].join('\n'))
     const file = 'spec.js'
     const titles = getUnchangedTestTitles(file, [4], true)
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(titles)), {
+    const rowGuards = {
       1: { prefix: 'row ', start: 1, open: 22 },
       3: { prefix: 'row ', start: 3, open: 3 },
-      changed: ['row 3'],
-    })
+    }
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(titles)), { ...rowGuards, changed: ['row 3'] })
     assert.deepStrictEqual(getUnchangedTestTitles(file, [4]), {})
-    for (const line of [2, 5, 6, 7]) {
+    // Both declarations on line 6 changed, but neither can expand to "row …".
+    assert.deepStrictEqual(getUnchangedTestTitles(file, [6], true), { ...rowGuards, 4: 'row 3', changed: [] })
+    for (const line of [2, 5, 7]) {
       assert.deepStrictEqual(getUnchangedTestTitles(file, [line], true), {})
     }
   })

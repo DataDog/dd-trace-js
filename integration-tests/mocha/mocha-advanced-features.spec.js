@@ -4426,13 +4426,13 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
 
     for (const [scenario, parallel] of [
       ['body', false], ['body', true], ['header and body', false], ['replace shared setup', false],
-      ['delete standalone test', false],
+      ['delete standalone test', false], ['insert test and hook together', false],
     ]) {
       const run = parallel ? parallelIt : it
       run(`checks impact with duplicate titles (${scenario}, parallel=${parallel})`, async () => {
         const known = ['first same title', 'edited', 'second same title', 'known one', 'known two', 'known three']
           .map(name => `ranges ${name}`)
-        const shared = scenario === 'replace shared setup'
+        const shared = scenario === 'replace shared setup' || scenario === 'insert test and hook together'
         const deleted = scenario === 'delete standalone test'
         if (shared) known.push('ranges inserted')
         const files = ['./test-impacted-test/duplicate-titles']
@@ -4453,7 +4453,12 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
         try {
           let updated = source.replace('1 + 2', '2 + 1')
           if (scenario === 'header and body') updated = updated.replace('function ()', 'function()')
-          if (shared) updated = source.replace('registerSetup(() => {})', "it('inserted', () => {\n    return 1\n  })")
+          if (scenario === 'replace shared setup') {
+            updated = source.replace('registerSetup(() => {})', "it('inserted', () => {\n    return 1\n  })")
+          }
+          if (scenario === 'insert test and hook together') {
+            updated = source.replace("  it('new'", "  it('inserted', () => {}); beforeEach(() => {})\n  it('new'")
+          }
           if (deleted) updated = source.replace("  it('known two', () => {})\n", '')
           fs.writeFileSync(file, updated)
           childProcess = exec(runTestsCommand, {

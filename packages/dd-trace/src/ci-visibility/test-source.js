@@ -12,7 +12,8 @@ const factories = new Set(['each', 'for', 'skipIf', 'runIf'])
 
 /**
  * @typedef {{
- *   line: number, callLine: number, endLine: number, title?: string, prefix?: string, isRow: boolean
+ *   line: number, callLine: number, endLine: number, gitLine: number, gitEndLine: number,
+ *   title?: string, prefix?: string, isRow: boolean
  * }} Declaration
  * @typedef {Record<number, string | { prefix: string, start: number, open: number }> & {
  *   changed?: string[]
@@ -94,12 +95,15 @@ function getTestImpact (file, lines) {
   const source = getSource(file)
   if (source.lines !== lines) {
     source.lines = lines
-    source.impact = getDeclarationImpact(source.declarations, lines)
+    source.impact = getDeclarationImpact(source.declarations, lines, source.sharedLines)
     // A generated position can land on an unchanged sibling with the same name.
-    // A changed computed title (undefined) can collide with any runtime name.
+    // Only rows with a stable prefix can rule out collisions without a literal title.
     source.changedTitles = new Set()
-    for (const { line, title } of source.declarations) {
-      if (source.impact[line] !== false) source.changedTitles.add(title)
+    source.changedPrefixes = new Set()
+    for (const { line, title, isRow, prefix } of source.declarations) {
+      if (source.impact[line] === false) continue
+      if (isRow && prefix) source.changedPrefixes.add(prefix)
+      else source.changedTitles.add(title)
     }
   }
   return source.impact
@@ -108,20 +112,36 @@ function getTestImpact (file, lines) {
 /**
  * @param {Declaration[]} declarations
  * @param {number[]} lines
+ * @param {Set<number>} [sharedLines]
  * @returns {Record<number, boolean>}
  */
-function getDeclarationImpact (declarations, lines) {
+function getDeclarationImpact (declarations, lines, sharedLines) {
   const impact = {}
   let next = 0
-  for (const { line, callLine, endLine } of declarations) {
+  for (const { line, callLine, gitLine, gitEndLine } of declarations) {
     // A changed helper, hook or suite declaration can affect every test in the file.
-    if (lines[next] < line) return {}
-    while (lines[next] <= endLine) next++
-    const changed = next > 0 && lines[next - 1] >= line
+    if (lines[next] < gitLine) return {}
+    while (lines[next] <= gitEndLine) {
+      if (sharedLines?.has(lines[next])) return {}
+      next++
+    }
+    const changed = next > 0 && lines[next - 1] >= gitLine
     impact[line] ||= changed
     if (callLine !== line) impact[callLine] ||= changed
   }
   return next === lines.length ? impact : {}
+}
+
+/**
+ * @param {Set<string>} prefixes
+ * @param {string} title
+ * @param {boolean} [isPrefix]
+ */
+function matchesChangedRow (prefixes, title, isPrefix = false) {
+  for (const prefix of prefixes) {
+    if (title.startsWith(prefix) || (isPrefix && prefix.startsWith(title))) return true
+  }
+  return false
 }
 
 /**
@@ -137,8 +157,8 @@ function isTestImpacted (file, lines, location, title) {
   if (title === undefined) return impact[location.line] !== false
   const declaration = getTestDeclaration(file, location.line, location.column, title)
   if (!declaration || impact[declaration.line] !== false) return true
-  const { changedTitles } = getSource(file)
-  return changedTitles.has(undefined) || changedTitles.has(title)
+  const { changedTitles, changedPrefixes } = getSource(file)
+  return changedTitles.has(undefined) || changedTitles.has(title) || matchesChangedRow(changedPrefixes, title)
 }
 
 /**
@@ -153,10 +173,10 @@ function getUnchangedTestTitles (file, lines, includeRows = false) {
   const impact = getTestImpact(file, lines)
   if (!impact) return
   const unchanged = {}
-  const { changedTitles, declarations, calls } = getSource(file)
+  const { changedTitles, changedPrefixes, declarations, calls } = getSource(file)
   if (changedTitles.has(undefined)) return unchanged
   for (const { line, callLine, title } of declarations) {
-    if (title === undefined || changedTitles.has(title)) continue
+    if (title === undefined || changedTitles.has(title) || matchesChangedRow(changedPrefixes, title)) continue
     unchanged[line] = title
     unchanged[callLine] = title
   }
@@ -164,7 +184,9 @@ function getUnchangedTestTitles (file, lines, includeRows = false) {
     for (const [line, candidates] of calls) {
       if (candidates.length !== 1) continue
       const [{ start, open, declaration }] = candidates
-      if (!declaration.isRow || !declaration.prefix) continue
+      if (!declaration.isRow || !declaration.prefix || matchesChangedRow(changedPrefixes, declaration.prefix, true)) {
+        continue
+      }
       // A generated location may put a changed literal under an unchanged row's prefix.
       unchanged.changed ??= [...changedTitles]
       unchanged[line] = { prefix: declaration.prefix, start, open }
@@ -182,11 +204,13 @@ function getUnchangedTestTitles (file, lines, includeRows = false) {
  */
 function getTestDeclarationLines (file, impact) {
   const lines = new Map()
-  for (const { line, title } of getSource(file).declarations) {
+  const { declarations, changedPrefixes } = getSource(file)
+  for (const { line, title, isRow, prefix } of declarations) {
     if (title === undefined) {
-      if (impact[line] !== false) return new Map()
+      if (impact[line] !== false && !(isRow && prefix)) return new Map()
       continue
     }
+    if (changedPrefixes && matchesChangedRow(changedPrefixes, title)) continue
     lines.set(title, lines.has(title) ? undefined : line)
   }
   return lines
@@ -242,7 +266,7 @@ function parseSource (file, source) {
  */
 function getSurvivingTestChanges (file, source, ranges, lines) {
   try {
-    const starts = getLineStarts(source)
+    const starts = getLineStarts(source, /\n/g)
     const calls = []
     visitTestCalls(file, source, ({ start, end }) => calls.push({ start, end }))
     let deleted
@@ -274,10 +298,13 @@ function getSurvivingTestChanges (file, source, ranges, lines) {
   }
 }
 
-/** @param {string} source */
-function getLineStarts (source) {
+/**
+ * @param {string} source
+ * @param {RegExp} breaks
+ */
+function getLineStarts (source, breaks) {
   const starts = [0]
-  for (const match of source.matchAll(/\r\n|[\n\r\u2028\u2029]/g)) starts.push(match.index + match[0].length)
+  for (const match of source.matchAll(breaks)) starts.push(match.index + match[0].length)
   return starts
 }
 
@@ -316,7 +343,28 @@ function indexCalls (file, source) {
   const declarations = []
   const byTitle = new Map()
   let hasComputedTitle = false
-  const starts = getLineStarts(source)
+  // Git splits on LF only. Keep stack locations in JavaScript coordinates, including
+  // lone carriage returns and Unicode line separators inside template literals.
+  const gitStarts = getLineStarts(source, /\n/g)
+  const starts = /\r(?!\n)|[\u2028\u2029]/.test(source)
+    ? getLineStarts(source, /\r\n|[\n\r\u2028\u2029]/g)
+    : gitStarts
+  let sharedLines
+  let previousEnd = 0
+  let previousLine = 0
+
+  /**
+   * A boundary line is shared if anything besides separators occurs outside the calls.
+   * @param {number} line
+   * @param {number} from
+   * @param {number} to
+   */
+  function checkBoundary (line, from, to) {
+    if (from < to && /[^\s;]/.test(source.slice(from, to))) {
+      sharedLines ??= new Set()
+      sharedLines.add(line)
+    }
+  }
 
   /**
    * @param {number} line
@@ -339,6 +387,14 @@ function indexCalls (file, source) {
     const line = lineAt(starts, offset)
     const endLine = lineAt(starts, end - 1)
     const callLine = lineAt(starts, callee.end)
+    const gitLine = starts === gitStarts && start === offset ? line : lineAt(gitStarts, start)
+    const gitEndLine = starts === gitStarts ? endLine : lineAt(gitStarts, end - 1)
+    if (start >= previousEnd) {
+      if (previousLine && previousLine !== gitLine) checkBoundary(previousLine, previousEnd, gitStarts[previousLine])
+      checkBoundary(gitLine, Math.max(previousEnd, gitStarts[gitLine - 1]), start)
+      previousEnd = end
+      previousLine = gitEndLine
+    }
     const first = args[0]
     let title
     if (first?.type === 'Literal' && typeof first.value === 'string') title = first.value
@@ -356,7 +412,7 @@ function indexCalls (file, source) {
         title = undefined
       }
     }
-    const declaration = { line, callLine, endLine, title, prefix, isRow }
+    const declaration = { line, callLine, endLine, gitLine, gitEndLine, title, prefix, isRow }
     declarations.push(declaration)
     if (title === undefined) hasComputedTitle = true
     else byTitle.set(title, byTitle.has(title) ? undefined : declaration)
@@ -369,7 +425,8 @@ function indexCalls (file, source) {
       addCall(callLine, method - starts[callLine - 1] + 1, open, declaration)
     }
   })
-  return { calls, declarations, byTitle, hasComputedTitle }
+  if (previousLine) checkBoundary(previousLine, previousEnd, gitStarts[previousLine] ?? source.length)
+  return { calls, declarations, byTitle, hasComputedTitle, sharedLines }
 }
 
 /**
