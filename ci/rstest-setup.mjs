@@ -7,7 +7,6 @@ const PROJECT_INDEX_SYMBOL = Symbol.for('dd-trace:rstest-project-index')
 const TEST_EACH_CONTEXT_SYMBOL = Symbol.for('rstest.test.each.context')
 const DYNAMIC_NAME_LEADING_DIGIT_RE = /^\d/
 const DYNAMIC_NAME_FOUR_DIGITS_RE = /\d{4}/
-const NODE_MODULES_RE = /(?:^|[/\\])node_modules(?:[/\\]|$)/
 const IS_NODE_ENV = typeof process !== 'undefined' && Boolean(process.versions?.node)
 
 const RETRY_THRESHOLDS_MS = [5000, 10_000, 30_000, 300_000]
@@ -36,6 +35,7 @@ function getMonotonicMs () {
 
 let cachedConfig
 let inspectorSessionPromise
+let nodeUtilFormat = null
 
 async function loadConfig () {
   if (cachedConfig !== undefined) return cachedConfig
@@ -207,7 +207,10 @@ async function takeV8Coverage () {
     const entries = []
     for (const script of result) {
       const url = script?.url
-      if (!url || url.startsWith('node:') || NODE_MODULES_RE.test(url)) continue
+      // Retain compiled bundles (including those emitted under `node_modules/.rstest-temp`)
+      // so the main process can map V8 offsets back to original repository sources via
+      // source maps before excluding `node_modules` paths.
+      if (!url || url.startsWith('node:')) continue
       const offsets = new Set()
       if (Array.isArray(script.functions)) {
         for (const fn of script.functions) {
@@ -387,6 +390,8 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
   } = plan
 
   let callIndex = 0
+  let repeatFailIndex = 0
+  let quarantinedTerminallyFailed = false
   let determinedEfdRetries
   let efdAbortReason
   let determinedDynamicAtrRetries
@@ -412,6 +417,16 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
         efdAbortReason,
       }
       return taskMeta
+    }
+
+    // Once a quarantined normal/native-retry repeat exhausts its retry budget and is
+    // suppressed to keep the process green, short-circuit any remaining scheduled repeats.
+    if (mode === 'normal' && quarantinedTerminallyFailed) {
+      ensureMeta()
+      if (isFails) {
+        throw new Error('__dd_rstest_fails_pass__')
+      }
+      return
     }
 
     // EFD short-circuit for extra scheduled repeats beyond duration-determined count.
@@ -462,6 +477,7 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
     const durationMs = Math.max(0, Math.round(finishMono - startMono))
 
     if (didSkip) {
+      repeatFailIndex = 0
       attempts.push({
         startTime,
         finishTime,
@@ -567,16 +583,23 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
     }
 
     // Normal or native retries (with optional quarantine suppression).
+    // Track failures within the current repeat so each repeat keeps its full native retry budget.
     ensureMeta()
-    if (effectiveFailed && isQuarantined && !annotations?.mustFail) {
-      const nativeBudget = typeof nativeRetryCount === 'number' && nativeRetryCount > 0 ? nativeRetryCount : 0
-      if (attemptIdx >= nativeBudget) {
-        if (taskMeta) taskMeta.__ddTestOptQuarantinedFailed = true
-        if (isFails) {
-          throw new Error('__dd_rstest_fails_pass__')
+    if (effectiveFailed) {
+      const failIdx = repeatFailIndex++
+      if (isQuarantined && !annotations?.mustFail) {
+        const nativeBudget = typeof nativeRetryCount === 'number' && nativeRetryCount > 0 ? nativeRetryCount : 0
+        if (failIdx >= nativeBudget) {
+          quarantinedTerminallyFailed = true
+          if (taskMeta) taskMeta.__ddTestOptQuarantinedFailed = true
+          if (isFails) {
+            throw new Error('__dd_rstest_fails_pass__')
+          }
+          return
         }
-        return
       }
+    } else {
+      repeatFailIndex = 0
     }
 
     if (didThrow) throw thrownError
@@ -821,10 +844,24 @@ function formatParameterizedValue (spec, val) {
     try {
       return JSON.stringify(val)
     } catch {
-      return String(val)
+      return '[Circular]'
     }
   }
+  if (spec === 's') {
+    if (Array.isArray(val)) return String(val)
+    if (val && typeof val === 'object' && nodeUtilFormat) {
+      try {
+        return nodeUtilFormat('%s', val)
+      } catch {}
+    }
+    return String(val)
+  }
   if (spec === 'o' || spec === 'O') {
+    if (nodeUtilFormat) {
+      try {
+        return nodeUtilFormat(`%${spec}`, val)
+      } catch {}
+    }
     if (typeof val === 'string') return `'${val}'`
     if (val && typeof val === 'object') {
       try {
@@ -835,8 +872,15 @@ function formatParameterizedValue (spec, val) {
     }
     return String(val)
   }
-  if (spec === 'i') return String(Number.parseInt(String(val), 10))
-  if (spec === 'd' || spec === 'f') return String(Number(val))
+  if (spec === 'i') {
+    return typeof val === 'bigint' ? `${val}n` : String(Number.parseInt(String(val), 10))
+  }
+  if (spec === 'f') {
+    return String(Number.parseFloat(String(val)))
+  }
+  if (spec === 'd') {
+    return typeof val === 'bigint' ? `${val}n` : String(Number(val))
+  }
   return String(val)
 }
 
@@ -1271,25 +1315,31 @@ function wrapTestCallable (origFn, api, config, suiteStack, flags = {}, callRece
   })
 }
 
-function createSuiteContextWrapper (fn, suiteStack, entry) {
+function createSuiteContextWrapper (fn, suiteStack, entries) {
   return function (...suiteArgs) {
-    suiteStack.push(entry)
-    let popped = false
-    const pop = () => {
-      if (!popped) {
-        popped = true
-        suiteStack.pop()
+    // Replace and restore the full enclosing suite chain captured at registration time so
+    // nested `describe` callbacks collected lazily after their parent callback returns still
+    // see the enclosing suite names, retry/repeats defaults, and annotations.
+    const previous = [...suiteStack]
+    suiteStack.length = 0
+    suiteStack.push(...entries)
+    let restored = false
+    const restore = () => {
+      if (!restored) {
+        restored = true
+        suiteStack.length = 0
+        suiteStack.push(...previous)
       }
     }
     try {
       const result = fn.apply(this, suiteArgs)
       if (result && typeof result.then === 'function') {
-        return result.finally(pop)
+        return result.finally(restore)
       }
-      pop()
+      restore()
       return result
     } catch (err) {
-      pop()
+      restore()
       throw err
     }
   }
@@ -1331,6 +1381,7 @@ function createParameterizedDescribeRegistrar ({
     }
 
     const annotations = readAnnotations(parsed.fn)
+    const inheritedEntries = [...suiteStack]
     const rows = [...cases]
     const argsByRow = isFor ? null : resolveEachArgs(rows)
 
@@ -1347,7 +1398,7 @@ function createParameterizedDescribeRegistrar ({
       const rowSuiteFn = function () {
         return parsed.fn.apply(this, rowArgs)
       }
-      const wrappedSuiteFn = createSuiteContextWrapper(rowSuiteFn, suiteStack, entry)
+      const wrappedSuiteFn = createSuiteContextWrapper(rowSuiteFn, suiteStack, [...inheritedEntries, entry])
       const singleArgs = buildNamedTestArgs(regArgs, parsed, expandedName, parsed.options, wrappedSuiteFn)
       origDescribe.apply(origDescribe, singleArgs)
     }
@@ -1455,7 +1506,7 @@ function wrapDescribeCallable (origDescribe, api, config, suiteStack, flags = {}
       annotations,
     }
 
-    const wrappedSuiteFn = createSuiteContextWrapper(parsed.fn, suiteStack, entry)
+    const wrappedSuiteFn = createSuiteContextWrapper(parsed.fn, suiteStack, [...suiteStack, entry])
     return origDescribe.apply(thisArg, buildTestArgs(args, parsed, parsed.options, wrappedSuiteFn))
   }
 
@@ -1509,6 +1560,15 @@ async function installSetup () {
   const containers = getApiContainers()
   const api = containers[0]
   if (!config || !api) return
+
+  if (IS_NODE_ENV && !nodeUtilFormat) {
+    try {
+      const util = await import('node:util')
+      if (typeof util.format === 'function') {
+        nodeUtilFormat = util.format
+      }
+    } catch {}
+  }
 
   // Per-suite V8 code coverage collection for Test Impact Analysis (Node workers only).
   // Start and drain the inspector here (before the test file module is evaluated) so top-level

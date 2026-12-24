@@ -390,7 +390,11 @@ function createTestOptimizationPlugin ({
                 const absPath = extractEntryPath(entryValue)
                 if (!absPath) continue
                 const normalized = normalizeFilePath(absPath)
-                if (nonTestPaths.has(normalized) || normalized.includes('/.rstest-temp/')) {
+                if (
+                  nonTestPaths.has(normalized) ||
+                  normalized.includes('/.rstest-temp/') ||
+                  normalized.includes('/.rstest-virtual/')
+                ) {
                   continue
                 }
 
@@ -404,7 +408,11 @@ function createTestOptimizationPlugin ({
                 const suitePath = getTestSuitePath(absPath, runState.repositoryRoot)
                 runState.selectedShardSuites.add(suitePath)
 
-                if (runState.isSuitesSkippingEnabled && runState.skippableSuitesSet.size > 0) {
+                if (
+                  runState.isSuitesSkippingEnabled &&
+                  !context.normalizedConfig?.onlyFailures &&
+                  runState.skippableSuitesSet.size > 0
+                ) {
                   const isUnskippable = isMarkedAsUnskippable({ path: absPath })
                   if (isUnskippable) {
                     runState.unskippableSuites.add(absPath)
@@ -932,8 +940,18 @@ function getFileKey (projectName, testPath) {
  *
  * @param {object} context
  * @param {object} runState
+ * @param {{
+ *   tempConfig?: { tempDir: string, configPath: string } | null,
+ *   workerConfigPayload?: object,
+ *   earlyFlakeDetectionFaultyThreshold?: number,
+ * }} [options]
  */
-function createDatadogRstestReporter (context, runState) {
+function createDatadogRstestReporter (context, runState, options = {}) {
+  const {
+    tempConfig,
+    workerConfigPayload,
+    earlyFlakeDetectionFaultyThreshold,
+  } = options
   const fileStartTimes = new Map()
   const projectsByName = new Map()
   if (Array.isArray(context.projects)) {
@@ -944,7 +962,7 @@ function createDatadogRstestReporter (context, runState) {
     }
   }
 
-  return {
+  const reporter = {
     onTestFileStart (test) {
       if (test?.testPath) {
         fileStartTimes.set(getFileKey(test.project, test.testPath), Date.now())
@@ -1054,6 +1072,41 @@ function createDatadogRstestReporter (context, runState) {
       })
     },
   }
+
+  // Refine EFD faulty-session admission from Rstest's final selected files (after
+  // sharding, `--onlyFailures`, and any other runtime selection) before workers run.
+  if (runState.isEarlyFlakeDetectionEnabled) {
+    reporter.onTestRunStart = function onTestRunStart (payload) {
+      try {
+        const files = Array.isArray(payload?.files) ? payload.files : []
+        if (files.length === 0) return
+        const selectedSuites = new Set()
+        for (const file of files) {
+          if (typeof file?.testPath !== 'string' || !file.testPath) continue
+          selectedSuites.add(getTestSuitePath(file.testPath, runState.repositoryRoot))
+        }
+        if (selectedSuites.size === 0) return
+        const faulty = getIsFaultyEarlyFlakeDetection(
+          [...selectedSuites],
+          runState.knownTests,
+          earlyFlakeDetectionFaultyThreshold
+        )
+        if (faulty !== runState.isEarlyFlakeDetectionFaulty) {
+          runState.isEarlyFlakeDetectionFaulty = faulty
+          if (workerConfigPayload) {
+            workerConfigPayload.isEarlyFlakeDetectionFaulty = faulty
+          }
+          if (tempConfig) {
+            updateWorkerConfigFile(tempConfig.configPath, workerConfigPayload)
+          }
+        }
+      } catch (err) {
+        log.debug('Failed to refine Rstest EFD admission on test run start: %s', err)
+      }
+    }
+  }
+
+  return reporter
 }
 
 /**
@@ -1384,7 +1437,11 @@ function instrumentRunTests (exports) {
     }
 
     // Register main-process Datadog reporter.
-    const reporter = createDatadogRstestReporter(context, runState)
+    const reporter = createDatadogRstestReporter(context, runState, {
+      tempConfig,
+      workerConfigPayload,
+      earlyFlakeDetectionFaultyThreshold: libraryConfig.earlyFlakeDetectionFaultyThreshold,
+    })
     if (!Array.isArray(context.reporters)) {
       context.reporters = []
     }

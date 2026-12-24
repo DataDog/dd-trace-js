@@ -113,12 +113,13 @@ describe('datadog-plugin-rstest utilities', () => {
       )
     })
 
-    it('excludes node_modules, .rstest-temp, and explicitly excluded paths', () => {
+    it('excludes node_modules, .rstest-temp, .rstest-virtual, and explicitly excluded paths', () => {
       const repoRoot = '/repo'
       const excluded = new Set(['/repo/ci/rstest-setup.mjs'])
       assert.strictEqual(isRepositorySourceFile('/repo/src/a.ts', repoRoot, excluded), true)
       assert.strictEqual(isRepositorySourceFile('/repo/node_modules/foo/index.js', repoRoot, excluded), false)
       assert.strictEqual(isRepositorySourceFile('/repo/.rstest-temp/a.mjs', repoRoot, excluded), false)
+      assert.strictEqual(isRepositorySourceFile('/repo/.rstest-virtual/setup.mjs', repoRoot, excluded), false)
       assert.strictEqual(isRepositorySourceFile('/repo/ci/rstest-setup.mjs', repoRoot, excluded), false)
       assert.strictEqual(isRepositorySourceFile('/outside/a.ts', repoRoot, excluded), false)
     })

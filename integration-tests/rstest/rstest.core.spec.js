@@ -1585,5 +1585,370 @@ test('project b native budget test', () => { expect(2).toBe(2) })
         assert.strictEqual(projBRuns[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.ext, testOutput)
       }
     })
+
+    it('captures TIA V8 coverage for async chunks emitted under node_modules/.rstest-temp', async () => {
+      receiver.setSettings({
+        itr_enabled: true,
+        code_coverage: true,
+        tests_skipping: false,
+        require_git: false,
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/async-cov.test.mjs'],
+  output: {
+    distPath: {
+      root: 'node_modules/.rstest-temp',
+    },
+  },
+}\n`,
+        'async-helper.mjs': `export function computeAsync (x) {
+  return x * 3
+}
+`,
+        'async-cov.test.mjs': `import { expect, test } from '@rstest/core'
+
+test('loads async dependency chunk', async () => {
+  const mod = await import('./async-helper.mjs')
+  expect(mod.computeAsync(7)).toBe(21)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest(
+        'run --config rstest-fixtures/rstest.config.mjs',
+        {},
+        ({ url }) => url.endsWith('/api/v2/citestcycle') || url.endsWith('/api/v2/citestcov')
+      )
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const covEvents = payloads
+        .filter(({ url }) => url.endsWith('/api/v2/citestcov'))
+        .flatMap(({ payload }) => payload)
+        .flatMap(({ content }) => content.coverages || [])
+      assert.ok(covEvents.length > 0, `expected citestcov payload:\n${testOutput}`)
+      const coveredFiles = covEvents.flatMap(cov => (cov.files || []).map(f => f.filename))
+      assert.ok(
+        coveredFiles.some(f => f.endsWith('rstest-fixtures/async-helper.mjs')),
+        `expected async-helper.mjs in V8 coverage, got: ${JSON.stringify(coveredFiles)}`
+      )
+      assert.strictEqual(
+        coveredFiles.some(f => f.includes('node_modules')),
+        false,
+        `expected no node_modules paths in coverage, got: ${JSON.stringify(coveredFiles)}`
+      )
+    })
+
+    it('resets native retry budget per repeat for quarantined tests with retry and repeats', async () => {
+      const installedVersion = JSON.parse(
+        fs.readFileSync(path.join(cwd, 'node_modules', '@rstest', 'core', 'package.json'), 'utf8')
+      ).version
+      if (Number.parseInt(installedVersion.split('.')[0], 10) < 1) {
+        return
+      }
+      receiver.setSettings({
+        itr_enabled: false,
+        test_management: {
+          enabled: true,
+          attempt_to_fix_retries: 0,
+        },
+      })
+      receiver.setTestManagementTests({
+        rstest: {
+          'rstest-fixtures/quarantine-repeat-retry.test.mjs': {
+            'quarantined test recovers on second repeat retry': {
+              properties: { quarantined: true },
+            },
+          },
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/quarantine-repeat-retry.test.mjs'],
+}\n`,
+        'quarantine-repeat-retry.test.mjs': `import { expect, test } from '@rstest/core'
+
+let invocations = 0
+test('quarantined test recovers on second repeat retry', { retry: 1, repeats: 1 }, () => {
+  invocations++
+  // Repeat 0 passes (1); repeat 1 fails first (2) then recovers on its native retry (3).
+  if (invocations === 2) {
+    throw new Error('transient repeat 1 failure')
+  }
+  expect(invocations).toBeGreaterThan(0)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const runs = tests.filter(t => t.meta[TEST_NAME] === 'quarantined test recovers on second repeat retry')
+      assert.deepStrictEqual(
+        runs.map(r => r.meta[TEST_STATUS]),
+        ['pass', 'fail', 'pass'],
+        testOutput
+      )
+      assert.strictEqual(runs.at(-1).meta[TEST_FINAL_STATUS], 'pass', testOutput)
+    })
+
+    it('preserves fixture signatures on noAutoRetry and preventFailureSuppression callbacks', async () => {
+      receiver.setSettings({ itr_enabled: false })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/annotated-fixtures.test.mjs'],
+}\n`,
+        'annotated-fixtures.test.mjs': `import { expect, test } from '@rstest/core'
+import { noAutoRetry, preventFailureSuppression } from 'dd-trace/ci/test-annotations'
+
+const fxTest = test.extend({
+  greeting: async ({}, use) => {
+    await use('hello-fixture')
+  },
+})
+
+fxTest('annotated fixture noAutoRetry', noAutoRetry(({ greeting }) => {
+  expect(greeting).toBe('hello-fixture')
+}))
+
+fxTest('annotated fixture preventFailureSuppression', preventFailureSuppression(({ greeting }) => {
+  expect(greeting).toBe('hello-fixture')
+}))
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const noRetryRun = tests.find(t => t.meta[TEST_NAME] === 'annotated fixture noAutoRetry')
+      const mustFailRun = tests.find(t => t.meta[TEST_NAME] === 'annotated fixture preventFailureSuppression')
+      assert.strictEqual(noRetryRun?.meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(noRetryRun?.meta[TEST_MANAGEMENT_NO_AUTO_RETRY], 'true', testOutput)
+      assert.strictEqual(mustFailRun?.meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(mustFailRun?.meta[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION], 'true', testOutput)
+    })
+
+    it('preserves enclosing suite policy for deferred nested describe and parameterized titles', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        test_management: {
+          enabled: true,
+          attempt_to_fix_retries: 0,
+        },
+      })
+      receiver.setTestManagementTests({
+        rstest: {
+          'rstest-fixtures/nested-and-format.test.mjs': {
+            'outer beta inner leaf': { properties: { disabled: true } },
+            'row { a: 1 }': { properties: { disabled: true } },
+            'case 12.5': { properties: { disabled: true } },
+            'for row 1': { properties: { disabled: true } },
+          },
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/nested-and-format.test.mjs'],
+}\n`,
+        'nested-and-format.test.mjs': `import { describe, expect, test } from '@rstest/core'
+
+describe.each(['alpha', 'beta'])('outer %s', (label) => {
+  describe('inner', () => {
+    test('leaf', () => {
+      expect(label).toBe('alpha')
+    })
+  })
+})
+
+test.each([{ a: 1 }, { a: 2 }])('row %O', (row) => {
+  expect(row.a).toBe(2)
+})
+
+test.each(['12.5ms', '4.25ms'])('case %f', (raw) => {
+  expect(raw).toBe('4.25ms')
+})
+
+test.for([[1, 2], [3, 4]])('for row %j', (pair) => {
+  expect(pair).toEqual([3, 4])
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+
+      const assertDisabled = (name) => {
+        const t = tests.find(item => item.meta[TEST_NAME] === name)
+        assert.ok(t, `missing test ${name}; got ${JSON.stringify(tests.map(x => x.meta[TEST_NAME]))}`)
+        assert.strictEqual(t.meta[TEST_STATUS], 'skip', testOutput)
+        assert.strictEqual(t.meta[TEST_MANAGEMENT_IS_DISABLED], 'true', testOutput)
+      }
+      const assertPassed = (name) => {
+        const t = tests.find(item => item.meta[TEST_NAME] === name)
+        assert.ok(t, `missing test ${name}; got ${JSON.stringify(tests.map(x => x.meta[TEST_NAME]))}`)
+        assert.strictEqual(t.meta[TEST_STATUS], 'pass', testOutput)
+      }
+
+      assertPassed('outer alpha inner leaf')
+      assertDisabled('outer beta inner leaf')
+      assertDisabled('row { a: 1 }')
+      assertPassed('row { a: 2 }')
+      assertDisabled('case 12.5')
+      assertPassed('case 4.25')
+      assertDisabled('for row 1')
+      assertPassed('for row 3')
+    })
+
+    it('preserves onlyFailures selection under TIA and refines EFD admission on selected suites', async () => {
+      const installedVersion = JSON.parse(
+        fs.readFileSync(path.join(cwd, 'node_modules', '@rstest', 'core', 'package.json'), 'utf8')
+      ).version
+      if (Number.parseInt(installedVersion.split('.')[0], 10) < 1) {
+        return
+      }
+      const cacheDir = path.join(cwd, 'node_modules', '.cache', '.rstest-results')
+      fs.rmSync(cacheDir, { recursive: true, force: true })
+
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/only-fail-*.test.mjs'],
+}\n`,
+        'only-fail-known.test.mjs': `import { expect, test } from '@rstest/core'
+import fs from 'node:fs'
+
+test('known failing test', () => {
+  if (process.env.SHOULD_FAIL === '1') {
+    throw new Error('initial failure')
+  }
+  expect(true).toBe(true)
+})
+
+test('new test in selected file', () => {
+  if (process.env.SHOULD_FAIL === '1') {
+    expect(true).toBe(true)
+    return
+  }
+  const flag = process.env.COUNT_FILE
+  if (flag) {
+    const prev = fs.existsSync(flag) ? Number(fs.readFileSync(flag, 'utf8')) : 0
+    fs.writeFileSync(flag, String(prev + 1), 'utf8')
+  }
+  expect(true).toBe(true)
+})
+`,
+        'only-fail-new1.test.mjs': `import { expect, test } from '@rstest/core'
+test('new suite 1', () => { expect(1).toBe(1) })
+`,
+        'only-fail-new2.test.mjs': `import { expect, test } from '@rstest/core'
+test('new suite 2', () => { expect(2).toBe(2) })
+`,
+        'only-fail-new3.test.mjs': `import { expect, test } from '@rstest/core'
+test('new suite 3', () => { expect(3).toBe(3) })
+`,
+      })
+
+      // First run populates Rstest's results cache with only-fail-known.test.mjs failing.
+      receiver.setSettings({ itr_enabled: false })
+      const firstRun = await runRstest('run --config rstest-fixtures/rstest.config.mjs', { SHOULD_FAIL: '1' })
+      assert.notStrictEqual(firstRun.exitCode, 0, testOutput)
+
+      // Second run enables onlyFailures + TIA skipping (marking the failing file skippable) +
+      // EFD with a 50% threshold (3 discarded new files would exceed 50% if counted before onlyFailures).
+      receiver.setSettings({
+        itr_enabled: true,
+        code_coverage: false,
+        tests_skipping: true,
+        require_git: false,
+        known_tests_enabled: true,
+        early_flake_detection: {
+          enabled: true,
+          slow_test_retries: { '5s': 2, '10s': 1, '30s': 0, '5m': 0 },
+          faulty_session_threshold: 50,
+        },
+      })
+      receiver.setItrCorrelationId('corr-only-failures')
+      receiver.setSuitesToSkip([
+        {
+          type: 'suite',
+          attributes: { suite: 'rstest-fixtures/only-fail-known.test.mjs' },
+        },
+      ])
+      receiver.setKnownTests({
+        rstest: {
+          'rstest-fixtures/only-fail-known.test.mjs': ['known failing test'],
+        },
+      })
+
+      const countFile = path.join(fixtureDir, 'efd-count.txt')
+      const { exitCode, payloads } = await runRstest(
+        'run --config rstest-fixtures/rstest.config.mjs --onlyFailures',
+        { SHOULD_FAIL: '0', COUNT_FILE: countFile }
+      )
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      assert.ok(
+        tests.some(t => t.meta[TEST_NAME] === 'known failing test' && t.meta[TEST_STATUS] === 'pass'),
+        `expected only-fail-known.test.mjs to run under --onlyFailures:\n${testOutput}`
+      )
+      assert.strictEqual(
+        tests.some(t => t.meta[TEST_NAME] === 'new suite 1'),
+        false,
+        `expected discarded suites not to run under --onlyFailures:\n${testOutput}`
+      )
+      const newRuns = tests.filter(t => t.meta[TEST_NAME] === 'new test in selected file')
+      assert.strictEqual(newRuns.length, 3, `expected EFD retries (1 + 2) on selected file:\n${testOutput}`)
+      assert.strictEqual(newRuns[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.efd, testOutput)
+      fs.rmSync(cacheDir, { recursive: true, force: true })
+    })
+
+    it('excludes virtual data: setup modules from TIA all-skipped suite counts', async () => {
+      const installedVersion = JSON.parse(
+        fs.readFileSync(path.join(cwd, 'node_modules', '@rstest', 'core', 'package.json'), 'utf8')
+      ).version
+      if (Number.parseInt(installedVersion.split('.')[0], 10) < 1) {
+        return
+      }
+      receiver.setSettings({
+        itr_enabled: true,
+        code_coverage: false,
+        tests_skipping: true,
+        require_git: false,
+      })
+      receiver.setItrCorrelationId('corr-virtual-setup')
+      receiver.setSuitesToSkip([
+        {
+          type: 'suite',
+          attributes: { suite: 'rstest-fixtures/only-suite.test.mjs' },
+        },
+      ])
+      const virtualBody = Buffer.from('globalThis.__virtualSetupLoaded = true\n').toString('base64')
+      const virtualSetup = `data:text/javascript;base64,${virtualBody}`
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/only-suite.test.mjs'],
+  setupFiles: [${JSON.stringify(virtualSetup)}],
+}\n`,
+        'only-suite.test.mjs': `import { expect, test } from '@rstest/core'
+test('skippable with virtual setup', () => { expect(true).toBe(true) })
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { testSession, tests } = assertCompleteSession(events, testOutput)
+      assert.strictEqual(tests.length, 0, testOutput)
+      assert.strictEqual(testSession.meta[TEST_SESSION_EMPTY_REASON], 'all_tests_skipped', testOutput)
+    })
   })
 })

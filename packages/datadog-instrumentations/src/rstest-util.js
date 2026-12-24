@@ -64,7 +64,7 @@ const NODE_OPTION_FLAGS = new Set([
 ])
 const NODE_OPTIONS_QUOTE_RE = /[\s"\\]/
 const INLINE_SOURCE_MAP_RE = /\/\/[#@]\s*sourceMappingURL=data:application\/json[^,]*;base64,([^\s]+)/
-const RSTEST_TEMP_SEGMENT_RE = /(?:^|[/\\])\.rstest-temp(?:[/\\]|$)/
+const RSTEST_TEMP_SEGMENT_RE = /(?:^|[/\\])\.rstest-(?:temp|virtual)(?:[/\\]|$)/
 const NODE_MODULES_SEGMENT_RE = /(?:^|[/\\])node_modules(?:[/\\]|$)/
 
 /**
