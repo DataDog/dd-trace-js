@@ -1,6 +1,7 @@
 'use strict'
 
 const { channel } = require('dc-polyfill')
+const shimmer = require('../../datadog-shimmer')
 const uuid = require('../../../vendor/dist/crypto-randomuuid')
 const NoopProxy = require('./noop/proxy')
 const DatadogTracer = require('./tracer')
@@ -14,6 +15,7 @@ const nomenclature = require('./service-naming')
 const PluginManager = require('./plugin_manager')
 const NoopDogStatsDClient = require('./noop/dogstatsd')
 const {
+  IS_AWS_AGENTCORE_RUNTIME,
   IS_AWS_LAMBDA_MICROVM,
   IS_SERVERLESS,
   NODE_BUNDLES_OPENSSL,
@@ -158,6 +160,8 @@ class Tracer extends NoopProxy {
 
       if (IS_AWS_LAMBDA_MICROVM) {
         this.#registerMicroVmRunHook(config)
+      } else if (IS_AWS_AGENTCORE_RUNTIME) {
+        this.#registerAgentCoreRequestHook(config)
       }
 
       // Add config dependent process tags
@@ -337,6 +341,76 @@ class Tracer extends NoopProxy {
    * @param {import('./config/config-base')} config
    */
   #registerMicroVmRunHook (config) {
+    this.#registerIdentityResetHook(config, {
+      channels: ['http.server.request.start'],
+      isResetRequest: ({ request }) => {
+        return request.method === 'POST' && request.url === '/aws/lambda-microvms/runtime/v1/run'
+      },
+    })
+  }
+
+  /**
+   * AgentCore Runtime V2 restores each session from a memory snapshot taken
+   * after startup. The first request after the restore that is not the /ping
+   * health check starts an invocation, so trigger the one-time identity reset
+   * before it is handled. WebSocket invocations arrive as an HTTP upgrade,
+   * which does not publish `http.server.request.start`, so watch upgrades
+   * directly on the HTTP(S) server prototype rather than depending on the
+   * optional HTTP instrumentation.
+   *
+   * @param {import('./config/config-base')} config
+   */
+  #registerAgentCoreRequestHook (config) {
+    this.#registerIdentityResetHook(config, {
+      channels: ['http.server.request.start'],
+      installUpgradeHook: (onUpgrade) => {
+        const http = require('http')
+        const https = require('https')
+        const wrapped = []
+
+        for (const proto of new Set([http.Server.prototype, https.Server.prototype])) {
+          const hadOwnEmit = Object.hasOwn(proto, 'emit')
+          const originalEmit = proto.emit
+
+          shimmer.wrap(proto, 'emit', (emit) => {
+            return function emitWithUpgradeHook (...args) {
+              if (args[0] === 'upgrade') {
+                onUpgrade({ request: args[1] })
+              }
+              return Reflect.apply(emit, this, args)
+            }
+          })
+
+          wrapped.push({ proto, hadOwnEmit, originalEmit, wrappedEmit: proto.emit })
+        }
+
+        return () => {
+          for (const { proto, hadOwnEmit, originalEmit, wrappedEmit } of wrapped) {
+            if (proto.emit !== wrappedEmit) continue
+
+            if (hadOwnEmit) {
+              proto.emit = originalEmit
+            } else {
+              delete proto.emit
+            }
+          }
+        }
+      },
+      isResetRequest: ({ request }) => request.url !== '/ping',
+    })
+  }
+
+  /**
+   * Registers a one-time identity reset for snapshot-restore platforms. The
+   * reset runs before the first request matching isResetRequest.
+   *
+   * @param {import('./config/config-base')} config
+   * @param {object} options
+   * @param {string[]} [options.channels] diagnostic channels carrying request events
+   * @param {(onUpgrade: Function) => (Function|void)} [options.installUpgradeHook]
+   * @param {(event: { request: { method: string, url: string } }) => boolean} options.isResetRequest
+   */
+  #registerIdentityResetHook (config, { channels = [], installUpgradeHook, isResetRequest }) {
     // Node reseeds its CSPRNG from the kernel on clone resume only when it links the base image's
     // snapsafe libcrypto; a bundled OpenSSL keeps the snapshot's DRBG state, so the refresh below
     // cannot produce distinct IDs. Logged at registration, during the image build, where the
@@ -345,35 +419,44 @@ class Tracer extends NoopProxy {
       log.error(BUNDLED_OPENSSL_WARNING)
     }
 
-    // Load code before the image snapshot; identity and metadata storage stay in /run.
+    // Load code before the image snapshot; identity and metadata storage happen after restore.
     const storeTracerMetadata = require('./tracer_metadata')
     if (config.DD_TRACE_ENABLED) {
       try {
         require('@datadog/libdatadog-extras').maybeLoad('process-discovery')
       } catch {
-        // Native metadata is optional; /run retains its existing availability handling.
+        // Native metadata is optional; the reset path keeps its existing availability handling.
       }
     }
 
-    const ch = channel('http.server.request.start')
+    const requestChannels = channels.map(name => channel(name))
+    let active = true
+    let removeUpgradeHook = null
 
-    const onHttpRequest = ({ request }) => {
-      if (request.method === 'POST' && request.url === '/aws/lambda-microvms/runtime/v1/run') {
+    const onHttpRequest = (event) => {
+      if (!active || !isResetRequest(event)) return
+
+      active = false
+      for (const ch of requestChannels) {
         ch.unsubscribe(onHttpRequest)
-        drainUuidPool()
-        reseed()
-        channel('datadog:identity:update').publish(config)
-        if (this._tracingInitialized) {
-          const metadata = storeTracerMetadata(config)
-          if (metadata === undefined) {
-            log.warn('Could not store tracer configuration for service discovery')
-          }
-        }
-        channel('datadog:identity:refresh').publish(config)
       }
+      removeUpgradeHook?.()
+      drainUuidPool()
+      reseed()
+      channel('datadog:identity:update').publish(config)
+      if (this._tracingInitialized) {
+        const metadata = storeTracerMetadata(config)
+        if (metadata === undefined) {
+          log.warn('Could not store tracer configuration for service discovery')
+        }
+      }
+      channel('datadog:identity:refresh').publish(config)
     }
 
-    ch.subscribe(onHttpRequest)
+    removeUpgradeHook = installUpgradeHook?.(onHttpRequest)
+    for (const ch of requestChannels) {
+      ch.subscribe(onHttpRequest)
+    }
   }
 
   /**
