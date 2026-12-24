@@ -340,8 +340,11 @@ class Tracer extends NoopProxy {
    * @param {import('./config/config-base')} config
    */
   #registerMicroVmRunHook (config) {
-    this.#registerIdentityResetHook(config, ({ request }) => {
-      return request.method === 'POST' && request.url === '/aws/lambda-microvms/runtime/v1/run'
+    this.#registerIdentityResetHook(config, {
+      channels: ['http.server.request.start'],
+      isResetRequest: ({ request }) => {
+        return request.method === 'POST' && request.url === '/aws/lambda-microvms/runtime/v1/run'
+      },
     })
   }
 
@@ -349,13 +352,18 @@ class Tracer extends NoopProxy {
    * AgentCore Runtime V2 restores each session from a memory snapshot taken
    * after startup. The first request after the restore that is not the /ping
    * health check starts an invocation, so trigger the one-time identity reset
-   * before it is handled.
+   * before it is handled. WebSocket invocations arrive as an HTTP upgrade,
+   * which does not publish `http.server.request.start`.
    *
    * @param {import('./config/config-base')} config
    */
   #registerAgentCoreRequestHook (config) {
-    this.#registerIdentityResetHook(config, ({ request }) => {
-      return request.url !== '/ping'
+    this.#registerIdentityResetHook(config, {
+      channels: [
+        'http.server.request.start',
+        'datadog:http:server:upgrade:start',
+      ],
+      isResetRequest: ({ request }) => request.url !== '/ping',
     })
   }
 
@@ -364,9 +372,11 @@ class Tracer extends NoopProxy {
    * reset runs before the first request matching isResetRequest.
    *
    * @param {import('./config/config-base')} config
-   * @param {(event: { request: { method: string, url: string } }) => boolean} isResetRequest
+   * @param {object} options
+   * @param {string[]} options.channels diagnostic channels carrying request events
+   * @param {(event: { request: { method: string, url: string } }) => boolean} options.isResetRequest
    */
-  #registerIdentityResetHook (config, isResetRequest) {
+  #registerIdentityResetHook (config, { channels, isResetRequest }) {
     // Node reseeds its CSPRNG from the kernel on clone resume only when it links the base image's
     // snapsafe libcrypto; a bundled OpenSSL keeps the snapshot's DRBG state, so the refresh below
     // cannot produce distinct IDs. Logged at registration, during the image build, where the
@@ -385,12 +395,14 @@ class Tracer extends NoopProxy {
       }
     }
 
-    const ch = channel('http.server.request.start')
+    const requestChannels = channels.map(name => channel(name))
 
     const onHttpRequest = (event) => {
       if (!isResetRequest(event)) return
 
-      ch.unsubscribe(onHttpRequest)
+      for (const ch of requestChannels) {
+        ch.unsubscribe(onHttpRequest)
+      }
       drainUuidPool()
       reseed()
       channel('datadog:identity:update').publish(config)
@@ -403,7 +415,9 @@ class Tracer extends NoopProxy {
       channel('datadog:identity:refresh').publish(config)
     }
 
-    ch.subscribe(onHttpRequest)
+    for (const ch of requestChannels) {
+      ch.subscribe(onHttpRequest)
+    }
   }
 
   /**

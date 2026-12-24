@@ -1816,6 +1816,7 @@ describe('TracerProxy', () => {
 
   describe('MicroVM identity reset', () => {
     let channelMock
+    let upgradeChannelMock
     let diagnosticsChannelMock
     let microProxy
     let storeConfig
@@ -1835,6 +1836,11 @@ describe('TracerProxy', () => {
         unsubscribe: sinon.stub(),
         publish: sinon.stub(),
       }
+      upgradeChannelMock = {
+        subscribe: sinon.stub(),
+        unsubscribe: sinon.stub(),
+        publish: sinon.stub(),
+      }
 
       const microVmChannelNames = new Set([
         'http.server.request.start',
@@ -1845,6 +1851,7 @@ describe('TracerProxy', () => {
 
       diagnosticsChannelMock = {
         channel: sinon.stub().callsFake((name) => {
+          if (name === 'datadog:http:server:upgrade:start') return upgradeChannelMock
           if (microVmChannelNames.has(name)) return channelMock
           if (!otherChannelMocks.has(name)) {
             otherChannelMocks.set(name, { subscribe: sinon.stub(), unsubscribe: sinon.stub(), publish: sinon.stub() })
@@ -2120,11 +2127,14 @@ describe('TracerProxy', () => {
         })
       })
 
-      it('should register the AgentCore hook when env var is set', () => {
+      it('should register the AgentCore hook on HTTP requests and upgrades when env var is set', () => {
         agentCoreProxy.init()
 
         sinon.assert.calledWith(diagnosticsChannelMock.channel, 'http.server.request.start')
+        sinon.assert.calledWith(diagnosticsChannelMock.channel, 'datadog:http:server:upgrade:start')
         sinon.assert.calledOnce(channelMock.subscribe)
+        sinon.assert.calledOnce(upgradeChannelMock.subscribe)
+        assert.strictEqual(channelMock.subscribe.firstCall.args[0], upgradeChannelMock.subscribe.firstCall.args[0])
       })
 
       it('should not register a hook when AgentCore is not detected', () => {
@@ -2146,6 +2156,7 @@ describe('TracerProxy', () => {
 
         sinon.assert.notCalled(channelMock.publish)
         sinon.assert.notCalled(channelMock.unsubscribe)
+        sinon.assert.notCalled(upgradeChannelMock.unsubscribe)
         sinon.assert.notCalled(uuidStub)
         sinon.assert.notCalled(storeConfig)
       })
@@ -2164,6 +2175,7 @@ describe('TracerProxy', () => {
           subscriber({ request: { method, url } })
 
           sinon.assert.calledOnceWithExactly(channelMock.unsubscribe, subscriber)
+          sinon.assert.calledOnceWithExactly(upgradeChannelMock.unsubscribe, subscriber)
           sinon.assert.calledTwice(channelMock.publish)
           sinon.assert.alwaysCalledWithExactly(channelMock.publish, config)
           sinon.assert.callCount(uuidStub, 128)
@@ -2171,6 +2183,31 @@ describe('TracerProxy', () => {
           sinon.assert.calledOnceWithExactly(storeConfig, config)
         })
       }
+
+      it('should reset identity on the first non-ping WebSocket upgrade', () => {
+        const before = id().toString()
+        agentCoreProxy.init()
+
+        const subscriber = upgradeChannelMock.subscribe.firstCall.args[0]
+        subscriber({ request: { method: 'GET', url: '/ping' } })
+
+        sinon.assert.notCalled(channelMock.publish)
+        sinon.assert.notCalled(channelMock.unsubscribe)
+        sinon.assert.notCalled(upgradeChannelMock.unsubscribe)
+
+        channelMock.publish.callsFake(() => {
+          assert.notStrictEqual(id().toString(), before)
+        })
+        subscriber({ request: { method: 'GET', url: '/ws' } })
+
+        sinon.assert.calledOnceWithExactly(channelMock.unsubscribe, subscriber)
+        sinon.assert.calledOnceWithExactly(upgradeChannelMock.unsubscribe, subscriber)
+        sinon.assert.calledTwice(channelMock.publish)
+        sinon.assert.alwaysCalledWithExactly(channelMock.publish, config)
+        sinon.assert.callCount(uuidStub, 128)
+        sinon.assert.calledTwice(randomFillSync)
+        sinon.assert.calledOnceWithExactly(storeConfig, config)
+      })
     })
   })
 
@@ -2302,6 +2339,70 @@ describe('TracerProxy', () => {
       sinon.assert.calledOnceWithExactly(storeConfig, capturedConfig)
       assert.notStrictEqual(storedRuntimeId, originalRuntimeId)
       assert.strictEqual(storedRuntimeId, capturedConfig.resource.DD_TAGS['runtime-id'])
+    })
+  })
+
+  describe('AgentCore identity refresh over WebSocket upgrade (real modules)', () => {
+    it('refreshes identity before the upgrade listener handles a real handshake', () => {
+      const repoRoot = path.resolve(__dirname, '../../..')
+      const script = `
+        const dc = require('dc-polyfill')
+        const events = []
+        dc.channel('datadog:identity:update').subscribe(() => events.push('update'))
+        dc.channel('datadog:identity:refresh').subscribe(() => events.push('refresh'))
+
+        const tracer = require(${JSON.stringify(repoRoot)})
+        tracer.init({ service: 'test' })
+
+        const http = require('node:http')
+        const net = require('node:net')
+        let upgradeEvents
+
+        const server = http.createServer((req, res) => res.end('ok'))
+        server.on('upgrade', (req, socket) => {
+          upgradeEvents = events.slice()
+          socket.end('HTTP/1.1 101 Switching Protocols\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n\\r\\n')
+        })
+        server.listen(0, '127.0.0.1', () => {
+          const { port } = server.address()
+          http.get({ host: '127.0.0.1', port, path: '/ping' }, (res) => {
+            res.resume()
+            res.on('end', () => {
+              const afterPing = events.slice()
+              const socket = net.connect(port, '127.0.0.1', () => {
+                socket.write(
+                  'GET /ws HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n' +
+                  'Sec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\n\\r\\n'
+                )
+              })
+              socket.resume()
+              socket.on('close', () => {
+                process.stdout.write(JSON.stringify({ afterPing, upgradeEvents }), () => process.exit(0))
+              })
+            })
+          })
+        })
+      `
+      const inherited = Object.fromEntries(Object.entries(process.env)
+        .filter(([name]) => !/^(DD_|_DD_|OTEL_)/.test(name)))
+      delete inherited.AWS_LAMBDA_MICROVM_IMAGE_ARN
+      const result = spawnSync(process.execPath, ['--eval', script], {
+        encoding: 'utf8',
+        timeout: 15_000,
+        env: {
+          ...inherited,
+          AGENTCORE_RUNTIME_URL: 'http://127.0.0.1:8080',
+          DD_TRACE_STARTUP_LOGS: 'false',
+          DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
+          DD_REMOTE_CONFIGURATION_ENABLED: 'false',
+        },
+      })
+
+      assert.strictEqual(result.status, 0, result.stderr)
+      assert.deepStrictEqual(JSON.parse(result.stdout), {
+        afterPing: [],
+        upgradeEvents: ['update', 'refresh'],
+      })
     })
   })
 })

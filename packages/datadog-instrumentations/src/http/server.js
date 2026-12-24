@@ -7,6 +7,7 @@ const {
 const shimmer = require('../../../datadog-shimmer')
 
 const startServerCh = channel('apm:http:server:request:start')
+const upgradeServerCh = channel('datadog:http:server:upgrade:start')
 const exitServerCh = channel('apm:http:server:request:exit')
 const errorServerCh = channel('apm:http:server:request:error')
 const finishServerCh = channel('apm:http:server:request:finish')
@@ -68,11 +69,17 @@ function wrapResponseEmit (originalEmit) {
 
 function wrapEmit (originalEmit) {
   return function emit (...args) {
+    const eventName = args[0]
+    if (eventName === 'upgrade' && upgradeServerCh.hasSubscribers) {
+      // Upgrade requests never publish `http.server.request.start`, so expose them here before
+      // user upgrade listeners and WebSocket instrumentation run.
+      upgradeServerCh.publish({ request: args[1], socket: args[2], head: args[3], server: this })
+    }
+
     if (!startServerCh.hasSubscribers) {
       return Reflect.apply(originalEmit, this, args)
     }
 
-    const eventName = args[0]
     if (eventName === 'request') {
       const req = args[1]
       const res = args[2]
