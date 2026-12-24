@@ -2,6 +2,7 @@
 
 const { AsyncResource } = require('async_hooks')
 const dc = /** @type {typeof import('node:diagnostics_channel')} */ (require('dc-polyfill'))
+const { IS_CLOUDFLARE_WORKERS } = require('../../../datadog-core/src/cloudflare-workers')
 const instrumentations = require('./instrumentations')
 const rewriterInstrumentations = require('./rewriter/instrumentations')
 
@@ -117,3 +118,16 @@ exports.addHook = function addHook (args, hook) {
 }
 
 exports.AsyncResource = AsyncResource
+
+/**
+ * Wraps the application code that runs between the `enter` and `exit` channels of an instrumentation. The store entered
+ * by the first has to stay active for all that code awaits, while the second restores the previous one for the caller.
+ * Node.js does that on its own, so it gets the same function back.
+ *
+ * @template {Function} T
+ * @param {T} fn
+ * @returns {T}
+ */
+exports.keepEnteredStore = IS_CLOUDFLARE_WORKERS
+  ? require('../../../datadog-core/src/cloudflare-workers/storage').withOwnContext
+  : fn => fn

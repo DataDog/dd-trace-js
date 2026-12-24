@@ -2,6 +2,7 @@
 
 const path = require('path')
 const { channel } = require('dc-polyfill')
+const { IS_CLOUDFLARE_WORKERS } = require('../../../datadog-core/src/cloudflare-workers')
 const log = require('../../../dd-trace/src/log')
 const telemetry = require('../../../dd-trace/src/guardrails/telemetry')
 const { IS_SERVERLESS } = require('../../../dd-trace/src/serverless')
@@ -38,7 +39,8 @@ if (!disabledInstrumentations.has('fetch')) {
   require('../fetch')
 }
 
-if (!disabledInstrumentations.has('process')) {
+// Only for AppSec, and Cloudflare Workers can't apply it to `import` statements.
+if (!disabledInstrumentations.has('process') && !IS_CLOUDFLARE_WORKERS) {
   require('../process')
 }
 
@@ -47,9 +49,12 @@ if (!disabledInstrumentations.has('console')) {
 }
 
 const debugEnabled = DD_TRACE_DEBUG
-checkRequireCache.checkForRequiredModules()
-if (debugEnabled) {
-  setImmediate(checkRequireCache.checkForPotentialConflicts)
+// The bundle of a Cloudflare Worker has no `require` cache to check.
+if (!IS_CLOUDFLARE_WORKERS) {
+  checkRequireCache.checkForRequiredModules()
+  if (debugEnabled) {
+    setImmediate(checkRequireCache.checkForPotentialConflicts)
+  }
 }
 
 for (const inst of disabledInstrumentations) {

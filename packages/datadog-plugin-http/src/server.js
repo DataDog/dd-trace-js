@@ -2,6 +2,7 @@
 
 const ServerPlugin = require('../../dd-trace/src/plugins/server')
 const { storage } = require('../../datadog-core')
+const { IS_CLOUDFLARE_WORKERS } = require('../../datadog-core/src/cloudflare-workers')
 const { withRequest } = require('../../dd-trace/src/appsec/store')
 const { setHttpServerCheckpoint } = require('../../dd-trace/src/datastreams')
 const web = require('../../dd-trace/src/plugins/util/web')
@@ -27,9 +28,10 @@ class HttpServerPlugin extends ServerPlugin {
   constructor (...args) {
     super(...args)
     this.addTraceSub('exit', message => this.exit(message))
-    if (process.versions.bun) {
-      this.addSub('apm:bun:server:request:error', ({ req, error }) => web.addError(req, error))
-      this.addSub('apm:bun:server:request:route', ({ req, route }) => web.setRoute(req, route))
+    if (process.versions.bun || IS_CLOUDFLARE_WORKERS) {
+      this.addSub('apm:fetch-server:request:cancel', ({ req }) => this.#cancel(req))
+      this.addSub('apm:fetch-server:request:error', ({ req, error }) => web.addError(req, error))
+      this.addSub('apm:fetch-server:request:route', ({ req, route }) => web.setRoute(req, route))
     }
   }
 
@@ -40,10 +42,10 @@ class HttpServerPlugin extends ServerPlugin {
       this.#refreshStartCache()
     }
     // A fresh request has no span yet; web.startSpan creates and enters one.
-    // A reused context (HTTP/2 stream, serverless re-entry) returns the
-    // existing span without entering, so the explicit enter below is the only
-    // one in that case.
-    const spanCreated = !web.getContext(req)?.span
+    // A reused context (HTTP/2 stream, serverless re-entry, `node:http` server
+    // in a Cloudflare Worker) returns the existing span without entering, so the
+    // explicit enter below is the only one in that case.
+    const spanCreated = !web.patch(req).span
     const span = web.startSpan(
       this.tracer,
       this.#startConfig,
@@ -59,6 +61,7 @@ class HttpServerPlugin extends ServerPlugin {
 
     const context = web.getContext(req)
     context.parentStore = store
+    if (IS_CLOUDFLARE_WORKERS && req.cloudflare?.ctx) web.linkContext(req.cloudflare.ctx, context)
 
     const appsecActive = incomingHttpRequestStart.hasSubscribers
     if (appsecActive) {
@@ -98,15 +101,32 @@ class HttpServerPlugin extends ServerPlugin {
     web.addError(error)
   }
 
-  finish ({ req }) {
+  finish ({ req, res }) {
     const context = web.getContext(req)
 
     if (!context || !context.res) return // Not created by a http.Server instance.
+    // The `node:http` server that handled the request in the fetch handler of a Cloudflare Worker finishes the span.
+    if (IS_CLOUDFLARE_WORKERS && res && context.res !== res) return
 
     if (incomingHttpRequestEnd.hasSubscribers) {
       incomingHttpRequestEnd.publish({ req, res: context.res })
     }
 
+    web.finishAll(context)
+  }
+
+  /**
+   * Finishes all spans of a request whose code won't continue. A trace is only sent once it has no open spans.
+   *
+   * @param {object} req
+   */
+  #cancel (req) {
+    const context = web.getContext(req)
+    if (!context) return
+
+    for (const span of context.span.context()._trace.started) {
+      if (span !== context.span) span.finish()
+    }
     web.finishAll(context)
   }
 

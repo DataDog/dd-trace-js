@@ -10,6 +10,8 @@ const { fileURLToPath, pathToFileURL } = require('node:url')
 
 const { getEnvironmentVariables } = require('../../../dd-trace/src/config/helper')
 const { isESMFile } = require('./bundler-utils')
+const extractPackageAndModulePath = require('./extract-package-and-module-path')
+const { BUNDLED_VERSIONS } = require('./shared-utils')
 
 const MAX_PENDING_REQUESTS = 1024
 const MAX_STDERR_LENGTH = 16 * 1024
@@ -331,6 +333,22 @@ function mapImports ({ code, imports }) {
 }
 
 /**
+ * Hooks only apply to the versions they support. The bundle may run without the package file the version comes from, or
+ * without a file system at all, so the facade carries it.
+ *
+ * @param {string} modulePath
+ */
+function embedVersion (modulePath) {
+  const { pkgJson } = extractPackageAndModulePath(modulePath.replaceAll('\\', '/'))
+  if (pkgJson === undefined || !fs.existsSync(pkgJson)) return ''
+
+  const { version } = JSON.parse(fs.readFileSync(pkgJson, 'utf8'))
+  const packageUrl = new URL('.', pathToFileURL(pkgJson)).href.slice(0, -1)
+  return `(globalThis[Symbol.for('${BUNDLED_VERSIONS.description}')] ??= {})[${JSON.stringify(packageUrl)}] = ` +
+    `${JSON.stringify(version)};\n`
+}
+
+/**
  * Generates the import-in-the-middle facade of an ES module or builtin for bundlers. IITM analyzes the exports and
  * owns the export bindings and hook semantics, as it does for modules wrapped by its Node.js loader. The facade
  * registers the module under the URL Node.js would load it from, and imports it, any module defining a re-exported
@@ -364,7 +382,7 @@ async function createEsmWrapper ({ path, internal, specifier, resolver, moduleSo
   let source = readSource(path)
   if (transform && isTypeScript(path)) source = transform(source, { loader: 'ts' }).code
 
-  return mapImports(await createWrapperModule({
+  return embedVersion(path) + mapImports(await createWrapperModule({
     url: pathToFileURL(path).href,
     source,
     specifier,

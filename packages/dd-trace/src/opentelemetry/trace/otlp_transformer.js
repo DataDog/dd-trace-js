@@ -12,13 +12,13 @@ const id = require('../../id')
 const log = require('../../log')
 const { MAX_SIZE: MAX_CHUNK_SIZE } = require('../../msgpack')
 
-const { protoSpanKind, protoTraceService } = getProtobufTypes()
-const SPAN_KIND_UNSPECIFIED = protoSpanKind.values.SPAN_KIND_UNSPECIFIED
-const SPAN_KIND_INTERNAL = protoSpanKind.values.SPAN_KIND_INTERNAL
-const SPAN_KIND_SERVER = protoSpanKind.values.SPAN_KIND_SERVER
-const SPAN_KIND_CLIENT = protoSpanKind.values.SPAN_KIND_CLIENT
-const SPAN_KIND_PRODUCER = protoSpanKind.values.SPAN_KIND_PRODUCER
-const SPAN_KIND_CONSUMER = protoSpanKind.values.SPAN_KIND_CONSUMER
+// OTLP SpanKind values (from trace.proto Span.SpanKind enum)
+const SPAN_KIND_UNSPECIFIED = 0
+const SPAN_KIND_INTERNAL = 1
+const SPAN_KIND_SERVER = 2
+const SPAN_KIND_CLIENT = 3
+const SPAN_KIND_PRODUCER = 4
+const SPAN_KIND_CONSUMER = 5
 
 // Cached zero Identifier used to detect zero IDs without re-allocating per span.
 const ZERO_ID = id('0')
@@ -99,6 +99,7 @@ const DD_ERROR_META_KEYS = new Set(['error.message'])
 class OtlpTraceTransformer extends OtlpTransformerBase {
   #isJson
   #otelTraceSemanticsEnabled
+  #protoTraceService
 
   // Span meta entries with the same key and value as a resource attribute are already carried by
   // the resource (e.g. DD_TAGS), so they are not repeated as span attributes.
@@ -115,6 +116,9 @@ class OtlpTraceTransformer extends OtlpTransformerBase {
   constructor (resourceAttributes, protocol, otelTraceSemanticsEnabled) {
     super(resourceAttributes, protocol, 'traces')
     this.#isJson = this.protocol === 'http/json'
+    // Only protobuf needs the definitions: loading them takes a file system and code generation, which Cloudflare
+    // Workers don't have.
+    if (!this.#isJson) this.#protoTraceService = getProtobufTypes().protoTraceService
     this.#otelTraceSemanticsEnabled = otelTraceSemanticsEnabled
     this.#resourceAttributes = resourceAttributes
   }
@@ -143,7 +147,7 @@ class OtlpTraceTransformer extends OtlpTransformerBase {
     }
     return this.#isJson
       ? this.serializeToJson(traceData)
-      : this.serializeToProtobuf(protoTraceService, traceData)
+      : this.serializeToProtobuf(this.#protoTraceService, traceData)
   }
 
   /**

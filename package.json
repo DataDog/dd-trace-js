@@ -156,6 +156,7 @@
     "/package.json",
     "bun/**/*",
     "ci/**/*",
+    "cloudflare/**/*",
     "cypress/**/*",
     "esbuild.js",
     "next.js",

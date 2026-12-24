@@ -654,16 +654,68 @@ load before a bundled tracer starts and miss instrumentation.
 
 <h3 id="vite-limitations">Limitations</h3>
 
-* Only Node.js builds are instrumented, not client builds or the development server (`vite dev`).
+* Only Node.js and [Cloudflare Workers](#cloudflare-workers) builds are instrumented, not client builds or the
+  development server (`vite dev`).
 * Optional native dependencies stay external; deploy them separately when needed. Features using worker threads
   require an external tracer with its installed package available.
 * Intercepted ES modules retain their unused exports. Their wrappers and the tracer must share one
-  `import-in-the-middle` runtime, and their `package.json` files must remain accessible at their build-time paths.
+  `import-in-the-middle` runtime.
 * Packages outside `node_modules`, such as linked workspace packages, and Yarn Plug'n'Play installations are not
   instrumented.
 * Node.js builds using a client environment, such as library mode, should produce CommonJS output.
 * Vite 6.0.0 cannot bundle Node.js built-ins with `ssr.noExternal: true` unless they are listed in
   `build.rollupOptions.external`.
+
+<h2 id="cloudflare-workers">Cloudflare Workers</h2>
+
+Import `dd-trace/cloudflare` before any other module of the Worker, and wrap its default export:
+
+```javascript
+import { withDatadog } from 'dd-trace/cloudflare'
+import { Hono } from 'hono'
+
+const app = new Hono()
+
+export default withDatadog(app)
+```
+
+The first request starts the tracer. Configure it with the `DD_*` variables of the Worker, or pass the options of
+[tracer.init()](./interfaces/Tracer.html#init) as the second argument. Traces go straight to the OTLP intake of
+`DD_SITE`, authenticated with the `DD_API_KEY` secret, unless an OTLP endpoint is configured.
+
+Libraries can only be instrumented while bundling. Add `datadogVite()` from `dd-trace/vite.js` next to the plugin of
+`@cloudflare/vite-plugin`, or set a [custom build](https://developers.cloudflare.com/workers/wrangler/custom-builds/)
+in the Wrangler configuration that runs esbuild with the Datadog plugin:
+
+```javascript
+// build.mjs
+import datadog from 'dd-trace/esbuild.js'
+import { build } from 'esbuild'
+
+await build({
+  bundle: true,
+  conditions: ['workerd', 'worker', 'browser'],
+  define: { 'process.env.NODE_ENV': '"production"' },
+  entryPoints: ['src/index.js'],
+  format: 'esm',
+  outfile: 'dist/index.js',
+  plugins: [datadog],
+})
+```
+
+<h3 id="cloudflare-workers-limitations">Limitations</h3>
+
+* The Worker needs a compatibility date of 2026-03-17 or later. Before 2026-08-04, it also needs the `nodejs_compat`
+  compatibility flag.
+* Only `fetch` handlers are traced, including those of `httpServerHandler()`. Queue, scheduled and `WorkerEntrypoint`
+  handlers and Durable Objects are not.
+* Requests that are cancelled because their client disconnects are only traced with the `enable_request_signal`
+  compatibility flag, which is on by default since 2026-11-17.
+* Only tracing is supported, not logs, metrics, profiling, App and API Protection or LLM Observability.
+* The development server (`vite dev`) only traces requests, `fetch` calls and custom spans.
+* Vite 6 and 7 rename classes with the same name as another one in the bundle, and some integrations depend on those
+  names. For example, `mysql2` queries are not traced when `pg` is bundled too. Set `esbuild: { keepNames: true }` in
+  the Vite configuration to keep them.
 
 <h2 id="manual-instrumentation">Manual Instrumentation</h2>
 

@@ -4,6 +4,13 @@ const fs = require('node:fs')
 const { createRequire } = require('node:module')
 const path = require('node:path')
 
+const {
+  DIAGNOSTICS_CHANNEL_PATTERN,
+  MODULE_URL,
+  REPLACED_MODULE_PATTERN,
+  isWorkersBuild,
+  replaceModule,
+} = require('../datadog-instrumentations/src/helpers/bundler-cloudflare-workers')
 const { createEsmResolver, createEsmWrapper } = require('../datadog-instrumentations/src/helpers/bundler-esm-exports')
 const {
   classify,
@@ -24,6 +31,7 @@ const LOAD_ID_PATTERN = /^\0dd-trace-vite:/
 const RESOLVE_ID_PATTERN = new RegExp(String.raw`^(?:[./#]|[A-Za-z]:[/\\])|${packagePathPattern.source}`)
 const NODE_MODULES = '/node_modules/'
 const TRACER_DIRECTORY = `${fs.realpathSync(path.join(__dirname, '..', '..')).replaceAll('\\', '/')}/`
+const DC_MODULE = require.resolve('dc-polyfill').replaceAll('\\', '/')
 // Optional dependencies of the tracer, required lazily. They must stay out of the bundle: some are native addons and
 // any of them may be missing at runtime.
 const OPTIONAL_DEPENDENCY_PATTERN =
@@ -40,6 +48,7 @@ const ESM_COMMONJS_BINDINGS = 'import { createRequire as $dd_createRequire } fro
   'const require = $dd_createRequire(import.meta.url);\n' +
   'const __filename = $dd_fileURLToPath(import.meta.url);\n' +
   'const __dirname = $dd_dirname(__filename);\n'
+const WORKERS_COMMONJS_BINDINGS = ESM_COMMONJS_BINDINGS.replaceAll('import.meta.url', MODULE_URL)
 const ESM_FORMATS = new Set(['es', 'esm', 'module'])
 const mergedFunctions = new WeakSet()
 
@@ -64,9 +73,10 @@ const mergedFunctions = new WeakSet()
  *   environments: Record<string, { build: BuildOptions, consumer: string } | undefined>,
  *   esbuild: false | { keepNames?: boolean },
  * }} ResolvedConfig
- * @typedef {{ meta?: { rolldownVersion?: string } } | undefined} HookContext
+ * @typedef {{ environment?: Environment, meta?: { rolldownVersion?: string } } | undefined} HookContext
  * @typedef {{ warn: (message: string) => void }} TransformContext
- * @typedef {{ name: string, config: { build: BuildOptions, consumer: string } }} Environment
+ * @typedef {{ build: BuildOptions, consumer: string, resolve?: { conditions?: string[] } }} EnvironmentConfig
+ * @typedef {{ name: string, config: EnvironmentConfig }} Environment
  * @typedef {{ external?: boolean | string, id: string }} ResolvedId
  * @typedef {{ isEntry?: boolean, skipSelf?: boolean }} ResolveOptions
  * @typedef {{
@@ -103,7 +113,7 @@ function datadogVite () {
     return interception
   }
 
-  return {
+  const plugin = {
     name: PLUGIN_NAME,
     apply: 'build',
     enforce: 'pre',
@@ -138,7 +148,8 @@ function datadogVite () {
      */
     outputOptions (output) {
       if (isRolldown(this) || !ESM_FORMATS.has(output.format ?? 'es')) return
-      return { ...output, intro: prependAddon(ESM_COMMONJS_BINDINGS, output.intro) }
+      const bindings = isWorkersEnvironment(this?.environment) ? WORKERS_COMMONJS_BINDINGS : ESM_COMMONJS_BINDINGS
+      return { ...output, intro: prependAddon(bindings, output.intro) }
     },
 
     /**
@@ -146,7 +157,10 @@ function datadogVite () {
      */
     applyToEnvironment (environment) {
       const { build, consumer } = environment.config
-      return isNodeBuild(consumer, build)
+      if (!isNodeBuild(consumer, build)) return false
+      if (!isWorkersEnvironment(environment)) return true
+      // Vite warns about returned plugins with a `configResolved` hook, which has already run here.
+      return [{ ...plugin, configResolved: undefined }, workersPlugin]
     },
 
     resolveId: {
@@ -208,6 +222,41 @@ function datadogVite () {
       return gitIntro
     },
   }
+  return plugin
+}
+
+// Added to environments that build for Cloudflare Workers.
+const workersPlugin = {
+  name: `${PLUGIN_NAME}:cloudflare-workers`,
+
+  resolveId: {
+    // Goes before the plugins that keep the modules of the runtime out of the bundle.
+    order: 'pre',
+    filter: { id: DIAGNOSTICS_CHANNEL_PATTERN },
+    /**
+     * @this {ResolveContext}
+     * @param {string} source
+     * @param {string} [importer]
+     * @param {ResolveOptions} [options]
+     */
+    handler (source, importer, options) {
+      if (importer && DIAGNOSTICS_CHANNEL_PATTERN.test(source) && isInstrumentable(importer)) {
+        // The other plugins have to resolve it too: Rollup leaves the exports of CommonJS modules to one of them.
+        return this.resolve(DC_MODULE, importer, { ...options, skipSelf: true })
+      }
+    },
+  },
+
+  transform: {
+    filter: { id: REPLACED_MODULE_PATTERN },
+    /**
+     * @param {string} code
+     * @param {string} id
+     */
+    handler (code, id) {
+      if (REPLACED_MODULE_PATTERN.test(id)) return { code: replaceModule(id, code), map: null }
+    },
+  },
 }
 
 /**
@@ -353,6 +402,13 @@ function isBareSpecifier (source) {
  */
 function isRolldown (context) {
   return Boolean(context?.meta?.rolldownVersion)
+}
+
+/**
+ * @param {Environment | undefined} environment
+ */
+function isWorkersEnvironment (environment) {
+  return isWorkersBuild(environment?.config.resolve?.conditions)
 }
 
 /**

@@ -2,6 +2,9 @@
 
 const { builtinModules } = require('node:module')
 
+// Where the ESM wrappers of bundler plugins leave the version of their package, by the URL of its directory.
+const BUNDLED_VERSIONS = Symbol.for('dd-trace.bundled-versions')
+
 /**
  * @param {string} moduleName
  */
@@ -41,6 +44,7 @@ function isRelativeRequire (moduleName) {
 }
 
 module.exports = {
+  BUNDLED_VERSIONS,
   isBuiltinModuleName,
   isNodeBuiltinModuleName,
   isRelativeRequire,

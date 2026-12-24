@@ -1,5 +1,6 @@
 'use strict'
 
+const { IS_CLOUDFLARE_WORKERS } = require('../../datadog-core/src/cloudflare-workers')
 const { DogStatsDClient } = require('../../dd-trace/src/dogstatsd')
 const NoopDogStatsDClient = require('../../dd-trace/src/noop/dogstatsd')
 const { ExternalLogger, NoopExternalLogger } = require('../../dd-trace/src/external-logger/src')
@@ -11,6 +12,12 @@ let logger = null
 let interval = null
 
 module.exports.init = function (tracerConfig) {
+  if (IS_CLOUDFLARE_WORKERS) {
+    // Workers only send traces. The timers of these clients wouldn't work there either: they end with the request that
+    // started them, and can't start while a module loads, which is when code that is imported on demand gets here.
+    return { metrics: new NoopDogStatsDClient(), logger: new NoopExternalLogger() }
+  }
+
   const tags = tracerConfig?.resource.DD_TAGS
   metrics = tracerConfig && tracerConfig.dogstatsd
     ? new DogStatsDClient({
