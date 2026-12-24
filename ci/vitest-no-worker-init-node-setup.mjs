@@ -56,9 +56,6 @@ if (worker && (isNoWorkerInitActive || isVmWorker)) {
  * @param {(value: object | string | undefined) => object | string} parseProvidedContextValue
  */
 function collectVmCoverage (vitest, parseProvidedContextValue) {
-  // A suite that fails to load never reaches the hook that closes its session, so the next suite in the worker does.
-  disconnect(process[COVERAGE_SESSION])
-
   let isCodeCoverageEnabled = false
   let repositoryRoot
   try {
@@ -74,14 +71,21 @@ function collectVmCoverage (vitest, parseProvidedContextValue) {
   // resets Vitest's counters, so only read them.
   const coverageOptions = worker.config?.coverage
   const usesVitestV8Coverage = coverageOptions?.enabled === true && coverageOptions.provider === 'v8'
-  let session
+  // Starting precise coverage walks the whole heap, so every suite in the worker shares one session.
+  let session = process[COVERAGE_SESSION]
   try {
-    session = new inspector.Session()
-    session.connect()
-    process[COVERAGE_SESSION] = session
-    if (!usesVitestV8Coverage) {
-      session.post('Profiler.enable')
-      session.post('Profiler.startPreciseCoverage', { callCount: false, detailed: false })
+    if (!session) {
+      session = new inspector.Session()
+      session.connect()
+      if (!usesVitestV8Coverage) {
+        session.post('Profiler.enable')
+        // Without call counts, V8 reports each function once per session and later suites would miss shared files.
+        session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: false })
+      }
+      process[COVERAGE_SESSION] = session
+    } else if (!usesVitestV8Coverage) {
+      // Reading resets the counters, which drops what ran since the previous suite, even if that one failed to load.
+      session.post('Profiler.takePreciseCoverage')
     }
   } catch {
     disconnect(session)
@@ -108,8 +112,6 @@ function collectVmCoverage (vitest, parseProvidedContextValue) {
         }
       } catch {
         // Incomplete coverage would let TIA skip suites it must run, so report none.
-      } finally {
-        disconnect(session)
       }
     }
   })

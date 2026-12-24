@@ -1192,7 +1192,7 @@ versions.forEach((version) => {
           })
         }
 
-        vmPoolIt(`closes the inspector session of a suite that fails to load in ${vmPool}`, async () => {
+        vmPoolIt(`does not report files of a suite that fails to load in the next suite in ${vmPool}`, async () => {
           const suitePrefix = 'ci-visibility/vitest-tests/tia-collection-failure-'
 
           await runTiaTests((payloads) => {
@@ -1203,7 +1203,6 @@ versions.forEach((version) => {
             ]))
 
             assert.strictEqual(statuses.get(`${suitePrefix}first.mjs`), 'fail', testOutput)
-            // This suite checks that the session of the previous one was closed.
             assert.strictEqual(statuses.get(`${suitePrefix}second.mjs`), 'pass', testOutput)
             assert.strictEqual(coverageBySuite.has(`${suitePrefix}first.mjs`), false)
             assert.deepStrictEqual(coverageBySuite.get(`${suitePrefix}second.mjs`), [`${suitePrefix}second.mjs`])
