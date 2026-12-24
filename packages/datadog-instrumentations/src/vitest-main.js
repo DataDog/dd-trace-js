@@ -1,5 +1,6 @@
 'use strict'
 
+const fs = require('node:fs')
 const path = require('node:path')
 const { fileURLToPath } = require('node:url')
 const { MessagePort } = require('node:worker_threads')
@@ -446,7 +447,7 @@ function applySuiteSkipping (ctx, testSpecifications, frameworkVersion) {
 
     const { testSuite, testSuiteAbsolutePath } = testSpecificationSuite
     const shouldSkip = !typecheckTestSuites.has(testSuite) && skippableSuiteSet.has(testSuite) &&
-      !isVmTestSpecificationWithoutCoverage(testSpecification, defaultPool)
+      !isVmTestSpecificationWithoutCoverage(testSpecification, defaultPool, testSuiteAbsolutePath)
     const isUnskippable = isMarkedAsUnskippable({ path: testSuiteAbsolutePath })
 
     if (isUnskippable) {
@@ -1531,18 +1532,41 @@ function isVmTestSpecification (testSpecification, defaultPool) {
   return noWorkerInit.isVmPool(getTestSpecificationPool(testSpecification) || defaultPool)
 }
 
+const BUILTIN_VITEST_ENVIRONMENTS = new Set(['node', 'jsdom', 'happy-dom', 'edge-runtime'])
+
+/**
+ * Reads a per-file `@vitest-environment` override pragma from a test file, if present.
+ *
+ * @param {string|undefined} filePath
+ */
+function getTestFileEnvironmentOverride (filePath) {
+  if (typeof filePath !== 'string') return
+
+  try {
+    const content = fs.readFileSync(filePath, 'utf8')
+    const match = content.match(/@vitest-environment\s+(\S+)/)
+    return match ? match[1] : undefined
+  } catch {}
+}
+
 /**
  * Returns whether a VM pool specification cannot report complete coverage, so TIA must not skip it.
  *
- * Setup files evaluated in parallel can run before the VM worker starts collecting coverage. Coverage reported with
- * another configuration can still make the suite skippable.
+ * Setup files evaluated in parallel or custom VM environments can execute repository code before the VM worker starts
+ * collecting coverage. Coverage reported with another configuration can still make the suite skippable.
  *
  * @param {object} testSpecification
  * @param {string|undefined} defaultPool
+ * @param {string|undefined} testSuiteAbsolutePath
  */
-function isVmTestSpecificationWithoutCoverage (testSpecification, defaultPool) {
-  return safeConfig(getTestSpecificationProject(testSpecification))?.sequence?.setupFiles === 'parallel' &&
-    isVmTestSpecification(testSpecification, defaultPool)
+function isVmTestSpecificationWithoutCoverage (testSpecification, defaultPool, testSuiteAbsolutePath) {
+  if (!isVmTestSpecification(testSpecification, defaultPool)) return false
+
+  const config = safeConfig(getTestSpecificationProject(testSpecification))
+  if (config?.sequence?.setupFiles === 'parallel') return true
+
+  const environment = getTestFileEnvironmentOverride(testSuiteAbsolutePath) || config?.environment || 'node'
+  return !BUILTIN_VITEST_ENVIRONMENTS.has(environment)
 }
 
 /**

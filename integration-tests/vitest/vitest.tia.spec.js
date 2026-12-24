@@ -1192,6 +1192,64 @@ versions.forEach((version) => {
           })
         }
 
+        if (vmPool === 'vmThreads') {
+          vmPoolIt(`preserves NODE_V8_COVERAGE when collecting coverage in ${vmPool}`, async () => {
+            const coverageDir = fs.mkdtempSync(path.join(cwd, 'node-v8-coverage-'))
+
+            try {
+              await runTiaTests((payloads) => {
+                const { coverageBySuite } = getTiaPayloads(payloads)
+
+                assert.deepStrictEqual(
+                  coverageBySuite.get(firstSuite),
+                  [firstSuite, 'ci-visibility/vitest-tests/sum.mjs'].sort(),
+                  testOutput
+                )
+              }, {
+                env: { NODE_V8_COVERAGE: coverageDir, POOL_CONFIG: vmPool, TEST_DIR: firstSuite },
+              })
+
+              assert.strictEqual(childProcess.exitCode, 0, testOutput)
+
+              const coverageFiles = fs.readdirSync(coverageDir).filter(file => file.endsWith('.json'))
+              assert.ok(coverageFiles.length > 0, `Expected NODE_V8_COVERAGE files in ${coverageDir}`)
+
+              const hasSumCoverage = coverageFiles.some((file) => {
+                const report = JSON.parse(fs.readFileSync(path.join(coverageDir, file), 'utf8'))
+                return report.result?.some(entry =>
+                  entry.url?.endsWith('/ci-visibility/vitest-tests/sum.mjs') &&
+                  entry.functions?.some(fn => fn.ranges?.some(range => range.count > 0))
+                )
+              })
+              assert.strictEqual(hasSumCoverage, true, 'Expected NODE_V8_COVERAGE to preserve sum.mjs coverage')
+            } finally {
+              fs.rmSync(coverageDir, { force: true, recursive: true })
+            }
+          })
+        }
+
+        vmPoolIt(`does not skip suites with a custom VM environment in ${vmPool}`, async () => {
+          const customEnvSuite = 'ci-visibility/vitest-tests/tia-custom-vm-env.test.mjs'
+          receiver.setSuitesToSkip([{
+            type: 'suite',
+            attributes: { suite: customEnvSuite },
+          }])
+
+          await runTiaTests((payloads) => {
+            const { events, testSuiteEvents } = getTiaPayloads(payloads)
+            const suite = testSuiteEvents.find(({ content }) => content.meta[TEST_SUITE] === customEnvSuite).content
+            const testSession = events.find(event => event.type === 'test_session_end').content
+
+            assert.strictEqual(suite.meta[TEST_STATUS], 'pass', testOutput)
+            assert.strictEqual(suite.meta[TEST_SKIPPED_BY_ITR], undefined)
+            assert.strictEqual(testSession.metrics[TEST_ITR_SKIPPING_COUNT], 0)
+          }, {
+            env: { POOL_CONFIG: vmPool, TEST_DIR: customEnvSuite },
+          })
+
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
+        })
+
         vmPoolIt(`does not report files of a suite that fails to load in the next suite in ${vmPool}`, async () => {
           const suitePrefix = 'ci-visibility/vitest-tests/tia-collection-failure-'
 

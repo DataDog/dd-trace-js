@@ -8,10 +8,11 @@ import { captureDeclarations } from './vitest-no-worker-init-annotations.mjs'
 
 // Every test file has its own VM context, but they share the worker's process object.
 const COVERAGE_SESSION = Symbol.for('dd-trace.vitest.coverage-session')
+const BUILTIN_VITEST_ENVIRONMENTS = new Set(['node', 'jsdom', 'happy-dom', 'edge-runtime'])
 const worker = globalThis.__vitest_worker__
 // This setup file runs without dd-trace, so config/helper.js is unavailable.
 // eslint-disable-next-line eslint-rules/eslint-process-env
-const { DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE, VITEST_VM_POOL } = process.env
+const { DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE, NODE_V8_COVERAGE, VITEST_VM_POOL } = process.env
 const isNoWorkerInitActive =
   DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE === '1' ||
   DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE === 'true'
@@ -62,28 +63,31 @@ function collectVmCoverage (vitest, parseProvidedContextValue) {
     isCodeCoverageEnabled = vitest.inject('_ddIsCodeCoverageEnabled') === true
     repositoryRoot = parseProvidedContextValue(vitest.inject('_ddRepositoryRoot'))
   } catch {}
-  // Setup files evaluated in parallel can run before coverage starts, and their dependencies would be missing.
-  // The main process does not skip these suites either.
+  // Setup files evaluated in parallel or custom VM environments can execute repository code before coverage starts,
+  // and their dependencies would be missing. The main process does not skip these suites either.
+  const environmentName = worker.environment?.name || worker.config?.environment
   if (!isCodeCoverageEnabled || typeof repositoryRoot !== 'string' ||
-    worker.config?.sequence?.setupFiles === 'parallel') return
+    worker.config?.sequence?.setupFiles === 'parallel' ||
+    (typeof environmentName === 'string' && !BUILTIN_VITEST_ENVIRONMENTS.has(environmentName))) return
 
-  // Vitest's V8 provider owns precise coverage: enabling the profiler in a second session and disconnecting it
-  // resets Vitest's counters, so only read them.
+  // Node (NODE_V8_COVERAGE) and Vitest's V8 provider can already own precise coverage. Read it without resetting
+  // their counters.
   const coverageOptions = worker.config?.coverage
-  const usesVitestV8Coverage = coverageOptions?.enabled === true && coverageOptions.provider === 'v8'
+  const usesExternalV8Coverage = Boolean(NODE_V8_COVERAGE) ||
+    (coverageOptions?.enabled === true && coverageOptions.provider === 'v8')
   // Starting precise coverage walks the whole heap, so every suite in the worker shares one session.
   let session = process[COVERAGE_SESSION]
   try {
     if (!session) {
       session = new inspector.Session()
       session.connect()
-      if (!usesVitestV8Coverage) {
+      if (!usesExternalV8Coverage) {
         session.post('Profiler.enable')
         // Without call counts, V8 reports each function once per session and later suites would miss shared files.
         session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: false })
       }
       process[COVERAGE_SESSION] = session
-    } else if (!usesVitestV8Coverage) {
+    } else if (!usesExternalV8Coverage) {
       // Reading resets the counters, which drops what ran since the previous suite, even if that one failed to load.
       session.post('Profiler.takePreciseCoverage')
     }
@@ -101,7 +105,7 @@ function collectVmCoverage (vitest, parseProvidedContextValue) {
       try {
         const coverage = await new Promise((resolve, reject) => {
           session.post(
-            usesVitestV8Coverage ? 'Profiler.getBestEffortCoverage' : 'Profiler.takePreciseCoverage',
+            usesExternalV8Coverage ? 'Profiler.getBestEffortCoverage' : 'Profiler.takePreciseCoverage',
             (error, result) => error ? reject(error) : resolve(result)
           )
         })
