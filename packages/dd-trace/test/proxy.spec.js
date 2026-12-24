@@ -1816,7 +1816,6 @@ describe('TracerProxy', () => {
 
   describe('MicroVM identity reset', () => {
     let channelMock
-    let upgradeChannelMock
     let diagnosticsChannelMock
     let microProxy
     let storeConfig
@@ -1825,6 +1824,10 @@ describe('TracerProxy', () => {
     let id
     let randomFillSync
     let libdatadogExtras
+    let httpEmit
+    let httpsEmit
+    let httpServerProto
+    let httpsServerProto
 
     beforeEach(() => {
       uuidStub = sinon.stub().returns('00000000-0000-4000-8000-000000000000')
@@ -1836,11 +1839,10 @@ describe('TracerProxy', () => {
         unsubscribe: sinon.stub(),
         publish: sinon.stub(),
       }
-      upgradeChannelMock = {
-        subscribe: sinon.stub(),
-        unsubscribe: sinon.stub(),
-        publish: sinon.stub(),
-      }
+      httpEmit = sinon.stub().returns('http-emit-result')
+      httpsEmit = sinon.stub().returns('https-emit-result')
+      httpServerProto = { emit: httpEmit }
+      httpsServerProto = { emit: httpsEmit }
 
       const microVmChannelNames = new Set([
         'http.server.request.start',
@@ -1851,7 +1853,6 @@ describe('TracerProxy', () => {
 
       diagnosticsChannelMock = {
         channel: sinon.stub().callsFake((name) => {
-          if (name === 'datadog:http:server:upgrade:start') return upgradeChannelMock
           if (microVmChannelNames.has(name)) return channelMock
           if (!otherChannelMocks.has(name)) {
             otherChannelMocks.set(name, { subscribe: sinon.stub(), unsubscribe: sinon.stub(), publish: sinon.stub() })
@@ -1895,6 +1896,8 @@ describe('TracerProxy', () => {
         './flare': flare,
         './openfeature': openfeature,
         './openfeature/flagging_provider': OpenFeatureProvider,
+        http: { Server: { prototype: httpServerProto } },
+        https: { Server: { prototype: httpsServerProto } },
         'dc-polyfill': diagnosticsChannelMock,
         '../../../vendor/dist/crypto-randomuuid': uuidStub,
       }))()
@@ -2131,10 +2134,10 @@ describe('TracerProxy', () => {
         agentCoreProxy.init()
 
         sinon.assert.calledWith(diagnosticsChannelMock.channel, 'http.server.request.start')
-        sinon.assert.calledWith(diagnosticsChannelMock.channel, 'datadog:http:server:upgrade:start')
+        sinon.assert.neverCalledWith(diagnosticsChannelMock.channel, 'datadog:http:server:upgrade:start')
         sinon.assert.calledOnce(channelMock.subscribe)
-        sinon.assert.calledOnce(upgradeChannelMock.subscribe)
-        assert.strictEqual(channelMock.subscribe.firstCall.args[0], upgradeChannelMock.subscribe.firstCall.args[0])
+        assert.notStrictEqual(httpServerProto.emit, httpEmit)
+        assert.notStrictEqual(httpsServerProto.emit, httpsEmit)
       })
 
       it('should not register a hook when AgentCore is not detected', () => {
@@ -2146,17 +2149,20 @@ describe('TracerProxy', () => {
         otherProxy.init()
 
         sinon.assert.notCalled(channelMock.subscribe)
+        assert.strictEqual(httpServerProto.emit, httpEmit)
+        assert.strictEqual(httpsServerProto.emit, httpsEmit)
       })
 
-      it('should ignore /ping health checks before the first non-ping request', () => {
+      it('should ignore /ping health checks before the first non-ping request or upgrade', () => {
         agentCoreProxy.init()
 
         const subscriber = channelMock.subscribe.firstCall.args[0]
         subscriber({ request: { method: 'GET', url: '/ping' } })
+        httpServerProto.emit('upgrade', { method: 'GET', url: '/ping' }, {}, Buffer.alloc(0))
 
         sinon.assert.notCalled(channelMock.publish)
         sinon.assert.notCalled(channelMock.unsubscribe)
-        sinon.assert.notCalled(upgradeChannelMock.unsubscribe)
+        sinon.assert.calledOnce(httpEmit)
         sinon.assert.notCalled(uuidStub)
         sinon.assert.notCalled(storeConfig)
       })
@@ -2175,7 +2181,8 @@ describe('TracerProxy', () => {
           subscriber({ request: { method, url } })
 
           sinon.assert.calledOnceWithExactly(channelMock.unsubscribe, subscriber)
-          sinon.assert.calledOnceWithExactly(upgradeChannelMock.unsubscribe, subscriber)
+          assert.strictEqual(httpServerProto.emit, httpEmit)
+          assert.strictEqual(httpsServerProto.emit, httpsEmit)
           sinon.assert.calledTwice(channelMock.publish)
           sinon.assert.alwaysCalledWithExactly(channelMock.publish, config)
           sinon.assert.callCount(uuidStub, 128)
@@ -2184,28 +2191,64 @@ describe('TracerProxy', () => {
         })
       }
 
-      it('should reset identity on the first non-ping WebSocket upgrade', () => {
-        const before = id().toString()
+      for (const name of ['HTTP', 'HTTPS']) {
+        it(`should reset identity before the first non-ping ${name} WebSocket upgrade`, () => {
+          const proto = name === 'HTTP' ? httpServerProto : httpsServerProto
+          const originalEmit = name === 'HTTP' ? httpEmit : httpsEmit
+          const result = name === 'HTTP' ? 'http-emit-result' : 'https-emit-result'
+          const before = id().toString()
+          agentCoreProxy.init()
+
+          const wrappedEmit = proto.emit
+          const subscriber = channelMock.subscribe.firstCall.args[0]
+          const server = { name }
+          const pingRequest = { method: 'GET', url: '/ping' }
+          const request = { method: 'GET', url: '/ws' }
+          const socket = {}
+          const head = Buffer.alloc(0)
+
+          const pingResult = wrappedEmit.call(server, 'upgrade', pingRequest, socket, head)
+
+          assert.strictEqual(pingResult, result)
+          sinon.assert.calledOnceWithExactly(originalEmit, 'upgrade', pingRequest, socket, head)
+          assert.strictEqual(proto.emit, wrappedEmit)
+          sinon.assert.notCalled(channelMock.publish)
+
+          originalEmit.resetHistory()
+          originalEmit.callsFake(() => {
+            assert.notStrictEqual(id().toString(), before)
+            return result
+          })
+          channelMock.publish.callsFake(() => {
+            assert.notStrictEqual(id().toString(), before)
+          })
+
+          const emitResult = wrappedEmit.call(server, 'upgrade', request, socket, head)
+
+          assert.strictEqual(emitResult, result)
+          sinon.assert.calledOnceWithExactly(originalEmit, 'upgrade', request, socket, head)
+          sinon.assert.calledOn(originalEmit, server)
+          sinon.assert.calledOnceWithExactly(channelMock.unsubscribe, subscriber)
+          assert.strictEqual(proto.emit, originalEmit)
+          sinon.assert.calledTwice(channelMock.publish)
+          sinon.assert.alwaysCalledWithExactly(channelMock.publish, config)
+          sinon.assert.callCount(uuidStub, 128)
+          sinon.assert.calledTwice(randomFillSync)
+          sinon.assert.calledOnceWithExactly(storeConfig, config)
+        })
+      }
+
+      it('should not reset a second time when an upgrade arrives after the hook ran', () => {
         agentCoreProxy.init()
 
-        const subscriber = upgradeChannelMock.subscribe.firstCall.args[0]
-        subscriber({ request: { method: 'GET', url: '/ping' } })
+        const wrappedEmit = httpServerProto.emit
+        const subscriber = channelMock.subscribe.firstCall.args[0]
 
-        sinon.assert.notCalled(channelMock.publish)
-        sinon.assert.notCalled(channelMock.unsubscribe)
-        sinon.assert.notCalled(upgradeChannelMock.unsubscribe)
+        subscriber({ request: { method: 'POST', url: '/invocations' } })
+        wrappedEmit.call({}, 'upgrade', { method: 'GET', url: '/ws' }, {}, Buffer.alloc(0))
 
-        channelMock.publish.callsFake(() => {
-          assert.notStrictEqual(id().toString(), before)
-        })
-        subscriber({ request: { method: 'GET', url: '/ws' } })
-
-        sinon.assert.calledOnceWithExactly(channelMock.unsubscribe, subscriber)
-        sinon.assert.calledOnceWithExactly(upgradeChannelMock.unsubscribe, subscriber)
         sinon.assert.calledTwice(channelMock.publish)
-        sinon.assert.alwaysCalledWithExactly(channelMock.publish, config)
         sinon.assert.callCount(uuidStub, 128)
-        sinon.assert.calledTwice(randomFillSync)
         sinon.assert.calledOnceWithExactly(storeConfig, config)
       })
     })
@@ -2343,67 +2386,73 @@ describe('TracerProxy', () => {
   })
 
   describe('AgentCore identity refresh over WebSocket upgrade (real modules)', () => {
-    it('refreshes identity before the upgrade listener handles a real handshake', () => {
-      const repoRoot = path.resolve(__dirname, '../../..')
-      const script = `
-        const dc = require('dc-polyfill')
-        const events = []
-        dc.channel('datadog:identity:update').subscribe(() => events.push('update'))
-        dc.channel('datadog:identity:refresh').subscribe(() => events.push('refresh'))
+    for (const [scenario, env] of [
+      ['with HTTP instrumentation enabled', {}],
+      ['with HTTP instrumentation disabled', { DD_TRACE_DISABLED_INSTRUMENTATIONS: 'http' }],
+    ]) {
+      it(`refreshes identity before the upgrade listener handles a real handshake (${scenario})`, () => {
+        const repoRoot = path.resolve(__dirname, '../../..')
+        const script = `
+          const dc = require('dc-polyfill')
+          const events = []
+          dc.channel('datadog:identity:update').subscribe(() => events.push('update'))
+          dc.channel('datadog:identity:refresh').subscribe(() => events.push('refresh'))
 
-        const tracer = require(${JSON.stringify(repoRoot)})
-        tracer.init({ service: 'test' })
+          const tracer = require(${JSON.stringify(repoRoot)})
+          tracer.init({ service: 'test' })
 
-        const http = require('node:http')
-        const net = require('node:net')
-        let upgradeEvents
+          const http = require('node:http')
+          const net = require('node:net')
+          let upgradeEvents
 
-        const server = http.createServer((req, res) => res.end('ok'))
-        server.on('upgrade', (req, socket) => {
-          upgradeEvents = events.slice()
-          socket.end('HTTP/1.1 101 Switching Protocols\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n\\r\\n')
-        })
-        server.listen(0, '127.0.0.1', () => {
-          const { port } = server.address()
-          http.get({ host: '127.0.0.1', port, path: '/ping' }, (res) => {
-            res.resume()
-            res.on('end', () => {
-              const afterPing = events.slice()
-              const socket = net.connect(port, '127.0.0.1', () => {
-                socket.write(
-                  'GET /ws HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n' +
-                  'Sec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\n\\r\\n'
-                )
-              })
-              socket.resume()
-              socket.on('close', () => {
-                process.stdout.write(JSON.stringify({ afterPing, upgradeEvents }), () => process.exit(0))
+          const server = http.createServer((req, res) => res.end('ok'))
+          server.on('upgrade', (req, socket) => {
+            upgradeEvents = events.slice()
+            socket.end('HTTP/1.1 101 Switching Protocols\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n\\r\\n')
+          })
+          server.listen(0, '127.0.0.1', () => {
+            const { port } = server.address()
+            http.get({ host: '127.0.0.1', port, path: '/ping' }, (res) => {
+              res.resume()
+              res.on('end', () => {
+                const afterPing = events.slice()
+                const socket = net.connect(port, '127.0.0.1', () => {
+                  socket.write(
+                    'GET /ws HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n' +
+                    'Sec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\n\\r\\n'
+                  )
+                })
+                socket.resume()
+                socket.on('close', () => {
+                  process.stdout.write(JSON.stringify({ afterPing, upgradeEvents }), () => process.exit(0))
+                })
               })
             })
           })
+        `
+        const inherited = Object.fromEntries(Object.entries(process.env)
+          .filter(([name]) => !/^(DD_|_DD_|OTEL_)/.test(name)))
+        delete inherited.AWS_LAMBDA_MICROVM_IMAGE_ARN
+        const result = spawnSync(process.execPath, ['--eval', script], {
+          encoding: 'utf8',
+          timeout: 15_000,
+          env: {
+            ...inherited,
+            AGENTCORE_RUNTIME_URL: 'http://127.0.0.1:8080',
+            DD_TRACE_STARTUP_LOGS: 'false',
+            DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
+            DD_REMOTE_CONFIGURATION_ENABLED: 'false',
+            ...env,
+          },
         })
-      `
-      const inherited = Object.fromEntries(Object.entries(process.env)
-        .filter(([name]) => !/^(DD_|_DD_|OTEL_)/.test(name)))
-      delete inherited.AWS_LAMBDA_MICROVM_IMAGE_ARN
-      const result = spawnSync(process.execPath, ['--eval', script], {
-        encoding: 'utf8',
-        timeout: 15_000,
-        env: {
-          ...inherited,
-          AGENTCORE_RUNTIME_URL: 'http://127.0.0.1:8080',
-          DD_TRACE_STARTUP_LOGS: 'false',
-          DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
-          DD_REMOTE_CONFIGURATION_ENABLED: 'false',
-        },
-      })
 
-      assert.strictEqual(result.status, 0, result.stderr)
-      assert.deepStrictEqual(JSON.parse(result.stdout), {
-        afterPing: [],
-        upgradeEvents: ['update', 'refresh'],
+        assert.strictEqual(result.status, 0, result.stderr)
+        assert.deepStrictEqual(JSON.parse(result.stdout), {
+          afterPing: [],
+          upgradeEvents: ['update', 'refresh'],
+        })
       })
-    })
+    }
   })
 })
 

@@ -1,6 +1,7 @@
 'use strict'
 
 const { channel } = require('dc-polyfill')
+const shimmer = require('../../datadog-shimmer')
 const uuid = require('../../../vendor/dist/crypto-randomuuid')
 const NoopProxy = require('./noop/proxy')
 const DatadogTracer = require('./tracer')
@@ -353,16 +354,48 @@ class Tracer extends NoopProxy {
    * after startup. The first request after the restore that is not the /ping
    * health check starts an invocation, so trigger the one-time identity reset
    * before it is handled. WebSocket invocations arrive as an HTTP upgrade,
-   * which does not publish `http.server.request.start`.
+   * which does not publish `http.server.request.start`, so watch upgrades
+   * directly on the HTTP(S) server prototype rather than depending on the
+   * optional HTTP instrumentation.
    *
    * @param {import('./config/config-base')} config
    */
   #registerAgentCoreRequestHook (config) {
     this.#registerIdentityResetHook(config, {
-      channels: [
-        'http.server.request.start',
-        'datadog:http:server:upgrade:start',
-      ],
+      channels: ['http.server.request.start'],
+      installUpgradeHook: (onUpgrade) => {
+        const http = require('http')
+        const https = require('https')
+        const wrapped = []
+
+        for (const proto of new Set([http.Server.prototype, https.Server.prototype])) {
+          const hadOwnEmit = Object.hasOwn(proto, 'emit')
+          const originalEmit = proto.emit
+
+          shimmer.wrap(proto, 'emit', (emit) => {
+            return function emitWithUpgradeHook (...args) {
+              if (args[0] === 'upgrade') {
+                onUpgrade({ request: args[1] })
+              }
+              return Reflect.apply(emit, this, args)
+            }
+          })
+
+          wrapped.push({ proto, hadOwnEmit, originalEmit, wrappedEmit: proto.emit })
+        }
+
+        return () => {
+          for (const { proto, hadOwnEmit, originalEmit, wrappedEmit } of wrapped) {
+            if (proto.emit !== wrappedEmit) continue
+
+            if (hadOwnEmit) {
+              proto.emit = originalEmit
+            } else {
+              delete proto.emit
+            }
+          }
+        }
+      },
       isResetRequest: ({ request }) => request.url !== '/ping',
     })
   }
@@ -373,10 +406,11 @@ class Tracer extends NoopProxy {
    *
    * @param {import('./config/config-base')} config
    * @param {object} options
-   * @param {string[]} options.channels diagnostic channels carrying request events
+   * @param {string[]} [options.channels] diagnostic channels carrying request events
+   * @param {(onUpgrade: Function) => (Function|void)} [options.installUpgradeHook]
    * @param {(event: { request: { method: string, url: string } }) => boolean} options.isResetRequest
    */
-  #registerIdentityResetHook (config, { channels, isResetRequest }) {
+  #registerIdentityResetHook (config, { channels = [], installUpgradeHook, isResetRequest }) {
     // Node reseeds its CSPRNG from the kernel on clone resume only when it links the base image's
     // snapsafe libcrypto; a bundled OpenSSL keeps the snapshot's DRBG state, so the refresh below
     // cannot produce distinct IDs. Logged at registration, during the image build, where the
@@ -396,13 +430,17 @@ class Tracer extends NoopProxy {
     }
 
     const requestChannels = channels.map(name => channel(name))
+    let active = true
+    let removeUpgradeHook = null
 
     const onHttpRequest = (event) => {
-      if (!isResetRequest(event)) return
+      if (!active || !isResetRequest(event)) return
 
+      active = false
       for (const ch of requestChannels) {
         ch.unsubscribe(onHttpRequest)
       }
+      removeUpgradeHook?.()
       drainUuidPool()
       reseed()
       channel('datadog:identity:update').publish(config)
@@ -415,6 +453,7 @@ class Tracer extends NoopProxy {
       channel('datadog:identity:refresh').publish(config)
     }
 
+    removeUpgradeHook = installUpgradeHook?.(onHttpRequest)
     for (const ch of requestChannels) {
       ch.subscribe(onHttpRequest)
     }
