@@ -653,6 +653,12 @@ function compileGlobSegment (expr) {
   let i = 0
   while (i < expr.length) {
     const ch = expr[i]
+    if (ch === '\\' && i + 1 < expr.length) {
+      const next = expr[i + 1]
+      out += /[.+^$()|[\]\\*?{}]/.test(next) ? `\\${next}` : next
+      i += 2
+      continue
+    }
     if ((ch === '?' || ch === '+' || ch === '*' || ch === '@') && expr[i + 1] === '(') {
       const closeIdx = findMatchingDelimiter(expr, i + 1, '(', ')')
       if (closeIdx !== -1) {
@@ -700,8 +706,13 @@ function compileGlobSegment (expr) {
         i++
       } else {
         const inner = expr.slice(i + 1, closeIdx)
-        const alts = splitTopLevel(inner, ',').map(compileGlobSegment)
-        out += `(?:${alts.join('|')})`
+        const rawParts = splitTopLevel(inner, ',')
+        if (rawParts.length <= 1) {
+          out += String.raw`\{` + compileGlobSegment(inner) + String.raw`\}`
+        } else {
+          const alts = rawParts.map(compileGlobSegment)
+          out += `(?:${alts.join('|')})`
+        }
         i = closeIdx + 1
       }
     } else if (/[.+^$()|[\]\\]/.test(ch)) {
@@ -723,7 +734,7 @@ function compileGlobSegment (expr) {
  * @returns {RegExp}
  */
 function globPatternToRegExp (pattern) {
-  const normalized = normalizeFilePath(pattern).replace(/^\.\//, '')
+  const normalized = pattern.replace(/^\.\//, '')
   return new RegExp(`^${compileGlobSegment(normalized)}$`)
 }
 

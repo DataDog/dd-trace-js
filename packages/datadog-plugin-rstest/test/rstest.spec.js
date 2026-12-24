@@ -135,5 +135,15 @@ describe('datadog-plugin-rstest utilities', () => {
       assert.strictEqual(re.test('src/helper.js'), false)
       assert.strictEqual(re.test('src/test.txt'), false)
     })
+
+    it('treats single-value braces and escaped glob metacharacters literally', () => {
+      const singleBrace = globPatternToRegExp('*.{ts}')
+      assert.strictEqual(singleBrace.test('foo.ts'), false)
+      assert.strictEqual(singleBrace.test('foo.{ts}'), true)
+
+      const escapedBracket = globPatternToRegExp(String.raw`routes/\[id\].test.ts`)
+      assert.strictEqual(escapedBracket.test('routes/[id].test.ts'), true)
+      assert.strictEqual(escapedBracket.test('routes/i.test.ts'), false)
+    })
   })
 })

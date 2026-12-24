@@ -3,6 +3,8 @@
 
 const TEST_ANNOTATIONS_SYMBOL = Symbol.for('dd-trace:test-annotations')
 const WRAPPED_SYMBOL = Symbol.for('dd-trace:rstest-wrapped')
+const PROJECT_INDEX_SYMBOL = Symbol.for('dd-trace:rstest-project-index')
+const TEST_EACH_CONTEXT_SYMBOL = Symbol.for('rstest.test.each.context')
 const DYNAMIC_NAME_LEADING_DIGIT_RE = /^\d/
 const DYNAMIC_NAME_FOUR_DIGITS_RE = /\d{4}/
 const NODE_MODULES_RE = /(?:^|[/\\])node_modules(?:[/\\]|$)/
@@ -13,17 +15,18 @@ const RETRY_THRESHOLDS_MS = [5000, 10_000, 30_000, 300_000]
 // Capture real wall-clock and monotonic timers before any test file can install fake timers.
 const REAL_DATE_NOW = Date.now.bind(Date)
 const INIT_WALL_MS = REAL_DATE_NOW()
-const INIT_HRTIME_NS = typeof process !== 'undefined' && typeof process.hrtime?.bigint === 'function'
-  ? process.hrtime.bigint()
+const REAL_HRTIME_BIGINT = typeof process !== 'undefined' && typeof process.hrtime?.bigint === 'function'
+  ? process.hrtime.bigint.bind(process.hrtime)
   : null
+const INIT_HRTIME_NS = REAL_HRTIME_BIGINT ? REAL_HRTIME_BIGINT() : null
 const REAL_PERF_NOW = typeof performance !== 'undefined' && typeof performance.now === 'function'
   ? performance.now.bind(performance)
   : null
 const INIT_PERF_MS = REAL_PERF_NOW ? REAL_PERF_NOW() : 0
 
 function getMonotonicMs () {
-  if (INIT_HRTIME_NS !== null) {
-    return Number(process.hrtime.bigint() - INIT_HRTIME_NS) / 1e6
+  if (REAL_HRTIME_BIGINT && INIT_HRTIME_NS !== null) {
+    return Number(REAL_HRTIME_BIGINT() - INIT_HRTIME_NS) / 1e6
   }
   if (REAL_PERF_NOW) {
     return REAL_PERF_NOW() - INIT_PERF_MS
@@ -233,7 +236,13 @@ function preserveFnSignature (wrappedFn, originalFn) {
     const props = {
       toString: {
         configurable: true,
-        value: () => Function.prototype.toString.call(sourceFn),
+        value: () => {
+          try {
+            return sourceFn.toString()
+          } catch {
+            return Function.prototype.toString.call(sourceFn)
+          }
+        },
       },
       length: {
         configurable: true,
@@ -328,20 +337,38 @@ function isSkipError (err) {
   return Boolean(err && typeof err === 'object' && err.name === 'TestSkipError')
 }
 
-function getActiveTaskMeta (args) {
-  const firstArg = args[0]
+function extractTaskMetaFromContext (candidate) {
   if (
-    firstArg &&
-    (typeof firstArg === 'object' || typeof firstArg === 'function') &&
-    firstArg.task &&
-    typeof firstArg.task === 'object'
+    candidate &&
+    (typeof candidate === 'object' || typeof candidate === 'function') &&
+    candidate.task &&
+    typeof candidate.task === 'object' &&
+    candidate.task.meta &&
+    typeof candidate.task.meta === 'object'
   ) {
-    return firstArg.task.meta
+    return candidate.task.meta
   }
   return null
 }
 
-function createWrappedTestFn (originalFn, plan) {
+function getActiveTaskMeta (args, contextArgIndex = 0) {
+  if (typeof contextArgIndex === 'number' && contextArgIndex >= 0) {
+    const meta = extractTaskMetaFromContext(args[contextArgIndex])
+    if (meta) return meta
+  }
+  const firstMeta = extractTaskMetaFromContext(args[0])
+  if (firstMeta) return firstMeta
+  if (args.length > 1) {
+    return extractTaskMetaFromContext(args.at(-1))
+  }
+  return null
+}
+
+function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
+  const {
+    contextArgIndex = 0,
+    signatureSourceFn = originalFn,
+  } = wrapperOptions
   const {
     mode,
     isFails,
@@ -370,7 +397,7 @@ function createWrappedTestFn (originalFn, plan) {
     const attemptIdx = callIndex
     callIndex++
 
-    const taskMeta = getActiveTaskMeta(args)
+    const taskMeta = getActiveTaskMeta(args, contextArgIndex)
     const ensureMeta = () => {
       if (!taskMeta) return null
       taskMeta.__ddTestOptAttempts = attempts
@@ -555,30 +582,40 @@ function createWrappedTestFn (originalFn, plan) {
     if (didThrow) throw thrownError
   }
 
-  return preserveFnSignature(wrapped, originalFn)
+  return preserveFnSignature(wrapped, signatureSourceFn)
 }
 
 function getEffectiveProjectDefaults (api, config, testPath) {
   let retry = config.projectRetry ?? 0
   let repeats = config.projectRepeats ?? 0
 
-  if (Array.isArray(config.projectDefaults) && config.projectDefaults.length > 0 && testPath) {
+  const defaults = Array.isArray(config.projectDefaults) ? config.projectDefaults : []
+  let matchedProject = null
+
+  const activeProjectIndex = globalThis[PROJECT_INDEX_SYMBOL]
+  if (
+    typeof activeProjectIndex === 'number' &&
+    activeProjectIndex >= 0 &&
+    activeProjectIndex < defaults.length
+  ) {
+    matchedProject = defaults[activeProjectIndex]
+  } else if (defaults.length > 0 && testPath) {
     const normalizedPath = testPath.replaceAll('\\', '/')
-    let bestMatch = null
     let bestLen = -1
-    for (const proj of config.projectDefaults) {
+    for (const proj of defaults) {
       if (!proj?.rootPath) continue
       const rootPrefix = proj.rootPath.endsWith('/') ? proj.rootPath : `${proj.rootPath}/`
       const isUnderRoot = normalizedPath === proj.rootPath || normalizedPath.startsWith(rootPrefix)
       if (isUnderRoot && proj.rootPath.length > bestLen) {
-        bestMatch = proj
+        matchedProject = proj
         bestLen = proj.rootPath.length
       }
     }
-    if (bestMatch) {
-      if (typeof bestMatch.retry === 'number') retry = bestMatch.retry
-      if (typeof bestMatch.repeats === 'number') repeats = bestMatch.repeats
-    }
+  }
+
+  if (matchedProject) {
+    if (typeof matchedProject.retry === 'number') retry = matchedProject.retry
+    if (typeof matchedProject.repeats === 'number') repeats = matchedProject.repeats
   }
 
   try {
@@ -729,48 +766,143 @@ function createTestPlan ({ api, config, testPath, suitePath, testName, options, 
   }
 }
 
-function formatParameterizedTestName (template, param, index, isFor) {
-  if (typeof template !== 'string') return String(template)
-  const values = !isFor && Array.isArray(param) ? param : [param]
-  let argIdx = 0
-  let formatted = template.replaceAll(/%([%#sdifjop])/g, (match, spec) => {
-    if (spec === '%') return '%'
-    if (spec === '#') return String(index)
-    if (argIdx >= values.length) return match
-    const val = values[argIdx++]
-    if (spec === 'j') {
+function isTemplateStringsArray (value) {
+  return Array.isArray(value) && 'raw' in value && Array.isArray(value.raw)
+}
+
+function parseTemplateTable (strings, ...expressions) {
+  const raw = strings.join('\0')
+  const lines = raw.split('\n').filter(line => line.trim())
+  if (lines.length === 0) return []
+  const headers = lines[0].split('|').map(h => h.trim()).filter(Boolean)
+  if (headers.length === 0) return []
+  const result = []
+  for (let i = 0; i < expressions.length; i += headers.length) {
+    const row = {}
+    for (let j = 0; j < headers.length; j++) {
+      row[headers[j]] = expressions[i + j]
+    }
+    result.push(row)
+  }
+  return result
+}
+
+function normalizeCasesArg (caseArgs) {
+  if (isTemplateStringsArray(caseArgs[0])) {
+    return parseTemplateTable(caseArgs[0], ...caseArgs.slice(1))
+  }
+  return Array.isArray(caseArgs[0]) ? caseArgs[0] : null
+}
+
+function resolveEachArgs (cases) {
+  const rows = [...cases]
+  return rows.every(Array.isArray) ? rows : rows.map(row => [row])
+}
+
+function normalizeTaskName (name) {
+  if (typeof name === 'string') return name
+  if (typeof name === 'function') return name.name || '<anonymous>'
+  return null
+}
+
+function replaceIndexSpecifiers (template, index) {
+  if (typeof template !== 'string') return template
+  if (!template.includes('%#') && !template.includes('%$')) return template
+  return template
+    .replaceAll('%%', '__dd_rstest_escaped_pct__')
+    .replaceAll('%#', String(index))
+    .replaceAll('%$', String(index + 1))
+    .replaceAll('__dd_rstest_escaped_pct__', '%%')
+}
+
+function formatParameterizedValue (spec, val) {
+  if (spec === 'c') return ''
+  if (spec === 'j') {
+    try {
+      return JSON.stringify(val)
+    } catch {
+      return String(val)
+    }
+  }
+  if (spec === 'o' || spec === 'O') {
+    if (typeof val === 'string') return `'${val}'`
+    if (val && typeof val === 'object') {
       try {
         return JSON.stringify(val)
       } catch {
         return String(val)
       }
     }
-    if (spec === 'i') return String(Number.parseInt(String(val), 10))
-    if (spec === 'd' || spec === 'f') return String(Number(val))
     return String(val)
-  })
-  if (param && typeof param === 'object' && !Array.isArray(param)) {
-    formatted = formatted.replaceAll(/\$([A-Za-z0-9_.$]+)/g, (match, keyPath) => {
-      if (keyPath === '#') return String(index)
+  }
+  if (spec === 'i') return String(Number.parseInt(String(val), 10))
+  if (spec === 'd' || spec === 'f') return String(Number(val))
+  return String(val)
+}
+
+function formatParameterizedTestName (template, param, index) {
+  if (typeof template !== 'string') {
+    return normalizeTaskName(template) ?? String(template)
+  }
+  const templateWithIndex = replaceIndexSpecifiers(template, index)
+  const isArrayRow = Array.isArray(param)
+  const values = isArrayRow ? param : [param]
+  let argIdx = 0
+  const placeholders = /%([%sdifjoOc])|\$([A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)*)/g
+  let title = ''
+  let start = 0
+  let match = placeholders.exec(templateWithIndex)
+  while (match) {
+    const [full, spec, keyPath] = match
+    title += templateWithIndex.slice(start, match.index)
+    if (spec !== undefined) {
+      if (spec === '%') {
+        title += '%'
+      } else if (argIdx < values.length) {
+        title += formatParameterizedValue(spec, values[argIdx++])
+      } else {
+        title += full
+      }
+    } else if (isArrayRow) {
+      title += full
+    } else {
       let current = param
+      let found = true
       for (const segment of keyPath.split('.')) {
-        if (current && typeof current === 'object' && Object.hasOwn(current, segment)) {
+        if (
+          current !== null &&
+          current !== undefined &&
+          typeof current === 'object' &&
+          Object.hasOwn(current, segment)
+        ) {
           current = current[segment]
         } else {
-          return match
+          found = false
+          break
         }
       }
-      return String(current)
-    })
+      title += found ? String(current) : full
+    }
+    start = placeholders.lastIndex
+    match = placeholders.exec(templateWithIndex)
   }
-  return formatted
+  return title + templateWithIndex.slice(start)
 }
 
 function captureDeclarationLine (testPath) {
   if (!testPath) return
   const normalizedTestPath = testPath.replaceAll('\\', '/')
   const stack = new Error('dd-trace:location').stack
-  if (!stack) return
+  if (Array.isArray(stack)) {
+    for (const frame of stack) {
+      const fileName = typeof frame?.getFileName === 'function' ? frame.getFileName() : undefined
+      if (typeof fileName !== 'string' || !fileName.replaceAll('\\', '/').includes(normalizedTestPath)) continue
+      const lineNum = typeof frame.getLineNumber === 'function' ? frame.getLineNumber() : undefined
+      if (typeof lineNum === 'number' && lineNum > 0) return lineNum
+    }
+    return
+  }
+  if (typeof stack !== 'string') return
   for (const rawLine of stack.split('\n')) {
     const normalized = rawLine.replaceAll('\\', '/')
     if (!normalized.includes(normalizedTestPath)) continue
@@ -827,61 +959,230 @@ function buildPlanOptions (options, plan, startLine) {
   return next
 }
 
+function buildNamedTestArgs (originalArgs, parsed, nextName, newOptions, newFn) {
+  const namedParsed = { ...parsed, name: nextName }
+  const nextOriginal = [...originalArgs]
+  nextOriginal[0] = nextName
+  return buildTestArgs(nextOriginal, namedParsed, newOptions, newFn)
+}
+
+function createParameterizedRegistrar ({
+  caseArgs,
+  cases,
+  origFn,
+  origMethod,
+  rawRegistrar,
+  api,
+  config,
+  suiteStack,
+  flags,
+  isFor,
+}) {
+  let cachedRawRegistrar = rawRegistrar
+  const getRawRegistrar = () => {
+    if (cachedRawRegistrar === undefined && typeof origMethod === 'function') {
+      cachedRawRegistrar = origMethod.apply(origFn, caseArgs)
+    }
+    return cachedRawRegistrar
+  }
+
+  const registrar = function (...regArgs) {
+    if (flags.isSkip || flags.isTodo) {
+      const raw = getRawRegistrar()
+      return typeof raw === 'function' ? raw(...regArgs) : undefined
+    }
+
+    const parsed = extractTestArgs(regArgs)
+    const normalizedName = normalizeTaskName(parsed.name)
+    if (normalizedName === null || typeof parsed.fn !== 'function') {
+      const raw = getRawRegistrar()
+      return typeof raw === 'function' ? raw(...regArgs) : undefined
+    }
+
+    // If a custom registrar modifier had no corresponding callable on `origFn`, fall back
+    // directly to the modified raw registrar while still preserving task metadata lookup.
+    if (typeof origFn !== 'function' && typeof cachedRawRegistrar === 'function') {
+      return cachedRawRegistrar(...regArgs)
+    }
+
+    const suiteInfo = getSuiteContextInfo(suiteStack)
+    const testPath = getCurrentTestPath(api)
+    const startLine = captureDeclarationLine(testPath)
+    const suitePath = getRelativeSuitePath(testPath, config.repositoryRoot)
+    const skipParent = typeof origFn.skip === 'function' ? origFn.skip : api.test.skip
+    const skipForMethod = skipParent?.for
+    const rows = [...cases]
+    const argsByRow = isFor ? null : resolveEachArgs(rows)
+    const passEachContext = !isFor && TEST_EACH_CONTEXT_SYMBOL in parsed.fn
+
+    for (let i = 0; i < rows.length; i++) {
+      const param = rows[i]
+      const expandedName = formatParameterizedTestName(parsed.name, param, i)
+      const fullTestName = suiteInfo.parentNames.length > 0
+        ? `${suiteInfo.parentNames.join(' ')} ${expandedName}`
+        : expandedName
+
+      const plan = createTestPlan({
+        api,
+        config,
+        testPath,
+        suitePath,
+        testName: fullTestName,
+        options: parsed.options,
+        fn: parsed.fn,
+        suiteInfo,
+        isFails: Boolean(flags.isFails),
+      })
+
+      if (plan.mode === 'disabled') {
+        const disabledOptions = createDisabledOptions(parsed.options, plan, startLine)
+        if (isFor && typeof skipForMethod === 'function') {
+          const nameWithIndex = replaceIndexSpecifiers(parsed.name, i)
+          const singleArgs = buildNamedTestArgs(regArgs, parsed, nameWithIndex, disabledOptions, parsed.fn)
+          const registerSkipped = skipForMethod.call(skipParent, [param])
+          registerSkipped(...singleArgs)
+        } else if (typeof skipParent === 'function') {
+          const singleArgs = buildNamedTestArgs(regArgs, parsed, expandedName, disabledOptions, () => {})
+          skipParent.apply(origFn, singleArgs)
+        }
+        continue
+      }
+
+      const newOptions = buildPlanOptions(parsed.options, plan, startLine)
+
+      if (isFor && typeof origMethod === 'function') {
+        const nameWithIndex = replaceIndexSpecifiers(parsed.name, i)
+        const wrappedFn = createWrappedTestFn(parsed.fn, plan, {
+          contextArgIndex: 1,
+          signatureSourceFn: parsed.fn,
+        })
+        const singleArgs = buildNamedTestArgs(regArgs, parsed, nameWithIndex, newOptions, wrappedFn)
+        const registerCase = origMethod.call(origFn, [param])
+        registerCase(...singleArgs)
+      } else {
+        const rowParams = isFor ? [param] : argsByRow[i]
+        const rowFn = function (_context) {
+          if (isFor) {
+            return parsed.fn.call(this, param, _context)
+          }
+          return passEachContext
+            ? parsed.fn.apply(this, [...rowParams, _context])
+            : parsed.fn.apply(this, rowParams)
+        }
+        const wrappedFn = createWrappedTestFn(rowFn, plan, {
+          contextArgIndex: 0,
+          signatureSourceFn: rowFn,
+        })
+        const singleArgs = buildNamedTestArgs(regArgs, parsed, expandedName, newOptions, wrappedFn)
+        origFn.apply(origFn, singleArgs)
+      }
+    }
+  }
+
+  return new Proxy(registrar, {
+    get (target, prop) {
+      if (prop === WRAPPED_SYMBOL) return true
+      const raw = getRawRegistrar()
+      if (!raw || (typeof raw !== 'object' && typeof raw !== 'function')) {
+        return Reflect.get(target, prop)
+      }
+      const value = Reflect.get(raw, prop, raw)
+      if (typeof value !== 'function') return value
+
+      if (prop === 'skip' || prop === 'todo') {
+        const nextOrigFn = typeof origFn?.[prop] === 'function' ? origFn[prop] : undefined
+        const nextOrigMethod = nextOrigFn ? (isFor ? nextOrigFn.for : nextOrigFn.each) : undefined
+        return createParameterizedRegistrar({
+          caseArgs,
+          cases,
+          origFn: nextOrigFn,
+          origMethod: nextOrigMethod,
+          rawRegistrar: value,
+          api,
+          config,
+          suiteStack,
+          flags: { ...flags, isSkip: prop === 'skip', isTodo: prop === 'todo' },
+          isFor,
+        })
+      }
+      if (prop === 'fails') {
+        const nextOrigFn = typeof origFn?.fails === 'function' ? origFn.fails : undefined
+        const nextOrigMethod = nextOrigFn ? (isFor ? nextOrigFn.for : nextOrigFn.each) : undefined
+        return createParameterizedRegistrar({
+          caseArgs,
+          cases,
+          origFn: nextOrigFn,
+          origMethod: nextOrigMethod,
+          rawRegistrar: value,
+          api,
+          config,
+          suiteStack,
+          flags: { ...flags, isFails: true },
+          isFor,
+        })
+      }
+      if (prop === 'only' || prop === 'concurrent' || prop === 'sequential') {
+        const nextOrigFn = typeof origFn?.[prop] === 'function' ? origFn[prop] : undefined
+        const nextOrigMethod = nextOrigFn ? (isFor ? nextOrigFn.for : nextOrigFn.each) : undefined
+        return createParameterizedRegistrar({
+          caseArgs,
+          cases,
+          origFn: nextOrigFn,
+          origMethod: nextOrigMethod,
+          rawRegistrar: value,
+          api,
+          config,
+          suiteStack,
+          flags,
+          isFor,
+        })
+      }
+      if (prop === 'runIf' || prop === 'skipIf') {
+        return (...modArgs) => {
+          const derivedRaw = value.apply(raw, modArgs)
+          const nextOrigFn = typeof origFn?.[prop] === 'function' ? origFn[prop](...modArgs) : undefined
+          const nextOrigMethod = nextOrigFn ? (isFor ? nextOrigFn.for : nextOrigFn.each) : undefined
+          const nextIsSkip = prop === 'runIf'
+            ? flags.isSkip || !modArgs[0]
+            : flags.isSkip || Boolean(modArgs[0])
+          return createParameterizedRegistrar({
+            caseArgs,
+            cases,
+            origFn: nextOrigFn,
+            origMethod: nextOrigMethod,
+            rawRegistrar: derivedRaw,
+            api,
+            config,
+            suiteStack,
+            flags: { ...flags, isSkip: nextIsSkip },
+            isFor,
+          })
+        }
+      }
+      return value.bind(raw)
+    },
+  })
+}
+
 function wrapParameterizedMethod (origMethod, origFn, api, config, suiteStack, flags, isFor) {
   return function (...caseArgs) {
-    const cases = caseArgs[0]
-    if (!Array.isArray(cases) || flags.isSkip || flags.isTodo) {
+    const cases = normalizeCasesArg(caseArgs)
+    if (!cases || flags.isSkip || flags.isTodo) {
       return origMethod.apply(origFn, caseArgs)
     }
 
-    return function (...regArgs) {
-      const parsed = extractTestArgs(regArgs)
-      if (typeof parsed.name !== 'string' || typeof parsed.fn !== 'function') {
-        const registerRaw = origMethod.apply(origFn, caseArgs)
-        return registerRaw(...regArgs)
-      }
-
-      const suiteInfo = getSuiteContextInfo(suiteStack)
-      const testPath = getCurrentTestPath(api)
-      const startLine = captureDeclarationLine(testPath)
-      const suitePath = getRelativeSuitePath(testPath, config.repositoryRoot)
-      const skipParent = typeof origFn.skip === 'function' ? origFn.skip : api.test.skip
-      const skipMethod = isFor ? skipParent?.for : skipParent?.each
-
-      for (let i = 0; i < cases.length; i++) {
-        const param = cases[i]
-        const expandedName = formatParameterizedTestName(parsed.name, param, i, isFor)
-        const fullTestName = suiteInfo.parentNames.length > 0
-          ? `${suiteInfo.parentNames.join(' ')} ${expandedName}`
-          : expandedName
-
-        const plan = createTestPlan({
-          api,
-          config,
-          testPath,
-          suitePath,
-          testName: fullTestName,
-          options: parsed.options,
-          fn: parsed.fn,
-          suiteInfo,
-          isFails: Boolean(flags.isFails),
-        })
-
-        if (plan.mode === 'disabled' && typeof skipMethod === 'function') {
-          const disabledOptions = createDisabledOptions(parsed.options, plan, startLine)
-          const singleArgs = buildTestArgs(regArgs, parsed, disabledOptions, parsed.fn)
-          const registerSkipped = skipMethod.call(skipParent, [param])
-          registerSkipped(...singleArgs)
-          continue
-        }
-
-        const wrappedFn = createWrappedTestFn(parsed.fn, plan)
-        const newOptions = buildPlanOptions(parsed.options, plan, startLine)
-        const singleArgs = buildTestArgs(regArgs, parsed, newOptions, wrappedFn)
-        const registerCase = origMethod.call(origFn, [param])
-        registerCase(...singleArgs)
-      }
-    }
+    return createParameterizedRegistrar({
+      caseArgs,
+      cases,
+      origFn,
+      origMethod,
+      rawRegistrar: undefined,
+      api,
+      config,
+      suiteStack,
+      flags,
+      isFor,
+    })
   }
 }
 
@@ -891,7 +1192,8 @@ function wrapTestCallable (origFn, api, config, suiteStack, flags = {}, callRece
   const wrappedTest = function (...args) {
     const thisArg = this === wrappedTest ? callReceiver : this
     const parsed = extractTestArgs(args)
-    if (flags.isSkip || flags.isTodo || typeof parsed.name !== 'string') {
+    const normalizedName = normalizeTaskName(parsed.name)
+    if (flags.isSkip || flags.isTodo || normalizedName === null) {
       return origFn.apply(thisArg, args)
     }
 
@@ -900,8 +1202,8 @@ function wrapTestCallable (origFn, api, config, suiteStack, flags = {}, callRece
     const startLine = captureDeclarationLine(testPath)
     const suitePath = getRelativeSuitePath(testPath, config.repositoryRoot)
     const fullTestName = suiteInfo.parentNames.length > 0
-      ? `${suiteInfo.parentNames.join(' ')} ${parsed.name}`
-      : parsed.name
+      ? `${suiteInfo.parentNames.join(' ')} ${normalizedName}`
+      : normalizedName
 
     const plan = createTestPlan({
       api,
@@ -969,46 +1271,191 @@ function wrapTestCallable (origFn, api, config, suiteStack, flags = {}, callRece
   })
 }
 
-function wrapDescribeCallable (origDescribe, api, config, suiteStack, callReceiver = origDescribe) {
+function createSuiteContextWrapper (fn, suiteStack, entry) {
+  return function (...suiteArgs) {
+    suiteStack.push(entry)
+    let popped = false
+    const pop = () => {
+      if (!popped) {
+        popped = true
+        suiteStack.pop()
+      }
+    }
+    try {
+      const result = fn.apply(this, suiteArgs)
+      if (result && typeof result.then === 'function') {
+        return result.finally(pop)
+      }
+      pop()
+      return result
+    } catch (err) {
+      pop()
+      throw err
+    }
+  }
+}
+
+function createParameterizedDescribeRegistrar ({
+  caseArgs,
+  cases,
+  origDescribe,
+  origMethod,
+  rawRegistrar,
+  suiteStack,
+  flags,
+  isFor,
+}) {
+  let cachedRawRegistrar = rawRegistrar
+  const getRawRegistrar = () => {
+    if (cachedRawRegistrar === undefined && typeof origMethod === 'function') {
+      cachedRawRegistrar = origMethod.apply(origDescribe, caseArgs)
+    }
+    return cachedRawRegistrar
+  }
+
+  const registrar = function (...regArgs) {
+    if (flags.isSkip || flags.isTodo) {
+      const raw = getRawRegistrar()
+      return typeof raw === 'function' ? raw(...regArgs) : undefined
+    }
+
+    const parsed = extractTestArgs(regArgs)
+    const normalizedName = normalizeTaskName(parsed.name)
+    if (normalizedName === null || typeof parsed.fn !== 'function') {
+      const raw = getRawRegistrar()
+      return typeof raw === 'function' ? raw(...regArgs) : undefined
+    }
+
+    if (typeof origDescribe !== 'function' && typeof cachedRawRegistrar === 'function') {
+      return cachedRawRegistrar(...regArgs)
+    }
+
+    const annotations = readAnnotations(parsed.fn)
+    const rows = [...cases]
+    const argsByRow = isFor ? null : resolveEachArgs(rows)
+
+    for (let i = 0; i < rows.length; i++) {
+      const param = rows[i]
+      const expandedName = formatParameterizedTestName(parsed.name, param, i)
+      const entry = {
+        name: expandedName,
+        retry: typeof parsed.options?.retry === 'number' ? parsed.options.retry : undefined,
+        repeats: typeof parsed.options?.repeats === 'number' ? parsed.options.repeats : undefined,
+        annotations,
+      }
+      const rowArgs = isFor ? [param] : argsByRow[i]
+      const rowSuiteFn = function () {
+        return parsed.fn.apply(this, rowArgs)
+      }
+      const wrappedSuiteFn = createSuiteContextWrapper(rowSuiteFn, suiteStack, entry)
+      const singleArgs = buildNamedTestArgs(regArgs, parsed, expandedName, parsed.options, wrappedSuiteFn)
+      origDescribe.apply(origDescribe, singleArgs)
+    }
+  }
+
+  return new Proxy(registrar, {
+    get (target, prop) {
+      if (prop === WRAPPED_SYMBOL) return true
+      const raw = getRawRegistrar()
+      if (!raw || (typeof raw !== 'object' && typeof raw !== 'function')) {
+        return Reflect.get(target, prop)
+      }
+      const value = Reflect.get(raw, prop, raw)
+      if (typeof value !== 'function') return value
+
+      if (prop === 'skip' || prop === 'todo') {
+        const nextOrig = typeof origDescribe?.[prop] === 'function' ? origDescribe[prop] : undefined
+        const nextMethod = nextOrig ? (isFor ? nextOrig.for : nextOrig.each) : undefined
+        return createParameterizedDescribeRegistrar({
+          caseArgs,
+          cases,
+          origDescribe: nextOrig,
+          origMethod: nextMethod,
+          rawRegistrar: value,
+          suiteStack,
+          flags: { ...flags, isSkip: prop === 'skip', isTodo: prop === 'todo' },
+          isFor,
+        })
+      }
+      if (prop === 'only' || prop === 'concurrent' || prop === 'sequential') {
+        const nextOrig = typeof origDescribe?.[prop] === 'function' ? origDescribe[prop] : undefined
+        const nextMethod = nextOrig ? (isFor ? nextOrig.for : nextOrig.each) : undefined
+        return createParameterizedDescribeRegistrar({
+          caseArgs,
+          cases,
+          origDescribe: nextOrig,
+          origMethod: nextMethod,
+          rawRegistrar: value,
+          suiteStack,
+          flags,
+          isFor,
+        })
+      }
+      if (prop === 'runIf' || prop === 'skipIf') {
+        return (...modArgs) => {
+          const derivedRaw = value.apply(raw, modArgs)
+          const nextOrig = typeof origDescribe?.[prop] === 'function' ? origDescribe[prop](...modArgs) : undefined
+          const nextMethod = nextOrig ? (isFor ? nextOrig.for : nextOrig.each) : undefined
+          const nextIsSkip = prop === 'runIf'
+            ? flags.isSkip || !modArgs[0]
+            : flags.isSkip || Boolean(modArgs[0])
+          return createParameterizedDescribeRegistrar({
+            caseArgs,
+            cases,
+            origDescribe: nextOrig,
+            origMethod: nextMethod,
+            rawRegistrar: derivedRaw,
+            suiteStack,
+            flags: { ...flags, isSkip: nextIsSkip },
+            isFor,
+          })
+        }
+      }
+      return value.bind(raw)
+    },
+  })
+}
+
+function wrapParameterizedDescribeMethod (origMethod, origDescribe, suiteStack, flags, isFor) {
+  return function (...caseArgs) {
+    const cases = normalizeCasesArg(caseArgs)
+    if (!cases || flags.isSkip || flags.isTodo) {
+      return origMethod.apply(origDescribe, caseArgs)
+    }
+
+    return createParameterizedDescribeRegistrar({
+      caseArgs,
+      cases,
+      origDescribe,
+      origMethod,
+      rawRegistrar: undefined,
+      suiteStack,
+      flags,
+      isFor,
+    })
+  }
+}
+
+function wrapDescribeCallable (origDescribe, api, config, suiteStack, flags = {}, callReceiver = origDescribe) {
   if (typeof origDescribe !== 'function' || origDescribe[WRAPPED_SYMBOL]) return origDescribe
 
   const wrappedDescribe = function (...args) {
     const thisArg = this === wrappedDescribe ? callReceiver : this
     const parsed = extractTestArgs(args)
-    if (typeof parsed.name !== 'string' || typeof parsed.fn !== 'function') {
+    const normalizedName = normalizeTaskName(parsed.name)
+    if (flags.isSkip || flags.isTodo || normalizedName === null || typeof parsed.fn !== 'function') {
       return origDescribe.apply(thisArg, args)
     }
 
     const annotations = readAnnotations(parsed.fn)
     const entry = {
-      name: parsed.name,
+      name: normalizedName,
       retry: typeof parsed.options?.retry === 'number' ? parsed.options.retry : undefined,
       repeats: typeof parsed.options?.repeats === 'number' ? parsed.options.repeats : undefined,
       annotations,
     }
 
-    const wrappedSuiteFn = function (...suiteArgs) {
-      suiteStack.push(entry)
-      let popped = false
-      const pop = () => {
-        if (!popped) {
-          popped = true
-          suiteStack.pop()
-        }
-      }
-      try {
-        const result = parsed.fn.apply(this, suiteArgs)
-        if (result && typeof result.then === 'function') {
-          return result.finally(pop)
-        }
-        pop()
-        return result
-      } catch (err) {
-        pop()
-        throw err
-      }
-    }
-
+    const wrappedSuiteFn = createSuiteContextWrapper(parsed.fn, suiteStack, entry)
     return origDescribe.apply(thisArg, buildTestArgs(args, parsed, parsed.options, wrappedSuiteFn))
   }
 
@@ -1020,14 +1467,24 @@ function wrapDescribeCallable (origDescribe, api, config, suiteStack, callReceiv
       const value = Reflect.get(origDescribe, prop, origDescribe)
       if (typeof value !== 'function') return value
 
+      if (prop === 'skip' || prop === 'todo') {
+        return wrapDescribeCallable(value, api, config, suiteStack, {
+          ...flags,
+          isSkip: prop === 'skip',
+          isTodo: prop === 'todo',
+        }, origDescribe)
+      }
       if (prop === 'only' || prop === 'concurrent' || prop === 'sequential') {
-        return wrapDescribeCallable(value, api, config, suiteStack, origDescribe)
+        return wrapDescribeCallable(value, api, config, suiteStack, flags, origDescribe)
       }
       if (prop === 'runIf' || prop === 'skipIf') {
         return (...modArgs) => {
           const derived = value.apply(origDescribe, modArgs)
-          return wrapDescribeCallable(derived, api, config, suiteStack, derived)
+          return wrapDescribeCallable(derived, api, config, suiteStack, flags, derived)
         }
+      }
+      if (prop === 'each' || prop === 'for') {
+        return wrapParameterizedDescribeMethod(value, origDescribe, suiteStack, flags, prop === 'for')
       }
       return value.bind(origDescribe)
     },

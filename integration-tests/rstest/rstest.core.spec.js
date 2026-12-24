@@ -1303,5 +1303,287 @@ test.each([1, 2])('param case %d', (n) => {
       assert.strictEqual(byName.get('param case 1')?.meta[TEST_STATUS], 'pass', testOutput)
       assert.strictEqual(byName.get('param case 2')?.meta[TEST_STATUS], 'skip', testOutput)
     })
+
+    it('preserves parameterized row indices, mixed test.each, test.for metadata, and describe.each', async () => {
+      const suiteRel = 'rstest-fixtures/parameterized-edge.test.mjs'
+      receiver.setSettings({
+        itr_enabled: false,
+        flaky_test_retries_enabled: true,
+        test_management: { enabled: true, attempt_to_fix_retries: 2 },
+      })
+      receiver.setTestManagementTests({
+        rstest: {
+          suites: {
+            [suiteRel]: {
+              tests: {
+                'for case 0': { properties: { quarantined: true } },
+                'for case 1': { properties: { disabled: true } },
+                'group 2 child': { properties: { disabled: true } },
+              },
+            },
+          },
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/parameterized-edge.test.mjs'],
+}\n`,
+        'parameterized-edge.test.mjs': `import { describe, expect, test } from '@rstest/core'
+
+test.each([null, ['a', 'b']])('mixed %#', (val) => {
+  if (val !== null) {
+    expect(Array.isArray(val)).toBe(true)
+    expect(val).toEqual(['a', 'b'])
+  }
+})
+
+let eachFlakyAttempts = 0
+test.each([10, 20])('flaky each %#', (val) => {
+  if (val === 20) {
+    eachFlakyAttempts++
+    if (eachFlakyAttempts === 1) throw new Error('transient each failure')
+  }
+  expect(val).toBeGreaterThan(0)
+})
+
+test.for([10, 20])('for case %#', (val, ctx) => {
+  expect(ctx.task.name).toBe(val === 10 ? 'for case 0' : 'for case 1')
+  if (val === 10) throw new Error('quarantined for failure')
+  if (val === 20) throw new Error('disabled for case should not run')
+})
+
+describe.each([1, 2])('group %s', (n) => {
+  test('child', () => {
+    if (n === 2) throw new Error('disabled describe.each child should not run')
+    expect(n).toBe(1)
+  })
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest(
+        'run --config rstest-fixtures/rstest.config.mjs',
+        { DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '2' }
+      )
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+
+      assert.strictEqual(tests.find(t => t.meta[TEST_NAME] === 'mixed 0')?.meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(tests.find(t => t.meta[TEST_NAME] === 'mixed 1')?.meta[TEST_STATUS], 'pass', testOutput)
+
+      const flakyEach1 = tests.filter(t => t.meta[TEST_NAME] === 'flaky each 1')
+      assert.strictEqual(flakyEach1.length, 2, `expected 2 recorded attempts for flaky each 1:\n${testOutput}`)
+      assert.strictEqual(flakyEach1[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(flakyEach1[1].meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(flakyEach1[1].meta[TEST_IS_RETRY], 'true', testOutput)
+      assert.strictEqual(flakyEach1[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atr, testOutput)
+
+      const forCase0 = tests.filter(t => t.meta[TEST_NAME] === 'for case 0')
+      assert.ok(forCase0.length >= 2, `expected ATR retries for quarantined for case 0:\n${testOutput}`)
+      assert.ok(forCase0.every(t => t.meta[TEST_STATUS] === 'fail'), testOutput)
+      assert.strictEqual(forCase0.at(-1).meta[TEST_FINAL_STATUS], 'skip', testOutput)
+
+      const forCase1 = tests.find(t => t.meta[TEST_NAME] === 'for case 1')
+      assert.strictEqual(forCase1?.meta[TEST_STATUS], 'skip', testOutput)
+      assert.strictEqual(forCase1?.meta[TEST_MANAGEMENT_IS_DISABLED], 'true', testOutput)
+
+      assert.strictEqual(tests.find(t => t.meta[TEST_NAME] === 'group 1 child')?.meta[TEST_STATUS], 'pass', testOutput)
+      const group2Child = tests.find(t => t.meta[TEST_NAME] === 'group 2 child')
+      assert.strictEqual(group2Child?.meta[TEST_STATUS], 'skip', testOutput)
+      assert.strictEqual(group2Child?.meta[TEST_MANAGEMENT_IS_DISABLED], 'true', testOutput)
+    })
+
+    it('preserves afterEach runner failure after earlier EFD pass', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        known_tests_enabled: true,
+        early_flake_detection: {
+          enabled: true,
+          slow_test_retries: { '5s': 2, '10s': 1, '30s': 0, '5m': 0 },
+          faulty_session_threshold: 100,
+        },
+      })
+      receiver.setKnownTests({ rstest: {} })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/after-each-efd.test.mjs'],
+}\n`,
+        'after-each-efd.test.mjs': `import { afterEach, expect, test } from '@rstest/core'
+
+let hookCount = 0
+afterEach(() => {
+  hookCount++
+  if (hookCount === 3) {
+    throw new Error('afterEach failed on final repeat')
+  }
+})
+
+test('efd passes body then fails afterEach', () => {
+  expect(1).toBe(1)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.notStrictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { testSession, tests } = assertCompleteSession(events, testOutput)
+      const runs = tests.filter(t => t.meta[TEST_NAME] === 'efd passes body then fails afterEach')
+      assert.strictEqual(runs.length, 3, testOutput)
+      assert.strictEqual(runs.at(-1).meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(runs.at(-1).meta[TEST_FINAL_STATUS], 'fail', testOutput)
+      assert.strictEqual(testSession.meta[TEST_STATUS], 'fail', testOutput)
+    })
+
+    it('handles structured Error.prepareStackTrace during test registration', async () => {
+      receiver.setSettings({ itr_enabled: false })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/structured-stack.test.mjs'],
+}\n`,
+        'structured-stack.test.mjs': `import { expect, test } from '@rstest/core'
+
+const origPrepare = Error.prepareStackTrace
+Error.prepareStackTrace = (err, stack) => (
+  err && err.message === 'dd-trace:location' ? stack : (origPrepare ? origPrepare(err, stack) : String(err))
+)
+// Padding line 5
+test('registered with structured stack trace', () => {
+  expect(true).toBe(true)
+})
+Error.prepareStackTrace = origPrepare
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const run = tests.find(t => t.meta[TEST_NAME] === 'registered with structured stack trace')
+      assert.strictEqual(run?.meta[TEST_STATUS], 'pass', testOutput)
+      const startLine = Number(run?.metrics?.[TEST_SOURCE_START] ?? run?.meta?.[TEST_SOURCE_START])
+      assert.ok(startLine >= 1, `expected valid start line >= 1, got ${startLine}`)
+    })
+
+    it('applies TIA to Rstest native shards without glob-excluding literal bracket paths', async () => {
+      receiver.setSettings({
+        itr_enabled: true,
+        code_coverage: false,
+        tests_skipping: true,
+        require_git: false,
+      })
+      receiver.setItrCorrelationId('corr-bracket-shard')
+      receiver.setSuitesToSkip([
+        {
+          type: 'suite',
+          attributes: { suite: 'rstest-fixtures/routes/[id].test.mjs' },
+        },
+      ])
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/routes/*.test.mjs'],
+}\n`,
+        'routes/[id].test.mjs': `import { expect, test } from '@rstest/core'
+test('bracket route test', () => {
+  expect(true).toBe(true)
+})
+`,
+        'routes/i.test.mjs': `import { expect, test } from '@rstest/core'
+test('literal i route test', () => {
+  expect(true).toBe(true)
+})
+`,
+      })
+
+      const { exitCode: exit1, payloads: payloads1 } = await runRstest(
+        'run --config rstest-fixtures/rstest.config.mjs --shard=1/2'
+      )
+      assert.strictEqual(exit1, 0, testOutput)
+      const tests1 = payloads1.flatMap(({ payload }) => payload.events).filter(e => e.type === 'test')
+
+      const { exitCode: exit2, payloads: payloads2 } = await runRstest(
+        'run --config rstest-fixtures/rstest.config.mjs --shard=2/2'
+      )
+      assert.strictEqual(exit2, 0, testOutput)
+      const tests2 = payloads2.flatMap(({ payload }) => payload.events).filter(e => e.type === 'test')
+
+      const allRan = [...tests1, ...tests2].map(e => e.content)
+      assert.ok(
+        allRan.some(t => t.meta[TEST_NAME] === 'literal i route test' && t.meta[TEST_STATUS] === 'pass'),
+        `expected routes/i.test.mjs to run across shards, got: ${JSON.stringify(allRan.map(t => t.meta[TEST_NAME]))}`
+      )
+      assert.strictEqual(
+        allRan.some(t => t.meta[TEST_NAME] === 'bracket route test'),
+        false,
+        `expected routes/[id].test.mjs to be skipped by TIA, got: ${JSON.stringify(allRan.map(t => t.meta[TEST_NAME]))}`
+      )
+    })
+
+    it('preserves native project retry/repeats defaults when two projects share the same root directory', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        known_tests_enabled: true,
+        early_flake_detection: {
+          enabled: true,
+          slow_test_retries: { '5s': 4, '10s': 2, '30s': 0, '5m': 0 },
+          faulty_session_threshold: 100,
+        },
+      })
+      receiver.setKnownTests({ rstest: {} })
+      const installedVersion = JSON.parse(
+        fs.readFileSync(path.join(cwd, 'node_modules', '@rstest', 'core', 'package.json'), 'utf8')
+      ).version
+      const supportsProjectRepeats = Number.parseInt(installedVersion.split('.')[0], 10) >= 1
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  projects: [
+    {
+      name: 'proj-default',
+      root: '.',
+      include: ['rstest-fixtures/proj-a.test.mjs'],
+      retry: 0,
+      repeats: 0,
+    },
+    {
+      name: 'proj-native',
+      root: '.',
+      include: ['rstest-fixtures/proj-b.test.mjs'],
+      retry: 0,
+      repeats: 1,
+    },
+  ],
+}\n`,
+        'proj-a.test.mjs': `import { expect, test } from '@rstest/core'
+test('project a new test', () => { expect(1).toBe(1) })
+`,
+        'proj-b.test.mjs': `import { expect, test } from '@rstest/core'
+test('project b native budget test', () => { expect(2).toBe(2) })
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const projARuns = tests.filter(t => t.meta[TEST_NAME] === 'project a new test')
+      const projBRuns = tests.filter(t => t.meta[TEST_NAME] === 'project b native budget test')
+
+      // Project A has no native retry/repeats -> EFD schedules 1 + 4 = 5 runs.
+      assert.strictEqual(projARuns.length, 5, testOutput)
+      // Project B shares the same root with repeats: 1 -> EFD must NOT replace it.
+      assert.strictEqual(projBRuns.length, supportsProjectRepeats ? 2 : 1, testOutput)
+      assert.ok(
+        projBRuns.every(r => r.meta[TEST_RETRY_REASON] !== TEST_RETRY_REASON_TYPES.efd),
+        testOutput
+      )
+      if (supportsProjectRepeats) {
+        assert.strictEqual(projBRuns[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.ext, testOutput)
+      }
+    })
   })
 })
