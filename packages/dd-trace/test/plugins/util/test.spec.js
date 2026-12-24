@@ -2463,6 +2463,26 @@ describe('getPullRequestBaseBranch', () => {
 
 describe('getModifiedFilesForCheckout', () => {
   for (const candidateFiles of [undefined, ['test/spec.js']]) {
+    it(`keeps files with missing or empty patches eligible (scoped=${!!candidateFiles})`, async () => {
+      const getGitDiffAsync = sinon.stub()
+      getGitDiffAsync.onFirstCall().resolves('test/spec.js\nother.js\n')
+      getGitDiffAsync.onSecondCall().resolves('diff --git a/test/spec.js b/test/spec.js\nold mode 100644\n')
+      const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+        './git': { getGitDiffAsync },
+        '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
+      })
+      const files = await getModifiedFilesForCheckout({
+        testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': 'b'.repeat(40) },
+        gitRoot: '/repo',
+        testFramework: 'playwright',
+        candidateFiles,
+        getUserProvidedGitMetadata: () => ({}),
+      })
+      assert.deepStrictEqual(files, candidateFiles
+        ? { 'test/spec.js': [0] }
+        : { 'test/spec.js': [0], 'other.js': [0] })
+    })
+
     it(`retains file-wide impact when the patch exceeds the buffer (scoped=${!!candidateFiles})`, async () => {
       const getGitDiffAsync = sinon.stub()
       getGitDiffAsync.onFirstCall().resolves('test/spec.js\nother.txt\n')
@@ -2484,6 +2504,31 @@ describe('getModifiedFilesForCheckout', () => {
       assert.strictEqual(isModifiedTest('test/spec.js', 20, 25, files, 'playwright'), true)
     })
   }
+
+  it('keeps the selected PR files but uses working-tree lines if the checkout is dirty', async () => {
+    const base = 'a'.repeat(40)
+    const head = 'b'.repeat(40)
+    const getGitDiffAsync = sinon.stub()
+    getGitDiffAsync.onFirstCall().resolves('test/spec.js\n')
+    getGitDiffAsync.onSecondCall().resolves('diff --git a/test/spec.js b/test/spec.js\n@@ -8,0 +9 @@\n+  check()\n')
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getGitDiffAsync,
+        getRevParseAsync: sinon.stub().resolves(head),
+        hasWorkingTreeChangesAsync: sinon.stub().resolves(true),
+      },
+      '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
+    })
+    const files = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': base, 'git.commit.head.sha': head },
+      gitRoot: '/repo',
+      testFramework: 'jest',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    assert.deepStrictEqual(files, { 'test/spec.js': [9] })
+    sinon.assert.calledWithMatch(getGitDiffAsync.firstCall, base, head, '/repo', { nameOnly: true })
+    sinon.assert.calledWithMatch(getGitDiffAsync.secondCall, base, undefined, '/repo', { paths: ['test/spec.js'] })
+  })
 
   it('uses a name-only diff when the caller does not request framework-specific lines', async () => {
     const getGitDiffAsyncStub = sinon.stub().resolves('test/a.spec.js\ntest/b.spec.js\n')

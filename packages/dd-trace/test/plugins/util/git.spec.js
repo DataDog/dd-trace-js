@@ -713,6 +713,8 @@ describe('getGitDiff', () => {
       'diff',
       '-U0',
       '--no-renames',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
       'base-commit',
       'target-commit',
     ])
@@ -729,6 +731,8 @@ describe('getGitDiff', () => {
       'diff',
       '-U0',
       '--no-renames',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
       'base-commit',
     ])
   })
@@ -755,6 +759,8 @@ describe('getGitDiff', () => {
       'diff',
       '-U0',
       '--no-renames',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
       'base-commit',
       'target-commit',
       '--',

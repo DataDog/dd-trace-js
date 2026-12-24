@@ -3306,6 +3306,7 @@ async function getModifiedFilesForCheckout ({
   const targetCommit = commitHeadSha ||
     (isCustomCheckout && validateGitCommitSha(commitSha) ? commitSha : undefined)
   const isLineLevel = isLineLevelImpactedTestsFramework(testFramework)
+  const useDeclarations = isLineLevel && testFramework !== 'cucumber'
   const normalizedCandidateFiles = isLineLevel && Array.isArray(candidateFiles) && candidateFiles.length
     ? [...new Set(candidateFiles)].sort()
     : undefined
@@ -3470,24 +3471,28 @@ async function getModifiedFilesForCheckout ({
       return buildFileLevelModifiedFiles(changedFiles)
     }
 
-    // Stage 2 (line-level frameworks only): run -U0 --no-renames, narrowed to candidate files when known.
-    const pathChunks = []
+    // Stage 2: keep the PR's file selection, but take declaration coordinates from the
+    // checkout being executed. A merge can introduce unrelated files and shift line numbers.
+    const useWorktree = useDeclarations && diffTargetCommit && diffTargetCommit !== currentHeadSha
     let matchedFiles = changedFiles
     if (normalizedCandidateFiles) {
       const candidateSet = new Set(normalizedCandidateFiles)
       matchedFiles = changedFiles.filter(file => candidateSet.has(file))
       if (!matchedFiles.length) return {}
+    }
+    const pathChunks = []
+    if (normalizedCandidateFiles || useWorktree) {
       for (let i = 0; i < matchedFiles.length; i += GIT_DIFF_PATHS_CHUNK_SIZE) {
         pathChunks.push(matchedFiles.slice(i, i + GIT_DIFF_PATHS_CHUNK_SIZE))
       }
     } else {
       pathChunks.push(undefined)
     }
-    const removals = testFramework === 'cucumber' ? undefined : new Map()
+    const removals = useDeclarations ? new Map() : undefined
     let diffs
     try {
       diffs = await Promise.all(pathChunks.map(paths =>
-        getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
+        getGitDiffAsync(baseBranchSha, useWorktree ? undefined : diffTargetCommit, gitRoot, {
           paths,
           fullIndex: !!removals,
           remoteName,
@@ -3504,6 +3509,12 @@ async function getModifiedFilesForCheckout ({
     /** @type {Record<string, number[]>} */
     const modified = {}
     for (const diff of diffs) Object.assign(modified, getModifiedFilesFromDiff(diff, removals))
+    if (useDeclarations) {
+      // An empty, binary or unrecognized patch cannot prove a known changed file is unaffected.
+      for (const file of matchedFiles) {
+        if (!modified[file]?.length) modified[file] = [0]
+      }
+    }
     if (!removals?.size) return modified
 
     // New-side locations alone cannot distinguish a reformatted test from deleted shared setup.
@@ -3530,7 +3541,7 @@ async function getModifiedFilesForCheckout ({
   const hasValidTargetCommit = !targetCommit || validateGitCommitSha(targetCommit)
   let currentHeadSha = ''
   let canUseFsCache = Boolean(isCacheEnabled() && commitSha && hasPinnedBaseSha && hasValidTargetCommit)
-  if (canUseFsCache && !targetCommit) {
+  if ((canUseFsCache && !targetCommit) || (useDeclarations && targetCommit)) {
     const [hasWorkingTreeChanges, headSha] = await Promise.all([
       hasWorkingTreeChangesAsync(gitRoot),
       getRevParseAsync('HEAD', gitRoot),
@@ -3556,7 +3567,7 @@ async function getModifiedFilesForCheckout ({
     pullRequestBaseBranchHeadSha || '',
     ciGitMergeCommitSha || '',
     hasExplicitBaseBranchOverride,
-    isLineLevel ? (testFramework === 'cucumber' ? 'line-v2' : 'line-v4') : 'file',
+    isLineLevel ? (testFramework === 'cucumber' ? 'line-v2' : 'line-v5') : 'file',
     normalizedCandidateFiles || null,
   ])
 

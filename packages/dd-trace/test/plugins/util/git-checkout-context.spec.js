@@ -940,6 +940,7 @@ describe('selected checkout context', () => {
       ['hook-replaced-by-test', [hook], first, true],
       ['member-hook', [`this.${hook}`], first, true],
       ['suite-timeout', ['this.timeout(4000)'], first, true],
+      ['playwright-setup', ['test.use({ colorScheme: "dark" })'], first, true],
       ['setup-expression', ['installFixtures(context)'], first, true],
       ['shared-helper', ['const make = () => build()'], first, true],
       ['between', [...first, hook, ...first], [header, ...body, '});', ...edited], true],
@@ -992,6 +993,62 @@ describe('selected checkout context', () => {
       expected[name] = shared ? {} : { 8: true, [8 + after.length]: false }
     }
     assert.deepStrictEqual(impacts, expected)
+  })
+
+  for (const scoped of [false, true]) {
+    it(`preserves declaration impact without Git diff prefixes (scoped=${scoped})`, async () => {
+      const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
+      const file = 'test file.js'
+      const source = 'it("edited", () => {\n  check(1)\n})\nit("sibling", fn)\n'
+      fs.writeFileSync(path.join(root, file), source)
+      git(root, ['add', '--', file])
+      git(root, ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+        'commit', '--no-verify', '-m', 'add tests'])
+      const base = git(root, ['rev-parse', 'HEAD'])
+      git(root, ['config', 'diff.noprefix', 'true'])
+      fs.writeFileSync(path.join(root, file), source.replace('check(1)', 'check(2)'))
+      assert.match(git(root, ['diff', '-U0']), /^diff --git test file.js test file.js/m)
+      const files = await getModifiedFilesForCheckout({
+        testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': base },
+        gitRoot: root,
+        testFramework: 'playwright',
+        candidateFiles: scoped ? [file] : undefined,
+        getUserProvidedGitMetadata: () => ({}),
+      })
+      assert.deepStrictEqual(files, { [file]: [2] })
+    })
+  }
+
+  it('uses the tested merge checkout for line numbers when the PR base is pinned', async () => {
+    const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
+    const original = 'it("edited", () => {\n  check(1)\n})\nit("sibling", fn)\n'
+    const head = original.replace('check(1)', 'check(2)')
+    const insert = 'it("inserted", () => {\n  setup()\n})\n'
+    const commit = (ref, parents, source) =>
+      `commit refs/heads/${ref}\ncommitter Test <test@example.com> 1700000001 +0000\ndata 4\ntest\n` +
+      `${parents}\nM 100644 inline spec.js\ndata ${source.length}\n${source}\n`
+    git(root, ['fast-import', '--quiet'],
+      commit('base', 'from refs/heads/juan-fernandez/test', original) +
+      commit('main-tip', 'from refs/heads/base', insert + original) +
+      commit('pr-head', 'from refs/heads/base', head) +
+      commit('pr-merge', 'from refs/heads/main-tip\nmerge refs/heads/pr-head', insert + head))
+    git(root, ['switch', '--quiet', 'pr-merge'])
+    const mergeSha = git(root, ['rev-parse', 'HEAD'])
+    const files = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': mergeSha,
+        'ci.git.merge_commit_sha': mergeSha,
+        'git.commit.head.sha': git(root, ['rev-parse', 'pr-head']),
+        'git.pull_request.base_branch_sha': git(root, ['rev-parse', 'base']),
+        'git.pull_request.base_branch_head_sha': git(root, ['rev-parse', 'main-tip']),
+      },
+      gitRoot: root,
+      testFramework: 'mocha',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    const impact = getTestImpact(path.join(root, 'spec.js'), files['spec.js'])
+    assert.strictEqual(impact[4], true)
+    assert.strictEqual(impact[7], false)
   })
 
   it('resolves PR merge commits via parent diff on shallow checkouts without fetching base branches', async () => {
@@ -1266,7 +1323,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'line-v4',
+          'line-v5',
           null,
         ])
         cacheFilePaths.push(getCachePath(expectedKey))
@@ -1313,7 +1370,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'line-v4',
+          'line-v5',
           null,
         ])
         cacheFilePaths.push(getCachePath(newExpectedKey))

@@ -446,6 +446,8 @@ function getLatestCommits (commitSha, cwd) {
  */
 function buildDiffFlags (baseCommit, targetCommit, options) {
   const flags = ['-c', 'core.quotepath=false', 'diff', options?.nameOnly ? '--name-only' : '-U0', '--no-renames']
+  // The patch reader expects stable prefixes even with diff.noprefix or diff.mnemonicPrefix.
+  if (!options?.nameOnly) flags.push('--src-prefix=a/', '--dst-prefix=b/')
   if (options?.fullIndex) flags.push('--full-index')
   flags.push(baseCommit)
   if (targetCommit) {

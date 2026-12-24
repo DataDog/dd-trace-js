@@ -55,14 +55,28 @@ describe('Cypress selected checkout context', () => {
       const getMergeBaseAsync = sinon.stub().resolves('base-sha')
       const relative = 'cypress/e2e/test.cy.js'
       const file = `ui/${relative}`
+      const original = 'a'.repeat(40)
+      const getGitBlobsAsync = sinon.stub().resolves(new Map([[original, '\n'.repeat(6) + 'it("before", fn)\n']]))
+      const getRevParseAsync = sinon.stub().resolves('head-sha')
+      const hasWorkingTreeChangesAsync = sinon.stub().resolves(false)
       const getGitDiffAsync = sinon.stub()
       getGitDiffAsync.onFirstCall().resolves(`${file}\nsrc/unrelated.js\n`)
-      getGitDiffAsync.onSecondCall().resolves(`diff --git a/${file} b/${file}\n@@ -3 +7,2 @@\n`)
+      getGitDiffAsync.onSecondCall().resolves([
+        `diff --git a/${file} b/${file}`,
+        `index ${original}..${'b'.repeat(40)} 100644`,
+        '@@ -7 +7,2 @@',
+        '-it("before", fn)',
+        '+it("after", () => {',
+        '+})',
+      ].join('\n'))
       const { getModifiedFilesForCheckout } = proxyquire('../../packages/dd-trace/src/plugins/util/test', {
         './git': {
+          getGitBlobsAsync,
           getGitRemoteNameAsync,
+          getRevParseAsync,
           getSourceBranchAsync,
           hasLocalGitObjectAsync,
+          hasWorkingTreeChangesAsync,
           getMergeBaseAsync,
           getGitDiffAsync,
         },
@@ -91,6 +105,9 @@ describe('Cypress selected checkout context', () => {
       sinon.assert.calledTwice(getGitDiffAsync)
       sinon.assert.calledWithMatch(getGitDiffAsync.firstCall, 'base-sha', 'head-sha', root, { nameOnly: true })
       sinon.assert.calledWithMatch(getGitDiffAsync.secondCall, 'base-sha', 'head-sha', root, { paths: [file] })
+      sinon.assert.calledOnceWithExactly(getGitBlobsAsync, [original], root)
+      sinon.assert.calledOnceWithExactly(getRevParseAsync, 'HEAD', root)
+      sinon.assert.calledOnceWithExactly(hasWorkingTreeChangesAsync, root)
       if (hasBaseSha) {
         sinon.assert.notCalled(getGitRemoteNameAsync)
         sinon.assert.notCalled(getSourceBranchAsync)
