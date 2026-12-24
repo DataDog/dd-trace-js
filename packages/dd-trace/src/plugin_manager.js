@@ -14,6 +14,7 @@ const log = require('./log')
 const TEST_OPTIMIZATION_PLUGINS = new Set([
   'jest',
   'vitest',
+  'rstest',
   'cucumber',
   'mocha',
   'playwright',

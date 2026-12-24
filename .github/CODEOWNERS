@@ -149,6 +149,7 @@
 /packages/datadog-plugin-cucumber/ @DataDog/ci-app-libraries
 /packages/datadog-plugin-cypress/ @DataDog/ci-app-libraries
 /packages/datadog-plugin-playwright/ @DataDog/ci-app-libraries
+/packages/datadog-plugin-rstest/ @DataDog/ci-app-libraries
 /packages/datadog-plugin-vitest/ @DataDog/ci-app-libraries
 /packages/datadog-plugin-nyc/ @DataDog/ci-app-libraries
 /packages/dd-trace/src/plugins/util/git.js @DataDog/ci-app-libraries
@@ -195,6 +196,9 @@
 /packages/datadog-instrumentations/src/cucumber.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/src/cypress.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/src/playwright.js @DataDog/ci-app-libraries
+/packages/datadog-instrumentations/src/rstest.js @DataDog/ci-app-libraries
+/packages/datadog-instrumentations/src/rstest-main.js @DataDog/ci-app-libraries
+/packages/datadog-instrumentations/src/rstest-util.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/src/vitest.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/src/vitest-main.js @DataDog/ci-app-libraries
 /packages/datadog-instrumentations/src/vitest-main-no-worker-init.js @DataDog/ci-app-libraries
@@ -221,6 +225,7 @@
 /integration-tests/jest/ @DataDog/ci-app-libraries
 /integration-tests/mocha/ @DataDog/ci-app-libraries
 /integration-tests/playwright/ @DataDog/ci-app-libraries
+/integration-tests/rstest/ @DataDog/ci-app-libraries
 /integration-tests/vitest/ @DataDog/ci-app-libraries
 /integration-tests/webdriverio/ @DataDog/ci-app-libraries
 /integration-tests/vitest.config.mjs @DataDog/ci-app-libraries

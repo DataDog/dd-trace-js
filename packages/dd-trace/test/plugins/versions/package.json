@@ -90,6 +90,8 @@
     "@prisma/adapter-pg": "7.10.1",
     "@prisma/client": "7.10.1",
     "@redis/client": "6.4.0",
+    "@rstest/core": "0.12.6",
+    "@rstest/coverage-v8": "0.12.6",
     "@smithy/core": "3.43.3",
     "@smithy/node-http-handler": "4.14.2",
     "@smithy/smithy-client": "4.15.2",

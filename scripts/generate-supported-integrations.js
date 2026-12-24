@@ -24,6 +24,7 @@ const {
   getLatestPlaywrightSpecifier,
   oldest: oldestPlaywrightVersion,
 } = require('../integration-tests/playwright/versions')
+const { getRstestVersions } = require('../integration-tests/rstest/versions')
 const seleniumVersions = require('../integration-tests/selenium/versions')
 const { getVitestVersions } = require('../integration-tests/vitest/versions')
 const { getWebdriverioVersions } = require('../integration-tests/webdriverio/versions')
@@ -40,6 +41,7 @@ const FRAMEWORK_PACKAGES = {
   playwright: '@playwright/test,playwright',
   cucumber: '@cucumber/cucumber',
   cypress: 'cypress',
+  rstest: '@rstest/core',
   selenium: 'selenium-webdriver',
   vitest: 'vitest',
   webdriverio: '@wdio/local-runner',
@@ -512,7 +514,12 @@ function readTestDeclarations (dependency, integration, plugins) {
  */
 function readFrameworkVersions (framework, selector, nodeVersion) {
   if (framework === 'selenium') return seleniumVersions
-  if (framework === 'vitest') {
+  if (framework === 'rstest') {
+    const versions = getRstestVersions()
+    if (selector === 'all') return versions
+    if (selector === 'oldest') return [versions[0]]
+    if (selector === 'latest') return [versions.at(-1)]
+  } else if (framework === 'vitest') {
     const versions = getVitestVersions(semver.major(nodeVersion))
     if (selector === 'all') return versions
     if (selector === 'oldest') return [versions[0]]

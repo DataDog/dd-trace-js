@@ -1,0 +1,125 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const path = require('node:path')
+const { pathToFileURL } = require('node:url')
+
+const {
+  createSourceMapCoverageResolver,
+  getRstestTestName,
+  isRepositorySourceFile,
+  mapRstestStatus,
+  normalizeRstestError,
+  stripDatadogBootstrapFromNodeOptions,
+} = require('../../datadog-instrumentations/src/rstest-util')
+
+describe('datadog-plugin-rstest utilities', () => {
+  describe('getRstestTestName', () => {
+    it('returns the bare test name when there are no parent suites', () => {
+      assert.strictEqual(getRstestTestName('adds numbers'), 'adds numbers')
+      assert.strictEqual(getRstestTestName('adds numbers', []), 'adds numbers')
+    })
+
+    it('joins parent describe names with spaces', () => {
+      assert.strictEqual(
+        getRstestTestName('adds numbers', ['math', 'addition']),
+        'math addition adds numbers'
+      )
+    })
+  })
+
+  describe('mapRstestStatus', () => {
+    it('maps Rstest statuses to Datadog statuses', () => {
+      assert.strictEqual(mapRstestStatus('pass'), 'pass')
+      assert.strictEqual(mapRstestStatus('fail'), 'fail')
+      assert.strictEqual(mapRstestStatus('skip'), 'skip')
+      assert.strictEqual(mapRstestStatus('todo'), 'skip')
+      assert.strictEqual(mapRstestStatus(undefined), 'skip')
+    })
+  })
+
+  describe('normalizeRstestError', () => {
+    it('preserves Error instances', () => {
+      const err = new TypeError('bad arg')
+      assert.strictEqual(normalizeRstestError(err), err)
+    })
+
+    it('normalizes serialized error objects', () => {
+      const normalized = normalizeRstestError({
+        name: 'AssertionError',
+        message: 'expected 1 to be 2',
+        stack: 'AssertionError: expected 1 to be 2\n    at foo.test.ts:4:10',
+      })
+      assert.ok(normalized instanceof Error)
+      assert.strictEqual(normalized.name, 'AssertionError')
+      assert.strictEqual(normalized.message, 'expected 1 to be 2')
+      assert.match(normalized.stack, /foo\.test\.ts:4:10/)
+    })
+
+    it('returns undefined for empty input', () => {
+      assert.strictEqual(normalizeRstestError(undefined), undefined)
+      assert.strictEqual(normalizeRstestError(null), undefined)
+    })
+  })
+
+  describe('stripDatadogBootstrapFromNodeOptions', () => {
+    it('strips dd-trace preload flags while preserving user flags', () => {
+      const result = stripDatadogBootstrapFromNodeOptions(
+        '--max-old-space-size=4096 --import dd-trace/register.js -r dd-trace/ci/init --enable-source-maps'
+      )
+      assert.strictEqual(result, '--max-old-space-size=4096 --enable-source-maps')
+    })
+
+    it('strips equals-delimited dd-trace flags', () => {
+      const result = stripDatadogBootstrapFromNodeOptions(
+        '--require=dd-trace/ci/init --import=dd-trace/register.js --trace-warnings'
+      )
+      assert.strictEqual(result, '--trace-warnings')
+    })
+
+    it('leaves NODE_OPTIONS unchanged when no dd-trace bootstrap is present', () => {
+      const input = '--max-old-space-size=2048 --enable-source-maps'
+      assert.strictEqual(stripDatadogBootstrapFromNodeOptions(input), input)
+    })
+  })
+
+  describe('createSourceMapCoverageResolver', () => {
+    it('maps executed offsets in bundled Rstest chunks back to repository source files', () => {
+      const repoRoot = '/repo'
+      const distPath = '/repo/node_modules/.rstest-temp/math.test.mjs'
+      const resolver = createSourceMapCoverageResolver(repoRoot)
+
+      // Generated line 0 -> src/math.ts, generated line 1 -> src/other.ts
+      const code = 'export const a = 1;\nexport const b = 2;\n'
+      const sourceMap = JSON.stringify({
+        version: 3,
+        sources: ['../../src/math.ts', '../../src/other.ts'],
+        names: [],
+        mappings: 'AAAA;ACAA',
+      })
+
+      resolver.registerAsset(distPath, code, sourceMap)
+
+      const resolved = resolver.resolveCoverageEntries([
+        { url: pathToFileURL(distPath).href, offsets: [0] },
+      ])
+      assert.deepStrictEqual(resolved, [path.resolve(repoRoot, 'src/math.ts')])
+
+      resolver.registerEntryAssets('/repo/test/math.test.ts', [distPath])
+      assert.deepStrictEqual(
+        resolver.getStaticEntryFiles('/repo/test/math.test.ts').sort(),
+        [path.resolve(repoRoot, 'src/math.ts'), path.resolve(repoRoot, 'src/other.ts')].sort()
+      )
+    })
+
+    it('excludes node_modules, .rstest-temp, and explicitly excluded paths', () => {
+      const repoRoot = '/repo'
+      const excluded = new Set(['/repo/ci/rstest-setup.mjs'])
+      assert.strictEqual(isRepositorySourceFile('/repo/src/a.ts', repoRoot, excluded), true)
+      assert.strictEqual(isRepositorySourceFile('/repo/node_modules/foo/index.js', repoRoot, excluded), false)
+      assert.strictEqual(isRepositorySourceFile('/repo/.rstest-temp/a.mjs', repoRoot, excluded), false)
+      assert.strictEqual(isRepositorySourceFile('/repo/ci/rstest-setup.mjs', repoRoot, excluded), false)
+      assert.strictEqual(isRepositorySourceFile('/outside/a.ts', repoRoot, excluded), false)
+    })
+  })
+})

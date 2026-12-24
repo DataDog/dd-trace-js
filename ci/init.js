@@ -83,7 +83,8 @@ if (isTestWorker) {
 }
 
 const skipVitestWorkerInit = shouldSkipVitestWorkerInit()
-const shouldInitializeTracer = shouldInit && !skipVitestWorkerInit
+const skipRstestWorkerInit = shouldSkipRstestWorkerInit()
+const shouldInitializeTracer = shouldInit && !skipVitestWorkerInit && !skipRstestWorkerInit
 const tracer = shouldInitializeTracer
   ? require('../packages/dd-trace')
   : createLazyNoopTracer()
@@ -155,6 +156,10 @@ function createLazyNoopTracer () {
 function shouldSkipVitestWorkerInit () {
   return getValueFromEnvSources('DD_VITEST_WORKER') &&
     isVitestNoWorkerInitActive()
+}
+
+function shouldSkipRstestWorkerInit () {
+  return Boolean(getValueFromEnvSources('DD_RSTEST_WORKER'))
 }
 
 function isVitestNoWorkerInitActive () {

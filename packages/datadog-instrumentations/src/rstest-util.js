@@ -1,0 +1,618 @@
+'use strict'
+
+const fs = require('node:fs')
+const { SourceMap } = require('node:module')
+const path = require('node:path')
+const { fileURLToPath } = require('node:url')
+
+const { channel } = require('dc-polyfill')
+
+const { getValueFromEnvSources } = require('../../dd-trace/src/config/helper')
+
+const sessionStartCh = channel('ci:rstest:session:start')
+const sessionFinishCh = channel('ci:rstest:session:finish')
+const sessionConfigCh = channel('ci:rstest:session:configuration')
+const libraryConfigCh = channel('ci:rstest:library-configuration')
+const knownTestsCh = channel('ci:rstest:known-tests')
+const modifiedFilesCh = channel('ci:rstest:modified-files')
+const testManagementTestsCh = channel('ci:rstest:test-management-tests')
+const skippableSuitesCh = channel('ci:rstest:test-suite:skippable')
+const itrSkippedSuitesCh = channel('ci:rstest:itr:skipped-suites')
+const coverageReportCh = channel('ci:rstest:coverage-report')
+
+const testSuiteStartCh = channel('ci:rstest:test-suite:start')
+const testSuiteErrorCh = channel('ci:rstest:test-suite:error')
+const testSuiteFinishCh = channel('ci:rstest:test-suite:finish')
+
+const testStartCh = channel('ci:rstest:test:start')
+const testFinishTimeCh = channel('ci:rstest:test:finish-time')
+const testPassCh = channel('ci:rstest:test:pass')
+const testSkipCh = channel('ci:rstest:test:skip')
+const testErrorCh = channel('ci:rstest:test:error')
+
+const DD_TRACE_ROOT = path.resolve(__dirname, '..', '..', '..')
+const DD_TRACE_REAL_ROOT = realpath(DD_TRACE_ROOT)
+const DATADOG_BOOTSTRAP_RELATIVE_PATHS = [
+  'register',
+  'register.js',
+  'register.mjs',
+  'loader-hook.mjs',
+  'initialize.mjs',
+  'init',
+  'init.js',
+  'ci/init',
+  'ci/init.js',
+]
+const DATADOG_BOOTSTRAPS = new Set(
+  DATADOG_BOOTSTRAP_RELATIVE_PATHS.map(relativePath => `dd-trace/${relativePath}`)
+)
+const DATADOG_BOOTSTRAP_PATHS = new Set()
+for (const root of new Set([DD_TRACE_ROOT, DD_TRACE_REAL_ROOT])) {
+  for (const relativePath of DATADOG_BOOTSTRAP_RELATIVE_PATHS) {
+    DATADOG_BOOTSTRAP_PATHS.add(
+      normalizeFilePath(path.resolve(root, relativePath))
+    )
+  }
+}
+const NODE_OPTION_FLAGS = new Set([
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--experimental_loader',
+  '--require',
+  '-r',
+])
+const NODE_OPTIONS_QUOTE_RE = /[\s"\\]/
+const INLINE_SOURCE_MAP_RE = /\/\/[#@]\s*sourceMappingURL=data:application\/json[^,]*;base64,([^\s]+)/
+const RSTEST_TEMP_SEGMENT_RE = /(?:^|[/\\])\.rstest-temp(?:[/\\]|$)/
+const NODE_MODULES_SEGMENT_RE = /(?:^|[/\\])node_modules(?:[/\\]|$)/
+
+/**
+ * Resolves symlinks for a path, falling back to the original path on error.
+ *
+ * @param {string} filePath
+ */
+function realpath (filePath) {
+  try {
+    return fs.realpathSync(filePath)
+  } catch {
+    return filePath
+  }
+}
+
+/**
+ * Normalizes a file path to forward slashes for cross-platform comparisons.
+ *
+ * @param {string} filePath
+ */
+function normalizeFilePath (filePath) {
+  const normalized = path.normalize(filePath).replaceAll('\\', '/')
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+/**
+ * Converts a `file://` URL or filesystem path to a normalized filesystem path.
+ *
+ * @param {string} value
+ */
+function toFilesystemPath (value) {
+  if (typeof value !== 'string' || !value) return ''
+  if (value.startsWith('file://')) {
+    try {
+      return fileURLToPath(value)
+    } catch {
+      return ''
+    }
+  }
+  return value
+}
+
+/**
+ * Builds the Datadog test name by joining enclosing `describe` names and the test case name.
+ *
+ * @param {string} name
+ * @param {string[]} [parentNames]
+ */
+function getRstestTestName (name, parentNames) {
+  if (Array.isArray(parentNames) && parentNames.length > 0) {
+    return `${parentNames.join(' ')} ${name}`
+  }
+  return name
+}
+
+/**
+ * Normalizes a serialized Rstest error into an `Error` object suitable for span error tagging.
+ *
+ * @param {unknown} rawError
+ * @returns {Error|undefined}
+ */
+function normalizeRstestError (rawError) {
+  if (!rawError) return
+
+  if (rawError instanceof Error) {
+    return rawError
+  }
+
+  if (typeof rawError === 'string') {
+    const err = new Error(rawError)
+    err.stack = ''
+    return err
+  }
+
+  if (typeof rawError === 'object') {
+    const errObj = /** @type {Record<string, unknown>} */ (rawError)
+    const message = typeof errObj.message === 'string'
+      ? errObj.message
+      : typeof errObj.stack === 'string'
+        ? errObj.stack.split('\n')[0]
+        : 'Test failed'
+    const err = new Error(message)
+    err.name = typeof errObj.name === 'string' && errObj.name ? errObj.name : 'Error'
+    if (typeof errObj.stack === 'string') {
+      err.stack = errObj.stack
+    } else if (typeof errObj.fullStack === 'string') {
+      err.stack = errObj.fullStack
+    } else {
+      err.stack = `${err.name}: ${err.message}`
+    }
+    return err
+  }
+
+  return new Error(String(rawError))
+}
+
+/**
+ * Maps an Rstest `TestResult.status` value to a Datadog test status.
+ *
+ * @param {string|undefined} status
+ * @returns {'pass'|'fail'|'skip'}
+ */
+function mapRstestStatus (status) {
+  if (status === 'pass') return 'pass'
+  if (status === 'fail') return 'fail'
+  return 'skip'
+}
+
+/**
+ * Checks whether a `NODE_OPTIONS` argument refers to a `dd-trace` bootstrap module.
+ *
+ * @param {string} value
+ */
+function isDatadogBootstrapTarget (value) {
+  if (!value) return false
+  if (DATADOG_BOOTSTRAPS.has(value)) return true
+
+  let fsPath = value
+  if (value.startsWith('file://')) {
+    try {
+      fsPath = fileURLToPath(value)
+    } catch {
+      return false
+    }
+  }
+  if (!path.isAbsolute(fsPath)) return false
+
+  const normalized = normalizeFilePath(fsPath)
+  if (DATADOG_BOOTSTRAP_PATHS.has(normalized)) return true
+  const resolvedReal = normalizeFilePath(realpath(fsPath))
+  return DATADOG_BOOTSTRAP_PATHS.has(resolvedReal)
+}
+
+/**
+ * Splits a `NODE_OPTIONS` string into tokens while respecting double quotes and escapes.
+ *
+ * @param {string} nodeOptions
+ * @returns {string[]}
+ */
+function tokenizeNodeOptions (nodeOptions) {
+  const tokens = []
+  let current = ''
+  let inQuotes = false
+  let hasToken = false
+
+  for (let i = 0; i < nodeOptions.length; i++) {
+    const char = nodeOptions[i]
+    if (char === '"' && !inQuotes) {
+      inQuotes = true
+      hasToken = true
+      continue
+    }
+    if (char === '"' && inQuotes) {
+      inQuotes = false
+      continue
+    }
+    if (char === '\\' && i + 1 < nodeOptions.length && (inQuotes || nodeOptions[i + 1] === ' ')) {
+      i++
+      current += nodeOptions[i]
+      hasToken = true
+      continue
+    }
+    if (!inQuotes && /\s/.test(char)) {
+      if (hasToken) {
+        tokens.push(current)
+        current = ''
+        hasToken = false
+      }
+      continue
+    }
+    current += char
+    hasToken = true
+  }
+
+  if (hasToken) {
+    tokens.push(current)
+  }
+  return tokens
+}
+
+/**
+ * Formats a `NODE_OPTIONS` token, quoting when needed.
+ *
+ * @param {string} token
+ */
+function formatNodeOptionToken (token) {
+  if (!NODE_OPTIONS_QUOTE_RE.test(token)) return token
+  return `"${token.replaceAll('\\', String.raw`\\`).replaceAll('"', String.raw`\"`)}"`
+}
+
+/**
+ * Removes `dd-trace` preload/import flags from `NODE_OPTIONS` so spawned Rstest workers
+ * do not re-load `dd-trace` or `import-in-the-middle`.
+ *
+ * @param {string|undefined} nodeOptions
+ * @returns {string|undefined}
+ */
+function stripDatadogBootstrapFromNodeOptions (nodeOptions) {
+  if (typeof nodeOptions !== 'string' || !nodeOptions.trim()) {
+    return nodeOptions
+  }
+
+  const tokens = tokenizeNodeOptions(nodeOptions)
+  const kept = []
+  let modified = false
+
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+    if (NODE_OPTION_FLAGS.has(token) && i + 1 < tokens.length) {
+      if (isDatadogBootstrapTarget(tokens[i + 1])) {
+        modified = true
+        i++
+        continue
+      }
+      kept.push(token, tokens[i + 1])
+      i++
+      continue
+    }
+
+    const eqIndex = token.indexOf('=')
+    if (eqIndex !== -1) {
+      const flag = token.slice(0, eqIndex)
+      const value = token.slice(eqIndex + 1)
+      if (NODE_OPTION_FLAGS.has(flag) && isDatadogBootstrapTarget(value)) {
+        modified = true
+        continue
+      }
+    }
+
+    kept.push(token)
+  }
+
+  if (!modified) return nodeOptions
+  let formatted = ''
+  for (let i = 0; i < kept.length; i++) {
+    if (i > 0) formatted += ' '
+    formatted += formatNodeOptionToken(kept[i])
+  }
+  return formatted
+}
+
+/**
+ * Builds an array of character offsets marking the start of each 0-indexed line in `code`.
+ *
+ * @param {string} code
+ * @returns {number[]}
+ */
+function buildLineStartOffsets (code) {
+  const offsets = [0]
+  for (let i = 0; i < code.length; i++) {
+    if (code.charCodeAt(i) === 10) {
+      offsets.push(i + 1)
+    }
+  }
+  return offsets
+}
+
+/**
+ * Converts a character offset in a script to a 0-indexed `{ line, column }` position.
+ *
+ * @param {number[]} lineOffsets
+ * @param {number} offset
+ * @returns {{ line: number, column: number }}
+ */
+function offsetToLineColumn (lineOffsets, offset) {
+  let low = 0
+  let high = lineOffsets.length - 1
+  while (low < high) {
+    const mid = (low + high + 1) >> 1
+    if (lineOffsets[mid] <= offset) {
+      low = mid
+    } else {
+      high = mid - 1
+    }
+  }
+  return { line: low, column: Math.max(0, offset - lineOffsets[low]) }
+}
+
+/**
+ * Extracts an inline base64 source map from generated JS code, if present.
+ *
+ * @param {string} code
+ * @returns {string|null}
+ */
+function extractInlineSourceMap (code) {
+  const match = INLINE_SOURCE_MAP_RE.exec(code)
+  if (!match) return null
+  try {
+    return Buffer.from(match[1], 'base64').toString('utf8')
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Checks whether a candidate file path is a real repository source file that should be
+ * reported in TIA per-suite code coverage.
+ *
+ * @param {string} filePath
+ * @param {string} repositoryRoot
+ * @param {Set<string>} [excludedPaths]
+ */
+function isRepositorySourceFile (filePath, repositoryRoot, excludedPaths) {
+  if (
+    !filePath ||
+    !repositoryRoot ||
+    filePath.startsWith('node:') ||
+    filePath.startsWith('webpack://') ||
+    filePath.startsWith('rspack://') ||
+    NODE_MODULES_SEGMENT_RE.test(filePath) ||
+    RSTEST_TEMP_SEGMENT_RE.test(filePath)
+  ) {
+    return false
+  }
+  const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(repositoryRoot, filePath)
+  const normalizedAbs = normalizeFilePath(absolutePath)
+  if (excludedPaths?.has(normalizedAbs)) {
+    return false
+  }
+  const relative = path.relative(repositoryRoot, absolutePath)
+  return Boolean(relative && !relative.startsWith('..') && !path.isAbsolute(relative))
+}
+
+/**
+ * Resolves a source-map `originalSource` entry to an absolute path on disk.
+ *
+ * @param {string} originalSource
+ * @param {string} mapDir
+ * @param {string} repositoryRoot
+ */
+function resolveSourceMapOriginalPath (originalSource, mapDir, repositoryRoot) {
+  if (!originalSource) return ''
+  let cleaned = originalSource
+  if (cleaned.startsWith('file://')) {
+    cleaned = toFilesystemPath(cleaned)
+  } else if (cleaned.startsWith('webpack:///') || cleaned.startsWith('rspack:///')) {
+    cleaned = cleaned.slice(cleaned.indexOf(':///') + 4)
+  }
+  const queryIndex = cleaned.indexOf('?')
+  if (queryIndex !== -1) {
+    cleaned = cleaned.slice(0, queryIndex)
+  }
+  if (!cleaned) return ''
+  if (path.isAbsolute(cleaned)) return path.normalize(cleaned)
+  return path.resolve(mapDir || repositoryRoot, cleaned)
+}
+
+/**
+ * @typedef {{
+ *   code: string,
+ *   rawMap: string,
+ *   mapDir: string,
+ *   lineOffsets?: number[],
+ *   sourceMap?: SourceMap | null,
+ * }} BundleAssetEntry
+ */
+
+/**
+ * Creates a cache that maps compiled Rstest bundle chunks + V8 executed offsets back to
+ * original repository source files using `node:module`'s `SourceMap`.
+ *
+ * @param {string} repositoryRoot
+ * @param {Set<string>} [excludedPaths]
+ */
+function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
+  /** @type {Map<string, BundleAssetEntry>} */
+  const bundleAssets = new Map()
+  /** @type {Map<string, Set<string>>} */
+  const staticSourcesByTestFile = new Map()
+
+  /**
+   * Registers a compiled JS asset and its source map from Rspack compilation stats.
+   *
+   * @param {string} distPath
+   * @param {string} code
+   * @param {string|null} rawMap
+   */
+  function registerAsset (distPath, code, rawMap) {
+    if (!distPath || typeof code !== 'string') return
+    const effectiveRawMap = rawMap || extractInlineSourceMap(code)
+    if (!effectiveRawMap) return
+    bundleAssets.set(normalizeFilePath(distPath), {
+      code,
+      rawMap: effectiveRawMap,
+      mapDir: path.dirname(distPath),
+    })
+  }
+
+  /**
+   * Records static repository source files referenced by a test entrypoint's compiled assets.
+   * Used as a non-intrusive fallback when `@rstest/coverage-v8` owns the worker inspector session.
+   *
+   * @param {string} testFilePath
+   * @param {string[]} assetDistPaths
+   */
+  function registerEntryAssets (testFilePath, assetDistPaths) {
+    if (!testFilePath || !Array.isArray(assetDistPaths)) return
+    const key = normalizeFilePath(testFilePath)
+    let sources = staticSourcesByTestFile.get(key)
+    if (!sources) {
+      sources = new Set()
+      staticSourcesByTestFile.set(key, sources)
+    }
+
+    for (const distPath of assetDistPaths) {
+      const asset = bundleAssets.get(normalizeFilePath(distPath))
+      if (!asset) continue
+      try {
+        const parsed = JSON.parse(asset.rawMap)
+        if (Array.isArray(parsed.sources)) {
+          for (const originalSource of parsed.sources) {
+            const resolved = resolveSourceMapOriginalPath(originalSource, asset.mapDir, repositoryRoot)
+            if (isRepositorySourceFile(resolved, repositoryRoot, excludedPaths)) {
+              sources.add(resolved)
+            }
+          }
+        }
+      } catch {}
+    }
+  }
+
+  /**
+   * Returns static repository source files recorded for a test entrypoint.
+   *
+   * @param {string} testFilePath
+   * @returns {string[]}
+   */
+  function getStaticEntryFiles (testFilePath) {
+    if (!testFilePath) return []
+    const sources = staticSourcesByTestFile.get(normalizeFilePath(testFilePath))
+    return sources ? [...sources] : []
+  }
+
+  /**
+   * Resolves V8 per-file coverage records emitted by `ci/rstest-setup.mjs` into
+   * absolute repository source file paths.
+   *
+   * @param {Array<{ url: string, offsets?: number[] }> | undefined} rawEntries
+   * @returns {string[]}
+   */
+  function resolveCoverageEntries (rawEntries) {
+    if (!Array.isArray(rawEntries) || rawEntries.length === 0) {
+      return []
+    }
+
+    const coveredFiles = new Set()
+
+    for (const entry of rawEntries) {
+      if (!entry || typeof entry.url !== 'string') continue
+      const fsPath = toFilesystemPath(entry.url)
+      if (!fsPath) continue
+
+      const normalizedPath = normalizeFilePath(fsPath)
+      const asset = bundleAssets.get(normalizedPath)
+
+      if (!asset) {
+        if (isRepositorySourceFile(fsPath, repositoryRoot, excludedPaths)) {
+          coveredFiles.add(path.normalize(fsPath))
+        }
+        continue
+      }
+
+      if (asset.sourceMap === undefined) {
+        try {
+          const parsed = JSON.parse(asset.rawMap)
+          asset.sourceMap = new SourceMap(parsed)
+          asset.lineOffsets = buildLineStartOffsets(asset.code)
+        } catch {
+          asset.sourceMap = null
+        }
+      }
+
+      if (!asset.sourceMap || !asset.lineOffsets) continue
+
+      const offsets = Array.isArray(entry.offsets) ? entry.offsets : []
+      for (const offset of offsets) {
+        if (typeof offset !== 'number' || offset < 0) continue
+        const { line, column } = offsetToLineColumn(asset.lineOffsets, offset)
+        const mapping = asset.sourceMap.findEntry(line, column)
+        const originalSource = mapping?.originalSource
+        if (!originalSource) continue
+        const resolved = resolveSourceMapOriginalPath(originalSource, asset.mapDir, repositoryRoot)
+        if (isRepositorySourceFile(resolved, repositoryRoot, excludedPaths)) {
+          coveredFiles.add(resolved)
+        }
+      }
+    }
+
+    return [...coveredFiles]
+  }
+
+  return {
+    getStaticEntryFiles,
+    registerAsset,
+    registerEntryAssets,
+    resolveCoverageEntries,
+  }
+}
+
+/**
+ * Resolves the `test.command` string for an Rstest run.
+ */
+function getRstestCommand () {
+  const argv = process.argv.slice(2)
+  if (argv.length > 0) {
+    return `rstest ${argv.join(' ')}`
+  }
+  return 'rstest run'
+}
+
+/**
+ * Checks whether debug logging is enabled via Datadog configuration.
+ */
+function isDebugEnabled () {
+  return Boolean(
+    getValueFromEnvSources('DD_TRACE_DEBUG') ||
+    getValueFromEnvSources('DD_TRACE_LOG_LEVEL', true) === 'debug'
+  )
+}
+
+module.exports = {
+  coverageReportCh,
+  createSourceMapCoverageResolver,
+  getRstestCommand,
+  getRstestTestName,
+  isDebugEnabled,
+  isRepositorySourceFile,
+  itrSkippedSuitesCh,
+  knownTestsCh,
+  libraryConfigCh,
+  mapRstestStatus,
+  modifiedFilesCh,
+  normalizeFilePath,
+  normalizeRstestError,
+  realpath,
+  sessionConfigCh,
+  sessionFinishCh,
+  sessionStartCh,
+  skippableSuitesCh,
+  stripDatadogBootstrapFromNodeOptions,
+  testErrorCh,
+  testFinishTimeCh,
+  testManagementTestsCh,
+  testPassCh,
+  testSkipCh,
+  testStartCh,
+  testSuiteErrorCh,
+  testSuiteFinishCh,
+  testSuiteStartCh,
+  toFilesystemPath,
+}

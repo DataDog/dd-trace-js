@@ -720,3 +720,45 @@ jobs:
       - uses: ./.github/actions/coverage
         with:
           flags: test-optimization-vitest-browser-${{ matrix.version }}
+
+  integration-rstest:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [oldest, latest]
+        spec:
+          - rstest.core
+        rstest-version: [latest]
+    name: >-
+      integration-rstest (node-${{ matrix.version }}, ${{ matrix.spec }},
+      rstest-${{ matrix.rstest-version }})
+    env:
+      DD_SERVICE: dd-trace-js-integration-tests
+      DD_CIVISIBILITY_AGENTLESS_ENABLED: 1
+      OPTIONS_OVERRIDE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/dd-wif
+        id: dd-wif
+        with:
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+        continue-on-error: true
+      - uses: ./.github/actions/node
+        with:
+          version: ${{ matrix.version }}
+      - uses: ./.github/actions/install
+      - run: npm run test:unit:plugins
+        env:
+          PLUGINS: rstest
+      - run: npm run test:integration:rstest:coverage
+        env:
+          NODE_OPTIONS: "-r ./ci/init"
+          SPEC: ${{ matrix.spec }}
+          RSTEST_VERSION: ${{ matrix.rstest-version }}
+          DD_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
+      - uses: ./.github/actions/coverage
+        with:
+          flags: test-optimization-rstest-${{ matrix.version }}
