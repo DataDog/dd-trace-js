@@ -1174,9 +1174,9 @@ describe('vitest main instrumentation', () => {
       const harness = createVitestMainHarness({
         libraryConfig: { isImpactedTestsEnabled: true },
         modifiedFiles: { 'types.test-d.ts': [4], 'other.ts': [1] },
-        getUnchangedTestTitles (file, lines) {
-          inspected.push([file, lines])
-          return { 7: 'unchanged' }
+        getUnchangedTestTitles (file, lines, includeRows) {
+          inspected.push([file, lines, includeRows])
+          return { 7: 'unchanged', 8: { prefix: 'row ', start: 3, open: 16 }, changed: ['changed', 'row 3'] }
         },
       })
       class Typechecker {
@@ -1188,6 +1188,15 @@ describe('vitest main instrumentation', () => {
                 { type: 'test', name: 'changed', location: { line: 3 } },
                 { type: 'test', name: 'unchanged', location: { line: 7 } },
                 { type: 'test', name: 'shifted', location: { line: 7 } },
+                { type: 'test', name: 'row 1', location: { line: 8, column: 3 } },
+                { type: 'test', name: 'row 2', location: { line: 8, column: 16 } },
+                { type: 'test', name: 'row 3', location: { line: 8, column: 3 } },
+                { type: 'test', name: 'other 1', location: { line: 8, column: 3 } },
+                { type: 'test', name: 'row 4', location: { line: 8, column: 2 } },
+                { type: 'test', name: 'row 5', location: { line: 8, column: 17 } },
+                { type: 'test', name: 'row 6', each: true, location: { line: 8, column: 17 } },
+                { type: 'test', name: 'row 7', each: true, location: { line: 8, column: 18 } },
+                { type: 'test', name: 'row 8', location: { line: 8 } },
                 { type: 'test', name: 'unknown declaration', location: { line: 10 } },
                 { type: 'test', name: 'missing location' },
               ],
@@ -1205,11 +1214,20 @@ describe('vitest main instrumentation', () => {
 
       const [request] = harness.modifiedFilesRequests
       assert.deepStrictEqual(request.candidateFiles, ['types.test-d.ts', 'untouched.test-d.ts'])
-      assert.deepStrictEqual(inspected, [['/repo/types.test-d.ts', [4]]])
+      assert.deepStrictEqual(inspected, [['/repo/types.test-d.ts', [4], true]])
       assert.deepStrictEqual(harness.testStartPayloads.map(({ testName, isModified }) => [testName, isModified]), [
         ['changed', true],
         ['unchanged', false],
         ['shifted', true],
+        ['row 1', false],
+        ['row 2', false],
+        ['row 3', true],
+        ['other 1', true],
+        ['row 4', true],
+        ['row 5', true],
+        ['row 6', false],
+        ['row 7', true],
+        ['row 8', true],
         ['unknown declaration', true],
         ['missing location', true],
         ['unchanged file', false],

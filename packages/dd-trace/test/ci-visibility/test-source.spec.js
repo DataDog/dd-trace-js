@@ -154,6 +154,30 @@ describe('Test Optimization declaration ranges', () => {
     assert.deepStrictEqual(getUnchangedTestTitles('spec.js', [2]), { 3: 'literal' })
   })
 
+  it('sends one row guard per unambiguous call site, retaining changed literal identities', () => {
+    const { getUnchangedTestTitles } = lookup([
+      'test.each([',
+      '  1, 2',
+      '])("row %i", fn)',
+      'test("row 3", fn)',
+      'test.each(rows)("%s", fn)',
+      'test.each(rows)("case %s", fn); test.each(rows)("other %s", fn)',
+      // eslint-disable-next-line no-template-curly-in-string -- parsed as source, not evaluated here
+      'test(`computed ${value}`, fn)',
+    ].join('\n'))
+    const file = 'spec.js'
+    const titles = getUnchangedTestTitles(file, [4], true)
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(titles)), {
+      1: { prefix: 'row ', start: 1, open: 22 },
+      3: { prefix: 'row ', start: 3, open: 3 },
+      changed: ['row 3'],
+    })
+    assert.deepStrictEqual(getUnchangedTestTitles(file, [4]), {})
+    for (const line of [2, 5, 6, 7]) {
+      assert.deepStrictEqual(getUnchangedTestTitles(file, [line], true), {})
+    }
+  })
+
   it('excludes resolved duplicate titles only when every matching declaration is unchanged', () => {
     const { getTestDeclaration, getUnchangedTestTitles, isTestImpacted, readFileSync } = lookup([
       'describe("first", () => {',

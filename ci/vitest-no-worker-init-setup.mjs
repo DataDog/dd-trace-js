@@ -747,9 +747,14 @@ export function setup () {
 
   function isEarlyFlakeDetectionTest (task, testSuite, testName) {
     if (!isEarlyFlakeDetectionEnabled || earlyFlakeDetectionRetries <= 0) return false
+    // Browser Mode cannot import vitest-util. Match getVitestTestProperties in the reporter.
     const unchangedTitles = getFileProperties(task)?.unchangedTitles
-    const modified = unchangedTitles && (!task.location || unchangedTitles[task.location.line] !== task.name)
-    return modified || isNewTest(testSuite, testName)
+    const title = unchangedTitles && task.location && unchangedTitles[task.location.line]
+    const unchanged = typeof title === 'string'
+      ? title === task.name
+      : title && task.location.column >= title.start && task.location.column <= title.open + (task.each ? 1 : 0) &&
+        task.name.startsWith(title.prefix) && !unchangedTitles.changed.includes(task.name)
+    return (unchangedTitles && !unchanged) || isNewTest(testSuite, testName)
   }
 
   /**

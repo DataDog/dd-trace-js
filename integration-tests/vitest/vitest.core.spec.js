@@ -685,9 +685,13 @@ versions.forEach((version) => {
       run(`retries only modified and new tests in a changed file with EFD (${mode})`, async () => {
         const suite = 'ci-visibility/vitest-tests/concurrent-impacted-test.mjs'
         const modified = 'concurrent impacted test can mark first concurrent impacted test'
-        const unchanged = 'concurrent impacted test can mark second concurrent impacted test'
+        const unchanged = [
+          'concurrent impacted test can mark second concurrent impacted test',
+          'concurrent impacted test row 1',
+          'concurrent impacted test row 2',
+        ]
         const newTest = 'concurrent impacted test can mark a non-concurrent impacted test in the same suite'
-        receiver.setKnownTests({ vitest: { [suite]: [modified, unchanged] } })
+        receiver.setKnownTests({ vitest: { [suite]: [modified, ...unchanged] } })
         receiver.setSettings({
           impacted_tests_enabled: true,
           known_tests_enabled: true,
@@ -719,11 +723,11 @@ versions.forEach((version) => {
             payloads => {
               const events = payloads.flatMap(({ payload }) => payload.events)
               const { tests } = assertCompleteTestSessionTrace(events, testOutput)
-              for (const name of [modified, unchanged, newTest]) {
+              for (const name of [modified, ...unchanged, newTest]) {
                 const attempts = tests.filter(test => test.meta[TEST_NAME] === name)
                 const retries = attempts.filter(test => test.meta[TEST_IS_RETRY] === 'true')
                 assert.strictEqual(attempts.length - retries.length, 1, name)
-                assert.strictEqual(retries.length, name === unchanged ? 0 : 2, name)
+                assert.strictEqual(retries.length, unchanged.includes(name) ? 0 : 2, name)
                 for (const { meta } of attempts) {
                   assert.strictEqual(meta[TEST_STATUS], 'pass', name)
                   assert.strictEqual(meta[TEST_IS_MODIFIED], name === modified ? 'true' : undefined, name)

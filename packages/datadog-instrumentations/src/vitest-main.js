@@ -221,7 +221,7 @@ function getTestFilepaths (ctx, testSpecifications) {
  *   testSuite?: string,
  *   knownTests?: string[],
  *   testManagementTests?: Record<string, VitestTestManagementProperties>,
- *   unchangedTitles?: Record<number, string>
+ *   unchangedTitles?: import('../../dd-trace/src/ci-visibility/test-source').UnchangedTestTitles
  * }} VitestTestProperties
  */
 
@@ -567,7 +567,7 @@ function getTestPropertiesByFilepath (
       }
       const modifiedLines = modifiedFiles?.[testSuite]
       if (modifiedLines) {
-        testProperties.unchangedTitles = getUnchangedTestTitles(realTestFilepath, modifiedLines)
+        testProperties.unchangedTitles = getUnchangedTestTitles(realTestFilepath, modifiedLines, true)
       }
       testPropertiesByFilepath[realTestFilepath] = testProperties
     }

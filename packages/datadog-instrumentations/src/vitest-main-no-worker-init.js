@@ -1179,6 +1179,7 @@ function createTaskFromReportedTask (reportedTask, file, suite) {
     type: reportedTask.type,
     name: reportedTask.name || reportedTask.relativeModuleId || reportedTask.moduleId,
     location: reportedTask.location,
+    each: reportedTask.options?.each,
     mode: reportedTask.options?.mode,
     meta: getReportedTaskMeta(reportedTask),
     result: getReportedTaskResult(reportedTask),

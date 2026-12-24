@@ -11,7 +11,12 @@ const modifiers = new Set(['only', 'skip', 'todo', 'concurrent', 'sequential', '
 const factories = new Set(['each', 'for', 'skipIf', 'runIf'])
 
 /**
- * @typedef {{ line: number, callLine: number, endLine: number, title?: string, prefix?: string }} Declaration
+ * @typedef {{
+ *   line: number, callLine: number, endLine: number, title?: string, prefix?: string, isRow: boolean
+ * }} Declaration
+ * @typedef {Record<number, string | { prefix: string, start: number, open: number }> & {
+ *   changed?: string[]
+ * }} UnchangedTestTitles
  */
 
 function clearTestSourceCache () {
@@ -141,18 +146,29 @@ function isTestImpacted (file, lines, location, title) {
  * is also sent to Vitest workers, which cannot consult the source index in Browser Mode.
  * @param {string} file
  * @param {number[] | undefined} lines
- * @returns {Record<number, string> | undefined}
+ * @param {boolean} [includeRows]
+ * @returns {UnchangedTestTitles | undefined}
  */
-function getUnchangedTestTitles (file, lines) {
+function getUnchangedTestTitles (file, lines, includeRows = false) {
   const impact = getTestImpact(file, lines)
   if (!impact) return
   const unchanged = {}
-  const { changedTitles, declarations } = getSource(file)
+  const { changedTitles, declarations, calls } = getSource(file)
   if (changedTitles.has(undefined)) return unchanged
   for (const { line, callLine, title } of declarations) {
     if (title === undefined || changedTitles.has(title)) continue
     unchanged[line] = title
     unchanged[callLine] = title
+  }
+  if (includeRows) {
+    for (const [line, candidates] of calls) {
+      if (candidates.length !== 1) continue
+      const [{ start, open, declaration }] = candidates
+      if (!declaration.isRow || !declaration.prefix) continue
+      // A generated location may put a changed literal under an unchanged row's prefix.
+      unchanged.changed ??= [...changedTitles]
+      unchanged[line] = { prefix: declaration.prefix, start, open }
+    }
   }
   return unchanged
 }
@@ -296,15 +312,17 @@ function indexCalls (file, source) {
     // Row titles are expanded by the runner. The stable prefix can rule out a mismatched
     // position, but the format string is not a unique runtime title.
     let prefix
+    let isRow = false
     if (first?.type === 'TemplateLiteral' && first.expressions.length) prefix = first.quasis[0].value.cooked
     if (title && (mochaEach || row || callee.type === 'CallExpression' || callee.type === 'TaggedTemplateExpression')) {
       const placeholder = title.search(/[%$]/)
       if (placeholder !== -1) {
+        isRow = true
         prefix = title.slice(0, placeholder)
         title = undefined
       }
     }
-    const declaration = { line, callLine, endLine, title, prefix }
+    const declaration = { line, callLine, endLine, title, prefix, isRow }
     declarations.push(declaration)
     if (title === undefined) hasComputedTitle = true
     else byTitle.set(title, byTitle.has(title) ? undefined : declaration)
