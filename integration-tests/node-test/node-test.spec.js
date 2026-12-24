@@ -220,6 +220,13 @@ describe(`node:test ${process.version}`, function () {
       assert.deepEqual(normalize(traced.output), normalize(plain.output))
     })
 
+    it('does not keep the process of a file that listens to messages alive', async () => {
+      const { exitCode, named } = await runFiles(['listens-to-ipc.js'])
+
+      assert.equal(exitCode, 0)
+      assert.deepEqual(tagValues(named('listens to messages'), 'test.status'), ['pass'])
+    })
+
     it('reports ES modules', async () => {
       const { exitCode, named } = await runFiles(['esm.mjs'])
 
@@ -308,6 +315,17 @@ describe(`node:test ${process.version}`, function () {
           assert.deepEqual(tagValues(suites, 'test.status'), ['fail'])
           assert.deepEqual(tagValues(suites, 'error.message'), [`${hook} hook failed`])
           assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
+        })
+      }
+
+      for (const file of ['skipped-describe.js', 'empty-describe.js']) {
+        it(`reports files without tests like ${file} ${name}`, async () => {
+          const { exitCode, suites, sessions } = await run([...flags, fixture(file)])
+
+          assert.equal(exitCode, 0)
+          assert.deepEqual(tagValues(suites, 'test.suite'), [fixture(file)])
+          assert.deepEqual(tagValues(suites, 'test.status'), ['pass'])
+          assert.deepEqual(tagValues(sessions, 'test.status'), ['pass'])
         })
       }
 
@@ -599,6 +617,18 @@ describe(`node:test ${process.version}`, function () {
       assert.deepEqual(finalStatuses.slice(-2), ['pass', 'fail'])
     })
 
+    it('runs the same subtests in every attempt with --test-only', async () => {
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 1 })
+      const { exitCode, named } = await runFiles(['retried-run-only.js'], {
+        flags: ['--test-only'],
+        env: { DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '1' },
+      })
+
+      assert.equal(exitCode, 1)
+      assert.deepEqual(tagValues(named('parent'), 'test.status'), ['fail', 'fail'])
+      assert.deepEqual(tagValues(named('parent subtest'), 'test.status'), ['fail'])
+    })
+
     it('does not repeat a subtest that can not be retried', async () => {
       receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
       const { exitCode, named } = await runFiles(['unretryable-subtest.js'])
@@ -863,6 +893,34 @@ describe(`node:test ${process.version}`, function () {
       assert.equal(exitCode, 1)
       assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
       assert.deepEqual(tagValues(named('quarantined parent is not fixed'), 'test.final_status'), ['fail'])
+    })
+
+    describe('with new tests', () => {
+      beforeEach(() => {
+        receiver.setSettings({
+          known_tests_enabled: true,
+          early_flake_detection: { enabled: true, slow_test_retries: { '5s': 2 }, faulty_session_threshold: 100 },
+        })
+        receiver.setKnownTests({ 'node-test': {} })
+      })
+
+      it('does not multiply the retries of nested tests', async () => {
+        const { exitCode, named } = await runFiles(['nested-new-tests.js'])
+
+        assert.equal(exitCode, 0)
+        assert.equal(named('outer').length, 3)
+        assert.equal(named('outer middle').length, 5)
+        assert.equal(named('outer middle inner').length, 7)
+      })
+
+      it('passes when only the last attempt times out', async () => {
+        const { exitCode, named } = await runFiles(['last-attempt-times-out.js'])
+
+        assert.equal(exitCode, 0)
+        const attempts = named('last attempt times out')
+        assert.deepEqual(tagValues(attempts, 'test.status'), ['pass', 'pass', 'fail'])
+        assert.equal(attempts.at(-1).meta['test.final_status'], 'pass')
+      })
     })
 
     it('repeats an attempt to fix that only starts when its parent is retried', async () => {

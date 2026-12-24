@@ -39,6 +39,8 @@ class Worker {
    */
   constructor (mode) {
     this.#mode = mode
+    // Without this, a test that listens to `message` or `disconnect` would keep the process alive.
+    process.channel?.unref?.()
     if (mode === COVERAGE_MODE) startCoverage()
     this.#ready = this.#waitForConfiguration()
 

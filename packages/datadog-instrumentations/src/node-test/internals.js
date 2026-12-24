@@ -50,6 +50,7 @@ const ATTEMPT_FIELDS = [
   'pendingSubtestsScheduled',
   'plan',
   'readySubtests',
+  'runOnlySubtests',
   'signal',
   'skipped',
   'startTime',
@@ -81,6 +82,7 @@ const noop = () => {}
  * @property {boolean} passed
  * @property {boolean} skipped
  * @property {boolean} [isTodo]
+ * @property {boolean} [cancelled]
  * @property {boolean} [finished]
  * @property {boolean} [filtered]
  * @property {string[]} diagnostics

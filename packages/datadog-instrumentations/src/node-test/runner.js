@@ -185,7 +185,7 @@ class TestExecution {
   #selectRetryKind (noAutoRetry) {
     const { configuration } = this.#suite
     // Retrying a test that is already part of a retry would multiply the executions.
-    if (noAutoRetry || (this.#ancestor && this.#ancestor.attempt > 1 && !this.#needsFirstValidation())) return
+    if (noAutoRetry || (this.#ancestor?.isRepeated && !this.#needsFirstValidation())) return
 
     if (this.isAttemptToFix) {
       this.#retryKind = 'atf'
@@ -208,8 +208,9 @@ class TestExecution {
     return !outcomes?.some(outcome => outcome !== 'skip')
   }
 
-  get attempt () {
-    return this.#attempt
+  /** Whether the test, or one that contains it, is being retried. */
+  get isRepeated () {
+    return this.#attempt > 1 || Boolean(this.#ancestor?.isRepeated)
   }
 
   get mustFail () {
@@ -661,6 +662,8 @@ class TestExecution {
     if (this.#hasPassedEarlyFlakeDetection) {
       test.passed = true
       test.error = null
+      // The last attempt might have timed out.
+      if (test.cancelled) test.cancelled = false
       // The failures of its subtests would make the test fail again.
       for (const subtest of test.subtests) suppressFailure(subtest)
       return
@@ -788,7 +791,15 @@ function patchTestPrototype (prototype, host) {
     const { run } = suitePrototype
     suitePrototype.run = function (...args) {
       if (!canManage(this) || isFilteredTest(this)) return run.apply(this, args)
-      return runWhenReady(this, () => run.apply(this, args))
+      return runWhenReady(this, () => {
+        try {
+          // Nothing else registers a file if it does not have tests.
+          host.getSuite(this)
+        } catch (error) {
+          log.error('Could not instrument the node:test suite "%s"', this.name, error)
+        }
+        return run.apply(this, args)
+      })
     }
   }
 
