@@ -9,6 +9,7 @@ const fs = require('node:fs')
 const Module = require('node:module')
 const { isMainThread } = require('node:worker_threads')
 
+const { NODE_TEST_WORKER_ENV } = require('../../dd-trace/src/ci-visibility/exporters/test-worker/node-test')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../dd-trace/src/config/helper')
 const log = require('../../dd-trace/src/log')
 const { isSyncLoaderHookVersionSupported } = require('../../dd-trace/src/register-loader')
@@ -125,11 +126,11 @@ function activate () {
   if (!isMainThread || process.versions.bun || hasNodeOption('--watch') ||
     getValueFromEnvSources('DD_TRACE_NODE_TEST_ENABLED') === false) return
 
-  const workerMode = getValueFromEnvSources('DD_NODE_TEST_WORKER')
+  const workerMode = getEnvironmentVariable(NODE_TEST_WORKER_ENV)
   if (workerMode) {
     // The processes that the tests start inherit the environment, but they are not workers.
     // eslint-disable-next-line eslint-rules/eslint-process-env
-    delete process.env.DD_NODE_TEST_WORKER
+    delete process.env[NODE_TEST_WORKER_ENV]
     const { Worker } = require('./node-test/worker')
     const worker = new Worker(workerMode)
     arm(() => worker)

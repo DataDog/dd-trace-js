@@ -2,6 +2,7 @@
 
 /* eslint-disable no-console */
 const exporters = require('../ext/exporters')
+const { NODE_TEST_WORKER_ENV } = require('../packages/dd-trace/src/ci-visibility/exporters/test-worker/node-test')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../packages/dd-trace/src/config/helper')
 const { isTrue } = require('../packages/dd-trace/src/util')
 
@@ -28,7 +29,7 @@ function detectTestWorkerType () {
   if (getEnvironmentVariable('MOCHA_WORKER_ID')) return 'mocha'
   if (getValueFromEnvSources('DD_PLAYWRIGHT_WORKER')) return 'playwright'
   if (getEnvironmentVariable('TINYPOOL_WORKER_ID') || getValueFromEnvSources('DD_VITEST_WORKER')) return 'vitest'
-  if (getValueFromEnvSources('DD_NODE_TEST_WORKER')) return 'node-test'
+  if (getEnvironmentVariable(NODE_TEST_WORKER_ENV)) return 'node-test'
   return null
 }
 

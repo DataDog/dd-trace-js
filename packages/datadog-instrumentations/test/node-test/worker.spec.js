@@ -5,6 +5,7 @@ const { EventEmitter } = require('node:events')
 
 const sinon = require('sinon')
 
+const { NODE_TEST_WORKER_EMPTY_PAYLOAD_CODE } = require('../../../dd-trace/src/plugins/util/test')
 const { CONFIGURATION_COMMAND, Worker } = require('../../src/node-test/worker')
 
 describe('node:test worker', () => {
@@ -46,6 +47,7 @@ describe('node:test worker', () => {
     reporter.end = end
     const root = { reporter }
 
+    worker.getSuite({})
     worker.reportSuiteFailure({ error: new Error('could not declare') })
     worker.finishRoot(root, () => reporter.end())
     await new Promise(setImmediate)
@@ -57,4 +59,17 @@ describe('node:test worker', () => {
     await new Promise(setImmediate)
     sinon.assert.calledOnce(end)
   })
+
+  for (const [name, test, codes] of [
+    ['a suite', { reportedType: 'suite' }, [NODE_TEST_WORKER_EMPTY_PAYLOAD_CODE]],
+    ['a test', {}, []],
+  ]) {
+    it(`${codes.length > 0 ? 'says' : 'does not say'} that a file is empty when only ${name} started`, () => {
+      const reporter = Object.assign(new EventEmitter(), { end: sinon.spy() })
+
+      worker.getSuite(test)
+      worker.finishRoot({ reporter }, () => reporter.end())
+      assert.deepEqual(send.args.map(([[code]]) => code), codes)
+    })
+  }
 })

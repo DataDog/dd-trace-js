@@ -1789,13 +1789,6 @@
         "default": null
       }
     ],
-    "DD_NODE_TEST_WORKER": [
-      {
-        "implementation": "A",
-        "type": "string",
-        "default": null
-      }
-    ],
     "DD_OPENAI_LOGS_ENABLED": [
       {
         "implementation": "A",

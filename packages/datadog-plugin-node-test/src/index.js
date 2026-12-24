@@ -22,6 +22,7 @@ const {
   TEST_CODE_OWNERS,
   TEST_EARLY_FLAKE_ABORT_REASON,
   TEST_EARLY_FLAKE_ENABLED,
+  TEST_FAILURE_SUPPRESSION_REASON,
   TEST_FINAL_STATUS,
   TEST_HAS_DYNAMIC_NAME,
   TEST_HAS_FAILED_ALL_RETRIES,
@@ -29,6 +30,7 @@ const {
   TEST_IS_NEW,
   TEST_IS_RETRY,
   TEST_ITR_FORCED_RUN,
+  TEST_ITR_SKIPPING_COUNT,
   TEST_ITR_UNSKIPPABLE,
   TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED,
   TEST_MANAGEMENT_ENABLED,
@@ -39,6 +41,8 @@ const {
   TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION,
   TEST_RETRY_REASON,
   TEST_RETRY_REASON_TYPES,
+  TEST_SESSION_EMPTY_REASON,
+  TEST_SKIP_REASON,
   TEST_SKIPPED_BY_ITR,
   TEST_SOURCE_FILE,
   TEST_SOURCE_START,
@@ -133,6 +137,8 @@ class NodeTestPlugin extends CiPlugin {
     const tags = {
       ...getTestSuiteCommonTags(this.command, this.frameworkVersion, testSuite, this.constructor.id),
       ...this.getSessionRequestErrorTags(),
+      ...this.getSessionItrSkippingEnabledTags(),
+      [TEST_ITR_SKIPPING_COUNT]: isSkippedByItr ? 1 : 0,
       [TEST_SOURCE_FILE]: testSuite,
       [TEST_SOURCE_START]: 1,
     }
@@ -276,6 +282,8 @@ class NodeTestPlugin extends CiPlugin {
     span.setTag(TEST_STATUS, status)
     if (error) span.setTag('error', error)
     if (finalStatus) span.setTag(TEST_FINAL_STATUS, finalStatus)
+    if (ctx.skipReason) span.setTag(TEST_SKIP_REASON, ctx.skipReason)
+    if (ctx.failureSuppressionReason) span.setTag(TEST_FAILURE_SUPPRESSION_REASON, ctx.failureSuppressionReason)
     if (ctx.hasFailedAllRetries) span.setTag(TEST_HAS_FAILED_ALL_RETRIES, 'true')
     if (ctx.attemptToFixPassed) span.setTag(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED, 'true')
     if (ctx.attemptToFixFailed) span.setTag(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED, 'false')
@@ -355,6 +363,7 @@ class NodeTestPlugin extends CiPlugin {
     const { testSuite, tags } = this.#getTestTags(testInfo)
     tags[TEST_STATUS] = 'skip'
     tags[TEST_FINAL_STATUS] = 'skip'
+    if (testInfo.skipReason) tags[TEST_SKIP_REASON] = testInfo.skipReason
     const span = this.startTestSpan(testInfo.testName, testSuite, testInfo.suiteStore?.testSuiteSpan, tags)
     this.telemetry.ciVisEvent(TELEMETRY_EVENT_FINISHED, 'test', this.getTestTelemetryTags(span))
     span.finish()
@@ -381,6 +390,10 @@ class NodeTestPlugin extends CiPlugin {
     for (const span of [this.testSessionSpan, this.testModuleSpan]) {
       span.setTag(TEST_STATUS, status)
       if (error) span.setTag('error', error)
+      if (ctx.isEmpty) {
+        span.setTag(TEST_SKIP_REASON, 'No tests were executed')
+        span.setTag(TEST_SESSION_EMPTY_REASON, 'zero_tests')
+      }
     }
     addIntelligentTestRunnerSpanTags(this.testSessionSpan, this.testModuleSpan, {
       isSuitesSkipped: ctx.isSuitesSkipped,

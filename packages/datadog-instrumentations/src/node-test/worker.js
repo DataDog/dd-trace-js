@@ -5,14 +5,17 @@ const { channel } = require('../helpers/instrument')
 const log = require('../../../dd-trace/src/log')
 const {
   NODE_TEST_WORKER_COVERAGE_PAYLOAD_CODE,
+  NODE_TEST_WORKER_EMPTY_PAYLOAD_CODE,
   NODE_TEST_WORKER_ERROR_PAYLOAD_CODE,
 } = require('../../../dd-trace/src/plugins/util/test')
 const { startCoverage, takeCoverage } = require('./coverage')
-const { getFailedRootHooks, getTestError, holdReporterEnd, noop } = require('./internals')
+const { getFailedRootHooks, getTestError, holdReporterEnd, isSuite, noop } = require('./internals')
 
 const workerConfigureCh = channel('ci:node-test:worker:configure')
 const workerFinishCh = channel('ci:node-test:worker:finish')
 const logSubmissionFlushCh = channel('ci:log-submission:flush')
+
+const { beforeExitHandlers } = globalThis[Symbol.for('dd-trace')] ?? {}
 
 // Node.js delivers messages with this prefix as `internalMessage`, so tests that listen to `message` do not see them.
 const CONFIGURATION_COMMAND = 'NODE_DD_TEST_OPTIMIZATION_CONFIGURATION'
@@ -30,6 +33,9 @@ class Worker {
   /** @type {Promise<void>|undefined} */
   #ready
   #isFinished = false
+  #hasTests = false
+  /** @type {Promise<void>|undefined} */
+  #emptyFileSent
   /** @type {Array<Promise<void>>} */
   #errorsSent = []
   #mode
@@ -45,6 +51,8 @@ class Worker {
     this.#ready = this.#waitForConfiguration()
 
     process.on('uncaughtExceptionMonitor', error => this.#sendError(error, false))
+    // Files that do not declare anything do not have a root test that finishes.
+    beforeExitHandlers?.add(() => { this.#reportEmptyFile() })
   }
 
   #waitForConfiguration () {
@@ -78,8 +86,22 @@ class Worker {
     return this.#ready
   }
 
-  getSuite () {
+  /**
+   * @param {import('./internals').NodeTest} test
+   */
+  getSuite (test) {
+    if (!isSuite(test)) this.#hasTests = true
     return this.#suite
+  }
+
+  /**
+   * The coordinator can not tell a file without tests from one that could not report them, such as one that exits in
+   * the middle of a test.
+   */
+  #reportEmptyFile () {
+    if (this.#hasTests) return
+    this.#emptyFileSent ??= this.#send(NODE_TEST_WORKER_EMPTY_PAYLOAD_CODE)
+    return this.#emptyFileSent
   }
 
   /**
@@ -116,6 +138,7 @@ class Worker {
       getChannelPromise(workerFinishCh),
       getChannelPromise(logSubmissionFlushCh),
       ...this.#errorsSent,
+      this.#reportEmptyFile(),
     ]
     if (this.#mode === COVERAGE_MODE && this.#suite) {
       const files = takeCoverage(this.#suite.configuration.repositoryRoot)
@@ -139,7 +162,7 @@ class Worker {
 
   /**
    * @param {number} code
-   * @param {unknown} payload
+   * @param {unknown} [payload]
    * @returns {Promise<void>} Resolves once it is sent, or once it is clear that it can not be.
    */
   #send (code, payload) {

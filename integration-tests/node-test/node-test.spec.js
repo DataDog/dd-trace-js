@@ -125,6 +125,18 @@ describe(`node:test ${process.version}`, function () {
   }
 
   /**
+   * @param {Span[]} sessions
+   * @param {Span[]} modules
+   */
+  function assertEmpty (sessions, modules) {
+    for (const spans of [sessions, modules]) {
+      assert.deepEqual(tagValues(spans, 'test.status'), ['skip'])
+      assert.deepEqual(tagValues(spans, 'test.skip_reason'), ['No tests were executed'])
+      assert.deepEqual(tagValues(spans, 'test.session.empty_reason'), ['zero_tests'])
+    }
+  }
+
+  /**
    * @param {string} suite
    * @param {Record<string, object>} tests
    */
@@ -320,14 +332,25 @@ describe(`node:test ${process.version}`, function () {
 
       for (const file of ['skipped-describe.js', 'empty-describe.js']) {
         it(`reports files without tests like ${file} ${name}`, async () => {
-          const { exitCode, suites, sessions } = await run([...flags, fixture(file)])
+          const { exitCode, suites, modules, sessions } = await run([...flags, fixture(file)])
 
           assert.equal(exitCode, 0)
           assert.deepEqual(tagValues(suites, 'test.suite'), [fixture(file)])
-          assert.deepEqual(tagValues(suites, 'test.status'), ['pass'])
-          assert.deepEqual(tagValues(sessions, 'test.status'), ['pass'])
+          assert.deepEqual(tagValues(suites, 'test.status'), ['skip'])
+          assertEmpty(sessions, modules)
         })
       }
+
+      it(`reports why tests are skipped ${name}`, async () => {
+        const { exitCode, sessions, named } = await run([...flags, fixture('skip-reasons.js')])
+
+        assert.equal(exitCode, 0)
+        assert.deepEqual(tagValues(named('skipped with a reason'), 'test.skip_reason'), ['platform unavailable'])
+        assert.deepEqual(tagValues(named('skipped without a reason'), 'test.skip_reason'), [undefined])
+        assert.deepEqual(tagValues(named('skips itself'), 'test.skip_reason'), ['nothing to do'])
+        assert.deepEqual(tagValues(named('passes'), 'test.skip_reason'), [undefined])
+        assert.deepEqual(tagValues(sessions, 'test.status'), ['pass'])
+      })
 
       it(`reports suites whose hooks and tests fail ${name}`, async () => {
         const { suites, named } = await run([...flags, fixture('suite-and-test-fail.js')])
@@ -368,6 +391,32 @@ describe(`node:test ${process.version}`, function () {
         assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
       })
     }
+
+    it('reports a session without tests as empty', async () => {
+      const { exitCode, suites, modules, sessions, tests } = await runFiles(['no-tests.js'])
+
+      assert.equal(exitCode, 0)
+      assert.equal(tests.length, 0)
+      assert.deepEqual(tagValues(suites, 'test.status'), ['skip'])
+      assertEmpty(sessions, modules)
+    })
+
+    it('does not report a session as empty when any file has tests', async () => {
+      const { sessions, suites } = await runFiles(['no-tests.js', 'passing.js'])
+
+      assert.deepEqual(tagValues(suites, 'test.status').sort(), ['pass', 'skip'])
+      assert.deepEqual(tagValues(sessions, 'test.status'), ['pass'])
+      assert.deepEqual(tagValues(sessions, 'test.session.empty_reason'), [undefined])
+    })
+
+    it('does not report a session as empty when a test could not be reported', async () => {
+      const { exitCode, sessions, tests } = await runFiles(['exits-in-test.js'])
+
+      assert.equal(exitCode, 0)
+      assert.equal(tests.length, 0)
+      assert.deepEqual(tagValues(sessions, 'test.status'), ['pass'])
+      assert.deepEqual(tagValues(sessions, 'test.session.empty_reason'), [undefined])
+    })
 
     const importIt = isSyncLoaderHookVersionSupported() ? it : it.skip
 
@@ -677,22 +726,22 @@ describe(`node:test ${process.version}`, function () {
 
   describe('early flake detection', () => {
     /**
-     * @param {number} retries
+     * @param {number} maxExecutions
      * @param {number} [faultyThreshold]
      */
-    function enable (retries, faultyThreshold = 100) {
+    function enable (maxExecutions, faultyThreshold = 100) {
       receiver.setSettings({
         known_tests_enabled: true,
         early_flake_detection: {
           enabled: true,
-          slow_test_retries: { '5s': retries },
+          slow_test_retries: { '5s': maxExecutions },
           faulty_session_threshold: faultyThreshold,
         },
       })
     }
 
     it('retries new tests and passes if any attempt does', async () => {
-      enable(2)
+      enable(3)
       receiver.setKnownTests({ 'node-test': { [fixture('efd.js')]: ['known'] } })
       const { exitCode, sessions, tests, named, output } = await runFiles(['efd.js'])
 
@@ -703,8 +752,12 @@ describe(`node:test ${process.version}`, function () {
       assert.deepEqual(tagValues(named('new'), 'test.retry_reason'), [
         undefined, 'early_flake_detection', 'early_flake_detection',
       ])
-      assert.deepEqual(tagValues(named('new and flaky'), 'test.status'), ['fail', 'pass', 'pass'])
-      assert.equal(named('new and flaky').at(-1).meta['test.final_status'], 'pass')
+      // Nothing else can be learned once it has both passed and failed.
+      assert.deepEqual(tagValues(named('new and flaky'), 'test.status'), ['fail', 'pass'])
+      assert.deepEqual(tagValues(named('new and flaky'), 'test.final_status'), [undefined, 'pass'])
+      assert.deepEqual(tagValues(named('new and flaky later'), 'test.status'), ['pass', 'fail'])
+      assert.deepEqual(tagValues(named('new and flaky later'), 'test.final_status'), [undefined, 'pass'])
+      assert.equal(named('new and broken').length, 3)
       assert.equal(named('new and broken').at(-1).meta['test.has_failed_all_retries'], 'true')
       assert.equal(named('new and broken').at(-1).meta['test.final_status'], 'fail')
 
@@ -714,7 +767,7 @@ describe(`node:test ${process.version}`, function () {
     })
 
     it('counts every attempt of the subtests of a retried test', async () => {
-      enable(1)
+      enable(2)
       receiver.setKnownTests({ 'node-test': { [fixture('retried-parents.js')]: ['another test'] } })
       const { exitCode, named, sessions, suites } = await run([fixture('retried-parents.js')])
 
@@ -735,6 +788,15 @@ describe(`node:test ${process.version}`, function () {
       assert.deepEqual(tagValues(named('new'), 'test.early_flake.abort_reason'), ['slow'])
     })
 
+    it('runs tests once when that is all the executions they can have', async () => {
+      enable(1)
+      receiver.setKnownTests({ 'node-test': { [fixture('efd.js')]: ['known'] } })
+      const { named } = await runFiles(['efd.js'])
+
+      assert.deepEqual(tagValues(named('new'), 'test.is_new'), ['true'])
+      assert.deepEqual(tagValues(named('new'), 'test.early_flake.abort_reason'), [undefined])
+    })
+
     it('is disabled when too many tests are new', async () => {
       enable(2, 0)
       receiver.setKnownTests({ 'node-test': { 'other-suite.js': ['known'] } })
@@ -751,6 +813,17 @@ describe(`node:test ${process.version}`, function () {
 
       assert.deepEqual(tagValues(named('new'), 'test.is_new'), [undefined])
     })
+
+    for (const [name, knownTests] of Object.entries({ 'no modules': {}, 'no suites': { 'node-test': {} } })) {
+      it(`is disabled, but not faulty, when the known tests have ${name}`, async () => {
+        enable(3)
+        receiver.setKnownTests(knownTests)
+        const { sessions, named } = await runFiles(['efd.js'])
+
+        assert.deepEqual(tagValues(sessions, 'test.early_flake.abort_reason'), [undefined])
+        assert.deepEqual(tagValues(named('new'), 'test.is_new'), [undefined])
+      })
+    }
   })
 
   describe('impacted tests', () => {
@@ -772,7 +845,7 @@ describe(`node:test ${process.version}`, function () {
       receiver.setSettings({
         impacted_tests_enabled: true,
         known_tests_enabled: true,
-        early_flake_detection: { enabled: true, slow_test_retries: { '5s': 2 }, faulty_session_threshold: 100 },
+        early_flake_detection: { enabled: true, slow_test_retries: { '5s': 3 }, faulty_session_threshold: 100 },
       })
       receiver.setKnownTests({
         'node-test': { [fixture('passing.js')]: ['adds'], [fixture('esm.mjs')]: ['adds in esm'] },
@@ -803,6 +876,7 @@ describe(`node:test ${process.version}`, function () {
       assertObjectContains(quarantined.meta, {
         'test.status': 'fail',
         'test.final_status': 'skip',
+        'test.failure_suppression_reason': 'quarantine',
         'test.test_management.is_quarantined': 'true',
       })
       assert.equal(named('quarantined parent child')[0].meta['test.final_status'], 'skip')
@@ -810,6 +884,7 @@ describe(`node:test ${process.version}`, function () {
       const [disabled] = named('disabled')
       assertObjectContains(disabled.meta, {
         'test.status': 'skip',
+        'test.skip_reason': 'Flaky test is disabled by Datadog',
         'test.test_management.is_test_disabled': 'true',
       })
       assert.doesNotMatch(output, /DISABLED TEST RAN/)
@@ -819,6 +894,34 @@ describe(`node:test ${process.version}`, function () {
       assert.equal(fixed[1].meta['test.retry_reason'], 'attempt_to_fix')
       assert.equal(fixed.at(-1).meta['test.test_management.attempt_to_fix_passed'], 'true')
       assert.match(output, /attempt.to.fix/i)
+    })
+
+    it('reports that a quarantined test passes', async () => {
+      receiver.setSettings({ test_management: { enabled: true } })
+      manageTests('passing.js', { adds: { quarantined: true } })
+      const { named } = await runFiles(['passing.js'])
+
+      assert.deepEqual(tagValues(named('adds'), 'test.test_management.is_quarantined'), ['true'])
+      assert.deepEqual(tagValues(named('adds'), 'test.final_status'), ['pass'])
+      assert.deepEqual(tagValues(named('adds'), 'test.failure_suppression_reason'), [undefined])
+    })
+
+    it('retries quarantined tests', async () => {
+      receiver.setSettings({
+        flaky_test_retries_enabled: true,
+        flaky_test_retries_count: 5,
+        test_management: { enabled: true },
+      })
+      manageTests('never-passes.js', { 'never passes': { quarantined: true } })
+      const { exitCode, named } = await runFiles(
+        ['never-passes.js'],
+        { env: { DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '1' } }
+      )
+
+      assert.equal(exitCode, 0)
+      const attempts = named('never passes')
+      assert.deepEqual(tagValues(attempts, 'test.failure_suppression_reason'), ['quarantine', 'quarantine'])
+      assert.deepEqual(tagValues(attempts, 'test.final_status'), [undefined, 'skip'])
     })
 
     for (const property of ['quarantined', 'disabled']) {
@@ -899,9 +1002,42 @@ describe(`node:test ${process.version}`, function () {
       beforeEach(() => {
         receiver.setSettings({
           known_tests_enabled: true,
-          early_flake_detection: { enabled: true, slow_test_retries: { '5s': 2 }, faulty_session_threshold: 100 },
+          early_flake_detection: { enabled: true, slow_test_retries: { '5s': 3 }, faulty_session_threshold: 100 },
         })
-        receiver.setKnownTests({ 'node-test': {} })
+        receiver.setKnownTests({ 'node-test': { 'other-suite.js': ['known'] } })
+      })
+
+      it('ignores what is assigned to new tests', async () => {
+        const file = 'new-and-managed.js'
+        receiver.setSettings({
+          known_tests_enabled: true,
+          early_flake_detection: { enabled: true, slow_test_retries: { '5s': 3 }, faulty_session_threshold: 100 },
+          test_management: { enabled: true, attempt_to_fix_retries: 1 },
+        })
+        receiver.setKnownTests({ 'node-test': { [fixture(file)]: ['known'] } })
+        manageTests(file, {
+          'new and disabled': { disabled: true },
+          'new and quarantined': { quarantined: true },
+          'new and attempted to fix': { attempt_to_fix: true },
+        })
+        const { exitCode, sessions, tests, named } = await runFiles([file])
+
+        assert.equal(exitCode, 1)
+        assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
+        assert.equal(named('known').length, 1)
+        for (const name of ['new', 'new and disabled', 'new and attempted to fix']) {
+          assert.deepEqual(tagValues(named(name), 'test.status'), ['pass', 'pass', 'pass'])
+          assert.deepEqual(tagValues(named(name), 'test.retry_reason'), [
+            undefined, 'early_flake_detection', 'early_flake_detection',
+          ])
+        }
+        const quarantined = named('new and quarantined')
+        assert.deepEqual(tagValues(quarantined, 'test.status'), ['fail', 'fail', 'fail'])
+        assert.deepEqual(tagValues(quarantined, 'test.final_status'), [undefined, undefined, 'fail'])
+        // The backend does not count the failures of tests with these tags.
+        for (const { meta } of tests) {
+          assert.deepEqual(Object.keys(meta).filter(tag => tag.startsWith('test.test_management.is_')), [])
+        }
       })
 
       it('does not multiply the retries of nested tests', async () => {
@@ -941,7 +1077,7 @@ describe(`node:test ${process.version}`, function () {
     it('fails the run when a subtest of a new test is not fixed in any attempt', async () => {
       receiver.setSettings({
         known_tests_enabled: true,
-        early_flake_detection: { enabled: true, slow_test_retries: { '5s': 2 }, faulty_session_threshold: 100 },
+        early_flake_detection: { enabled: true, slow_test_retries: { '5s': 3 }, faulty_session_threshold: 100 },
         test_management: { enabled: true, attempt_to_fix_retries: 1 },
       })
       const file = 'unfixed-subtest-of-new-test.js'
@@ -983,6 +1119,7 @@ describe(`node:test ${process.version}`, function () {
       assert.equal(exitCode, 1)
       assert.equal(named('must fail').at(-1).meta['test.final_status'], 'fail')
       assert.equal(named('must fail').at(-1).meta['test.test_management.is_quarantined'], 'true')
+      assert.equal(named('must fail').at(-1).meta['test.failure_suppression_reason'], undefined)
       assert.equal(named('no auto retry').length, 1)
       assert.equal(named('no auto retry')[0].meta['test.test_management.is_attempt_to_fix'], 'true')
     })
@@ -1012,6 +1149,10 @@ describe(`node:test ${process.version}`, function () {
         metrics: { 'test.itr.tests_skipping.count': 1 },
       })
       const bySuite = Object.fromEntries(suites.map(suite => [suite.meta['test.suite'], suite]))
+      for (const [suite, { meta, metrics }] of Object.entries(bySuite)) {
+        assert.equal(meta['test.itr.tests_skipping.enabled'], 'true')
+        assert.equal(metrics['test.itr.tests_skipping.count'], suite === fixture('never-passes.js') ? 1 : 0)
+      }
       assertObjectContains(bySuite[fixture('never-passes.js')].meta, {
         'test.status': 'skip',
         'test.skipped_by_itr': 'true',
@@ -1033,6 +1174,44 @@ describe(`node:test ${process.version}`, function () {
       }
     })
 
+    describe('with attempts to fix', () => {
+      beforeEach(() => {
+        receiver.setSettings({
+          ...settings,
+          known_tests_enabled: true,
+          test_management: { enabled: true, attempt_to_fix_retries: 2 },
+        })
+        receiver.setSuitesToSkip([{ type: 'suite', attributes: { suite: fixture('passing.js') } }])
+        manageTests('passing.js', { adds: { attempt_to_fix: true } })
+      })
+
+      it('runs the suites that have them', async () => {
+        receiver.setKnownTests({ 'node-test': { [fixture('passing.js')]: ['adds'] } })
+        const { exitCode, sessions, suites, named } = await runFiles(['passing.js'])
+
+        assert.equal(exitCode, 0)
+        assert.deepEqual(tagValues(named('adds'), 'test.status'), ['pass', 'pass', 'pass'])
+        assert.deepEqual(tagValues(named('adds'), 'test.retry_reason'), [
+          undefined, 'attempt_to_fix', 'attempt_to_fix',
+        ])
+        assert.equal(named('adds').at(-1).meta['test.test_management.attempt_to_fix_passed'], 'true')
+        assert.deepEqual(tagValues(suites, 'test.status'), ['pass'])
+        // Only the suites that are marked as unskippable are forced to run.
+        assert.deepEqual(tagValues(suites, 'test.itr.forced_run'), [undefined])
+        assert.deepEqual(tagValues(sessions, '_dd.ci.itr.tests_skipped'), ['false'])
+      })
+
+      it('skips the suites that only have them for new tests', async () => {
+        receiver.setKnownTests({ 'node-test': { [fixture('passing.js')]: ['another test'] } })
+        const { suites, sessions, tests } = await runFiles(['passing.js'])
+
+        assert.equal(tests.length, 0)
+        assert.deepEqual(tagValues(suites, 'test.skipped_by_itr'), ['true'])
+        assert.deepEqual(tagValues(sessions, 'test.status'), ['skip'])
+        assert.deepEqual(tagValues(sessions, 'test.session.empty_reason'), [undefined])
+      })
+    })
+
     it('reports what ran before the tests take the coverage', async () => {
       receiver.setSettings({ ...settings, tests_skipping: false })
       const { find } = await runFiles(
@@ -1050,10 +1229,11 @@ describe(`node:test ${process.version}`, function () {
     it('does not skip suites when skipping is disabled', async () => {
       receiver.setSettings({ ...settings, tests_skipping: false })
       receiver.setSuitesToSkip([{ type: 'suite', attributes: { suite: fixture('passing.js') } }])
-      const { named, sessions } = await runFiles(['passing.js'])
+      const { named, sessions, suites } = await runFiles(['passing.js'])
 
       assert.equal(named('adds').length, 1)
       assert.equal(sessions[0].meta['test.itr.tests_skipping.enabled'], 'false')
+      assert.equal(suites[0].meta['test.itr.tests_skipping.enabled'], 'false')
     })
   })
 

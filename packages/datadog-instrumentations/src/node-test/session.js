@@ -8,6 +8,7 @@ const { channel } = require('../helpers/instrument')
 const log = require('../../../dd-trace/src/log')
 const {
   NODE_TEST_WORKER_COVERAGE_PAYLOAD_CODE,
+  NODE_TEST_WORKER_EMPTY_PAYLOAD_CODE,
   NODE_TEST_WORKER_ERROR_PAYLOAD_CODE,
   NODE_TEST_WORKER_LOGS_PAYLOAD_CODE,
   NODE_TEST_WORKER_TELEMETRY_PAYLOAD_CODE,
@@ -25,7 +26,13 @@ const {
   recordAttemptToFixExecution,
   recordTestManagementExecution,
 } = require('../../../dd-trace/src/plugins/util/test')
-const { fetchConfiguration, getDefaultConfiguration, getSuiteConfiguration, realpath } = require('./configuration')
+const {
+  fetchConfiguration,
+  getDefaultConfiguration,
+  getSuiteConfiguration,
+  hasAttemptToFix,
+  realpath,
+} = require('./configuration')
 const { startFileProcess } = require('./file-process')
 const {
   dateNow,
@@ -68,6 +75,7 @@ const frameworkVersion = process.versions.node
  *   hasExecutedTests: boolean,
  *   hasFailedTests: boolean,
  *   hasTests: boolean,
+ *   isEmpty: boolean,
  *   placeholder?: NodeTest,
  *   nodeSuiteError?: Error,
  *   processError?: Error
@@ -132,6 +140,7 @@ class Session {
   #hasForcedToRunSuites = false
   #hasFailedSuites = false
   #hasExecutedTests = false
+  #hasOnlyEmptySuites = true
   /** @type {number|undefined} */
   #coveredLinesPercentage
   /** @type {Promise<void>|undefined} */
@@ -186,6 +195,7 @@ class Session {
       hasExecutedTests: false,
       hasFailedTests: false,
       hasTests: false,
+      isEmpty: false,
       onExecution: report => this.#onExecution(suite, report),
     }
     return suite
@@ -199,6 +209,7 @@ class Session {
   #finishSuite (suite, status, error) {
     if (status === 'fail') this.#hasFailedSuites = true
     if (status !== 'skip') this.#hasExecutedTests = true
+    if (!suite.isEmpty) this.#hasOnlyEmptySuites = false
     testSuiteFinishCh.publish({ ...suite.currentStore, status, error, finishTime: suite.finishTime })
   }
 
@@ -273,11 +284,12 @@ class Session {
 
     const filename = getFileTestPath(test)
     const { isSuitesSkippingEnabled, skippableSuites, itrCorrelationId } = this.#configuration
-    const { testSuite } = getSuiteConfiguration(this.#configuration, filename)
-    const isSkippable = isSuitesSkippingEnabled && skippableSuites.has(testSuite)
+    const suiteConfiguration = getSuiteConfiguration(this.#configuration, filename)
+    const isSkippable = isSuitesSkippingEnabled && skippableSuites.has(suiteConfiguration.testSuite)
     const isUnskippable = isSuitesSkippingEnabled && Boolean(isMarkedAsUnskippable({ path: filename }))
 
-    if (isSkippable && !isUnskippable) {
+    // Whether a test is fixed can only be known by running it.
+    if (isSkippable && !isUnskippable && !hasAttemptToFix(suiteConfiguration)) {
       this.#numSkippedSuites++
       const suite = this.#startSuite(filename, { itrCorrelationId, isSkippedByItr: true })
       this.#finishSuite(suite, 'skip')
@@ -288,8 +300,9 @@ class Session {
     }
 
     this.#hasUnskippableSuites ||= isUnskippable
-    this.#hasForcedToRunSuites ||= isSkippable
-    const suite = this.#startSuite(filename, { itrCorrelationId, isUnskippable, isForcedToRun: isSkippable })
+    const isForcedToRun = isSkippable && isUnskippable
+    this.#hasForcedToRunSuites ||= isForcedToRun
+    const suite = this.#startSuite(filename, { itrCorrelationId, isUnskippable, isForcedToRun })
     const { fn } = test
     /** @type {Promise<void>|undefined} */
     let disconnected
@@ -324,7 +337,7 @@ class Session {
   #finishFileTest (test, suite) {
     // The process exits successfully in some versions of Node.js if only a `describe` or its hooks failed.
     if (test.passed && !suite.nodeSuiteError) {
-      this.#finishSuite(suite, suite.hasTests && !suite.hasExecutedTests ? 'skip' : 'pass')
+      this.#finishSuite(suite, getSuccessfulStatus(suite))
       return
     }
     this.#finishSuite(suite, 'fail', getSuiteError(suite) ?? (suite.hasFailedTests ? undefined : getTestError(test)))
@@ -353,6 +366,9 @@ class Session {
         break
       case NODE_TEST_WORKER_TELEMETRY_PAYLOAD_CODE:
         workerReportTelemetryCh.publish(payload)
+        break
+      case NODE_TEST_WORKER_EMPTY_PAYLOAD_CODE:
+        suite.isEmpty = true
         break
       case NODE_TEST_WORKER_ERROR_PAYLOAD_CODE: {
         const { isSuiteFailure, ...error } = payload
@@ -435,11 +451,12 @@ class Session {
     }
     for (const suite of this.#suites.values()) {
       const { placeholder } = suite
+      suite.isEmpty = !suite.hasTests
       if (placeholder?.passed === false) suite.nodeSuiteError ??= getTestError(placeholder)
       if (suite.hasFailedTests || suite.nodeSuiteError) {
         this.#finishSuite(suite, 'fail', getSuiteError(suite))
       } else {
-        this.#finishSuite(suite, suite.hasTests && !suite.hasExecutedTests ? 'skip' : 'pass')
+        this.#finishSuite(suite, getSuccessfulStatus(suite))
       }
     }
 
@@ -452,6 +469,7 @@ class Session {
       status: hasFailed ? 'fail' : this.#hasExecutedTests ? 'pass' : 'skip',
       // Failures of suites and tests are in their own events.
       error: hasFailed && !this.#hasFailedSuites ? root.error : undefined,
+      isEmpty: !hasFailed && this.#hasOnlyEmptySuites,
       isSuitesSkipped,
       isSuitesSkippingEnabled: configuration.isSuitesSkippingEnabled,
       isCodeCoverageEnabled: configuration.isCodeCoverageEnabled,
@@ -486,6 +504,13 @@ class Session {
  */
 function getSuiteError (suite) {
   return suite.nodeSuiteError ?? (suite.hasFailedTests ? undefined : suite.processError)
+}
+
+/**
+ * @param {Suite} suite
+ */
+function getSuccessfulStatus (suite) {
+  return suite.isEmpty || (suite.hasTests && !suite.hasExecutedTests) ? 'skip' : 'pass'
 }
 
 /**

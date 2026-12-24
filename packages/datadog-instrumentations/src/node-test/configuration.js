@@ -123,9 +123,9 @@ function applyKnownTests (configuration, response, faultyThreshold, suiteFiles) 
   }
 
   const knownTests = response.knownTests?.[FRAMEWORK]
-  if (!knownTests || typeof knownTests !== 'object') {
+  // Without anything to compare to, every test would look new. That says nothing about how many of them are.
+  if (!knownTests || !Object.values(knownTests).some(testNames => testNames?.length > 0)) {
     configuration.isEarlyFlakeDetectionEnabled = false
-    configuration.isEarlyFlakeDetectionFaulty = true
     return
   }
 
@@ -253,9 +253,41 @@ function getSuiteConfiguration (configuration, filename) {
   }
 }
 
+/**
+ * @param {SuiteConfiguration} configuration
+ * @param {string} testName
+ */
+function isNewTest ({ knownTests }, testName) {
+  return knownTests !== undefined && !knownTests.includes(testName)
+}
+
+/**
+ * Test Management does not apply to new tests, so whatever the backend assigned to them is ignored.
+ *
+ * @param {SuiteConfiguration} configuration
+ * @param {string} testName
+ * @param {boolean} [isNew]
+ * @returns {TestManagementProperties}
+ */
+function getManagedProperties (configuration, testName, isNew = isNewTest(configuration, testName)) {
+  return (!isNew && configuration.managedTests?.[testName]?.properties) || {}
+}
+
+/**
+ * @param {SuiteConfiguration} configuration
+ */
+function hasAttemptToFix (configuration) {
+  return Object.keys(configuration.managedTests ?? {}).some(testName => {
+    return getManagedProperties(configuration, testName).attempt_to_fix
+  })
+}
+
 module.exports = {
   fetchConfiguration,
   getDefaultConfiguration,
+  getManagedProperties,
   getSuiteConfiguration,
+  hasAttemptToFix,
+  isNewTest,
   realpath,
 }

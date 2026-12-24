@@ -6,7 +6,9 @@ const { getEfdRetryCountForDuration } = require('../../../dd-trace/src/ci-visibi
 const { getTestAnnotations } = require('../../../dd-trace/src/ci-visibility/test-annotations')
 const log = require('../../../dd-trace/src/log')
 const { DYNAMIC_NAME_RE, logAttemptToFixTestExecution } = require('../../../dd-trace/src/plugins/util/test')
+const { getManagedProperties, isNewTest } = require('./configuration')
 const {
+  getSkipReason,
   getSnapshotName,
   getSnapshotNumber,
   getTestError,
@@ -35,6 +37,8 @@ const testStartCh = channel('ci:node-test:test:start')
 const testFnCh = channel('ci:node-test:test:fn')
 const testFinishCh = channel('ci:node-test:test:finish')
 const testSkipCh = channel('ci:node-test:test:skip')
+
+const DISABLED_MESSAGE = 'Flaky test is disabled by Datadog'
 
 /**
  * @typedef {import('./internals').NodeTest} NodeTest
@@ -108,6 +112,15 @@ function hasUnretryableSubtest (test) {
 }
 
 /**
+ * The backend limits how many times a new test runs, and the first one also counts.
+ *
+ * @param {number} maxExecutions
+ */
+function getEfdRetryCount (maxExecutions) {
+  return Math.max(maxExecutions - 1, 0)
+}
+
+/**
  * Runs one test as many times as Test Optimization needs, and reports every execution. Node.js only learns about the
  * last one.
  */
@@ -167,13 +180,13 @@ class TestExecution {
     this.#annotations = getTestAnnotations(test.fn)
 
     const { mustFail, noAutoRetry } = this.#annotations
-    const properties = configuration.managedTests?.[this.testName]?.properties ?? {}
+    this.#isNew = isNewTest(configuration, this.testName)
+    const properties = getManagedProperties(configuration, this.testName, this.#isNew)
     this.#assignedProperties = properties
     this.isAttemptToFix = Boolean(properties.attempt_to_fix) && !noAutoRetry
     this.isDisabled = Boolean(properties.disabled) && !mustFail
     this.isQuarantined = Boolean(properties.quarantined) && !mustFail
 
-    this.#isNew = configuration.knownTests !== undefined && !configuration.knownTests.includes(this.testName)
     this.#isModified = Boolean(configuration.isModified)
     this.#hasDynamicName = this.#isNew && DYNAMIC_NAME_RE.test(this.testName)
     this.#selectRetryKind(noAutoRetry)
@@ -194,7 +207,7 @@ class TestExecution {
       // It does not run.
     } else if (configuration.isEarlyFlakeDetectionEnabled && (this.#isNew || this.#isModified)) {
       this.#retryKind = 'efd'
-      this.#retryCount = configuration.earlyFlakeDetectionRetryPolicy?.schedulingRetryCount ?? 0
+      this.#retryCount = getEfdRetryCount(configuration.earlyFlakeDetectionRetryPolicy?.schedulingRetryCount ?? 0)
     } else if (configuration.isFlakyTestRetriesEnabled && !this.#ancestor) {
       this.#retryKind = 'atr'
       this.#retryCount = configuration.flakyTestRetriesCount ?? 0
@@ -241,8 +254,9 @@ class TestExecution {
   async #run () {
     const test = this.#test
 
-    if (this.isDisabled && !this.isAttemptToFix) {
+    if (this.isDisabled && !this.isAttemptToFix && !test.skipped) {
       test.skipped = true
+      test.message = DISABLED_MESSAGE
       test.fn = noop
     }
     if (test.skipped) {
@@ -405,7 +419,7 @@ class TestExecution {
   }
 
   #reportSkip () {
-    testSkipCh.publish(this.#getTestInfo())
+    testSkipCh.publish({ ...this.#getTestInfo(), skipReason: getSkipReason(this.#test) })
     this.#recordExecution('skip', 'skip')
   }
 
@@ -439,8 +453,9 @@ class TestExecution {
     const durationMs = this.#getDuration()
 
     if (this.#retryKind === 'efd') {
-      this.#retryCount = getEfdRetryCountForDuration(durationMs, earlyFlakeDetectionRetryPolicy)
-      if (this.#retryCount === 0 && status !== 'skip') this.#earlyFlakeAbortReason = 'slow'
+      const maxExecutions = getEfdRetryCountForDuration(durationMs, earlyFlakeDetectionRetryPolicy)
+      this.#retryCount = getEfdRetryCount(maxExecutions)
+      if (maxExecutions === 0 && status !== 'skip') this.#earlyFlakeAbortReason = 'slow'
     } else if (this.#retryKind === 'atr' && isDynamicAtrEnabled && this.#retryCount > 0) {
       this.#retryCount = getDynamicAtrRetryCount(durationMs, earlyFlakeDetectionRetryPolicy, dynamicAtrBuckets)
     }
@@ -478,7 +493,8 @@ class TestExecution {
       this.#test.outerSignal?.aborted) return false
     switch (this.#retryKind) {
       case 'atf': return status === 'pass'
-      case 'efd': return true
+      // It is flaky as soon as it has both passed and failed.
+      case 'efd': return this.#statuses.every(previousStatus => previousStatus === status)
       case 'atr': return status === 'fail'
       default: return false
     }
@@ -497,6 +513,7 @@ class TestExecution {
     const promises = {}
     const error = status === 'fail' ? getTestError(this.#test) : undefined
     const duration = this.#getDuration()
+    const skipReason = getSkipReason(this.#test)
     const outcomes = isLastAttempt ? this.#recordOutcome() : []
     const heldReports = this.#heldReports
     this.#heldReports = []
@@ -516,6 +533,8 @@ class TestExecution {
         status,
         error,
         duration,
+        skipReason,
+        failureSuppressionReason: status === 'fail' && this.#isFailureSuppressed ? 'quarantine' : undefined,
         finalStatus,
         hasFailedAllRetries: isLastAttempt && this.#retryKind !== undefined && statuses.length > 1 &&
           statuses.every(status => status === 'fail'),
@@ -613,9 +632,10 @@ class TestExecution {
    */
   #getFinalStatus (status, outcomes) {
     if (status === 'skip') return 'skip'
+    const hasPassed = this.#hasToPassAlways ? !outcomes.includes('fail') : outcomes.includes('pass')
+    if (hasPassed && !this.#hasUnfixedSubtest) return 'pass'
     if (!this.isAttemptToFix && (this.isQuarantined || this.isDisabled)) return 'skip'
     if (this.#hasUnfixedSubtest) return 'fail'
-    if (this.#hasToPassAlways ? !outcomes.includes('fail') : outcomes.includes('pass')) return 'pass'
     return !this.isAttemptToFix && this.suppressesFailures ? 'skip' : 'fail'
   }
 

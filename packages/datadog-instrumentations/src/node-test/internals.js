@@ -203,6 +203,15 @@ function getTestStatus (test) {
 }
 
 /**
+ * Why the user, or Test Optimization, skipped a test.
+ *
+ * @param {NodeTest} test
+ */
+function getSkipReason ({ skipped, message }) {
+  return skipped && typeof message === 'string' && message !== '' ? message : undefined
+}
+
+/**
  * @param {NodeTest['hooks']} hooks
  * @returns {NodeTest['hooks']}
  */
@@ -568,6 +577,7 @@ module.exports = {
   dateNow,
   delayForcedExit,
   getFailedRootHooks,
+  getSkipReason,
   getSnapshotName,
   getSnapshotNumber,
   getTestError,

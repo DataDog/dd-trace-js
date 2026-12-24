@@ -87,14 +87,23 @@ describe('node:test configuration', () => {
     assert.equal(getSuiteConfiguration(configuration, __filename).knownTests, undefined)
   })
 
-  it('is faulty when the response has nothing for node:test', async () => {
-    respond('library-configuration', { libraryConfig, repositoryRoot })
-    respond('known-tests', { knownTests: { mocha: {} } })
-    const configuration = await fetch()
+  for (const knownTests of [
+    undefined,
+    {},
+    { mocha: { 'other.js': ['other'] } },
+    { 'node-test': {} },
+    { 'node-test': { 'other.js': [] } },
+  ]) {
+    it(`does not detect new tests when the known tests are ${JSON.stringify(knownTests)}`, async () => {
+      respond('library-configuration', { libraryConfig, repositoryRoot })
+      respond('known-tests', { knownTests })
+      const configuration = await fetch()
 
-    assert.equal(configuration.isEarlyFlakeDetectionEnabled, false)
-    assert.equal(configuration.isEarlyFlakeDetectionFaulty, true)
-  })
+      assert.equal(configuration.isEarlyFlakeDetectionEnabled, false)
+      assert.equal(configuration.isEarlyFlakeDetectionFaulty, false)
+      assert.equal(getSuiteConfiguration(configuration, __filename).knownTests, undefined)
+    })
+  }
 
   it('disables test management when its request fails', async () => {
     respond('library-configuration', { libraryConfig, repositoryRoot })

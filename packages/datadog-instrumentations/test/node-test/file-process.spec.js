@@ -27,7 +27,7 @@ describe('node:test file process', () => {
 
   it('connects to the process and marks it as a worker', async () => {
     const messages = []
-    const script = 'process.send([1, process.env.DD_NODE_TEST_WORKER], () => process.disconnect())'
+    const script = 'process.send([1, process.env._DD_TEST_OPTIMIZATION_NODE_TEST_WORKER], () => process.disconnect())'
     const { result: child, disconnected } = run(
       () => spawn(process.execPath, ['-e', script], { env: {}, stdio: ['pipe', 'pipe', 'pipe'] }),
       message => messages.push(message)

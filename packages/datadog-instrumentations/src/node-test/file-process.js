@@ -2,6 +2,7 @@
 
 const { ChildProcess } = require('node:child_process')
 
+const { NODE_TEST_WORKER_ENV } = require('../../../dd-trace/src/ci-visibility/exporters/test-worker/node-test')
 const log = require('../../../dd-trace/src/log')
 const { noop } = require('./internals')
 const { CONFIGURATION_COMMAND, COVERAGE_MODE } = require('./worker')
@@ -29,7 +30,7 @@ function startFileProcess ({ start, configuration, frameworkVersion, onMessage, 
     prototype.spawn = spawn
     if (Array.isArray(options?.stdio) && Array.isArray(options.envPairs) && !options.stdio.includes('ipc')) {
       options.stdio = [...options.stdio, 'ipc']
-      options.envPairs.push(`DD_NODE_TEST_WORKER=${configuration.isCodeCoverageEnabled ? COVERAGE_MODE : '1'}`)
+      options.envPairs.push(`${NODE_TEST_WORKER_ENV}=${configuration.isCodeCoverageEnabled ? COVERAGE_MODE : '1'}`)
     }
 
     const result = spawn.apply(this, arguments)

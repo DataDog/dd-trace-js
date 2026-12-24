@@ -24,10 +24,11 @@ const getConfig = require('../../../config')
 const { getEnvironmentVariable } = require('../../../config/helper')
 const { captureHttpClients } = require('../../../exporters/common/http-clients')
 const encodeTrace = require('../../encode/trace-object-encoder')
+const { NODE_TEST_WORKER_ENV } = require('./node-test')
 const Writer = require('./writer')
 
 function getInterprocessTraceCode () {
-  const { DD_NODE_TEST_WORKER, DD_PLAYWRIGHT_WORKER, DD_VITEST_WORKER } = getConfig()
+  const { DD_PLAYWRIGHT_WORKER, DD_VITEST_WORKER } = getConfig()
   if (getEnvironmentVariable('JEST_WORKER_ID')) {
     return JEST_WORKER_TRACE_PAYLOAD_CODE
   }
@@ -43,7 +44,7 @@ function getInterprocessTraceCode () {
   if (getEnvironmentVariable('TINYPOOL_WORKER_ID') || DD_VITEST_WORKER) {
     return VITEST_WORKER_TRACE_PAYLOAD_CODE
   }
-  if (DD_NODE_TEST_WORKER) {
+  if (getEnvironmentVariable(NODE_TEST_WORKER_ENV)) {
     return NODE_TEST_WORKER_TRACE_PAYLOAD_CODE
   }
   return null
@@ -70,7 +71,7 @@ function getInterprocessLogsCode () {
   if (getEnvironmentVariable('TINYPOOL_WORKER_ID') || getConfig().DD_VITEST_WORKER) {
     return VITEST_WORKER_LOGS_PAYLOAD_CODE
   }
-  if (getConfig().DD_NODE_TEST_WORKER) {
+  if (getEnvironmentVariable(NODE_TEST_WORKER_ENV)) {
     return NODE_TEST_WORKER_LOGS_PAYLOAD_CODE
   }
   return null
@@ -86,14 +87,14 @@ function getInterprocessTelemetryCode () {
   if (getEnvironmentVariable('MOCHA_WORKER_ID')) {
     return MOCHA_WORKER_TELEMETRY_PAYLOAD_CODE
   }
-  const { DD_NODE_TEST_WORKER, DD_PLAYWRIGHT_WORKER, DD_VITEST_WORKER } = getConfig()
+  const { DD_PLAYWRIGHT_WORKER, DD_VITEST_WORKER } = getConfig()
   if (DD_PLAYWRIGHT_WORKER) {
     return PLAYWRIGHT_WORKER_TELEMETRY_PAYLOAD_CODE
   }
   if (getEnvironmentVariable('TINYPOOL_WORKER_ID') || DD_VITEST_WORKER) {
     return VITEST_WORKER_TELEMETRY_PAYLOAD_CODE
   }
-  if (DD_NODE_TEST_WORKER) {
+  if (getEnvironmentVariable(NODE_TEST_WORKER_ENV)) {
     return NODE_TEST_WORKER_TELEMETRY_PAYLOAD_CODE
   }
   return null

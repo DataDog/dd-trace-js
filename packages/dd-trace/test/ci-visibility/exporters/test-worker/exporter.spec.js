@@ -398,11 +398,11 @@ describe('CI Visibility Test Worker Exporter', () => {
 
   context('when the process is a node:test worker', () => {
     beforeEach(() => {
-      process.env.DD_NODE_TEST_WORKER = '1'
+      process.env._DD_TEST_OPTIMIZATION_NODE_TEST_WORKER = '1'
     })
 
     afterEach(() => {
-      delete process.env.DD_NODE_TEST_WORKER
+      delete process.env._DD_TEST_OPTIMIZATION_NODE_TEST_WORKER
     })
 
     it('sends traces, logs and telemetry with their own codes', () => {
