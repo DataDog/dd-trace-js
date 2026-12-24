@@ -1853,6 +1853,39 @@ describe('Cypress test span reconciliation', () => {
     })
   }
 
+  it('keeps shared edits to a generated Cypress spec eligible when its original also changes', () => {
+    const CypressPlugin = require('../../datadog-plugin-cypress/src/cypress-plugin').constructor
+    const plugin = new CypressPlugin()
+    const root = fs.mkdtempSync(join(tmpdir(), 'dd-cypress-mapped-'))
+    try {
+      const file = join(root, 'spec.js')
+      const tests = 'it("changed", fn)\nit("sibling", fn)\n'
+      fs.writeFileSync(file, 'beforeEach(setup)\n' + tests)
+      fs.writeFileSync(`${file}.map`, JSON.stringify({ version: 3, sources: ['original.js'], mappings: 'AAAA' }))
+      fs.writeFileSync(join(root, 'original.js'), tests)
+      plugin.repositoryRoot = root
+      plugin.cypressConfig = { isTextTerminal: true }
+      plugin.getTestSuiteSpan = () => createSpan()
+      plugin.isImpactedTestsEnabled = true
+      const start = plugin.getTasks()['dd:testSuiteStart']
+      const args = {
+        testSuite: 'spec.js',
+        testSuiteAbsolutePath: file,
+        testAnnotations: [{ testId: 'sibling', testItTitle: 'sibling', testSourceLine: 3 }],
+      }
+      plugin.modifiedFiles = { 'original.js': [1], 'spec.js': [1] }
+      assert.deepStrictEqual(start(args).testImpactById, {})
+      plugin.modifiedFiles = { 'original.js': [], 'spec.js': [1] }
+      assert.deepStrictEqual(start(args).testImpactById, {})
+      plugin.modifiedFiles = { 'original.js': [1], 'spec.js': [] }
+      assert.deepStrictEqual(start(args).testImpactById, { sibling: false })
+      plugin.modifiedFiles = { 'spec.js': [2] }
+      assert.deepStrictEqual(start(args).testImpactById, { sibling: false })
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('resolves Cypress impact in the original TypeScript spec without trusting generated lines', function () {
     try {
       require('oxc-parser')

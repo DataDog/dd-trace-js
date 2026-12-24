@@ -1174,8 +1174,14 @@ class CypressPlugin {
   #getTestImpactById (file, declarations) {
     if (!this.isImpactedTestsEnabled || !file) return
     const original = resolveOriginalSourceFile(file)
-    const source = original && this.modifiedFiles?.[getTestSuitePath(original, this.repositoryRoot)] ? original : file
-    const lines = this.modifiedFiles?.[getTestSuitePath(source, this.repositoryRoot)]
+    const generatedLines = this.modifiedFiles?.[getTestSuitePath(file, this.repositoryRoot)]
+    const originalLines = original && original !== file
+      ? this.modifiedFiles?.[getTestSuitePath(original, this.repositoryRoot)]
+      : undefined
+    // Neither set of coordinates accounts for edits in the other file.
+    if (generatedLines?.length && originalLines?.length) return {}
+    const source = originalLines?.length ? original : file
+    const lines = originalLines?.length ? originalLines : generatedLines
     const impact = getTestImpact(source, lines)
     if (!impact) return
 
