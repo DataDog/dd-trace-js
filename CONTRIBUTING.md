@@ -575,6 +575,7 @@ Minimal example:
 "DD_AGENT_HOST": [{
   "implementation": "E",
   "type": "string",
+  "namespace": "agent",
   "configurationNames": ["hostname"],
   "default": "127.0.0.1",
   "aliases": ["DD_TRACE_AGENT_HOSTNAME"]
@@ -586,8 +587,8 @@ Important fields:
 - `type`: parser to use for environment variables. Common values are `string`, `boolean`, `int`, `decimal`, `array`, `map`, `json`.
 - `default`: parsed into the runtime type. `null` means `undefined` at runtime.
 - `namespace` sets the internal path to `<namespace>.<canonical environment name>`.
-- `internalPropertyName` sets the internal path when `namespace` is absent.
-- `configurationNames` lists the programmatic options. Its first entry supplies the path when both fields are absent.
+  Entries with programmatic options require a namespace.
+- `configurationNames` lists the option paths accepted by `tracer.init({...})`.
 - `transform`: extra conversion after parsing. This applies to both env vars and programmatic options.
 - `allowed`: whitelist of accepted values.
 - `aliases`: old or alternate env var names.
@@ -719,32 +720,34 @@ config.sampling.DD_TRACE_SAMPLING_RULES
 // [{ sampleRate: 0.5, service: 'api' }]
 ```
 
-### Internal property path
+### Canonical environment name
+
+An environment-only entry can use its canonical name at the root of the config singleton.
 
 ```json
 "DD_API_KEY": [{
   "type": "string",
-  "default": null,
-  "internalPropertyName": "apiKey"
+  "default": null
 }]
 ```
 
 Result:
 
 ```js
-config.apiKey
+config.DD_API_KEY
 ```
 
 ## Nested Properties
 
-Dot notation creates nested objects on the config singleton.
+Dot notation in `configurationNames` maps nested `tracer.init({...})` options
+to the namespaced config property.
 
 ```json
 "DD_API_SECURITY_ENABLED": [{
   "type": "boolean",
+  "namespace": "appsec",
   "configurationNames": [
-    "appsec.apiSecurity.enabled",
-    "experimental.appsec.apiSecurity.enabled"
+    "appsec.apiSecurity.enabled"
   ],
   "default": "true"
 }]
@@ -763,7 +766,7 @@ tracer.init({
 Result:
 
 ```js
-config.appsec.apiSecurity.enabled === true
+config.appsec.DD_API_SECURITY_ENABLED === true
 ```
 
 ## Telemetry And Remote Config
@@ -781,7 +784,7 @@ Use this checklist:
 1. Add the new entry to `packages/dd-trace/src/config/supported-configurations.json`.
 2. Pick the correct `type` and `default`.
 3. Add `configurationNames` if the setting should be exposed via `tracer.init({...})`. Add the documentation to `index.d.ts`.
-4. Use `internalPropertyName` if the runtime property path should differ.
+4. Set `namespace` for entries with `configurationNames`.
 5. Add `transform` or `allowed` only if the raw parsed value is not enough.
 6. Add `aliases` or `deprecated` only for compatibility.
 7. Regenerate types if needed.

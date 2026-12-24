@@ -12,22 +12,7 @@ const TextMapPropagator = require('../../dd-trace/src/opentracing/propagation/te
 
 const CHECKPOINT_NAME_PREFIX = '_datadog_'
 
-// Propagator that injects only Datadog-style headers (`x-datadog-*`) regardless of the user's
-// `DD_TRACE_PROPAGATION_STYLE_INJECT`. Checkpoints are written and read entirely by Datadog code,
-// so honoring user style preferences would only complicate the payload contract. AWS runs a single
-// tracer, so one lazily-built propagator suffices.
-let datadogOnlyPropagator
-
-function getDatadogOnlyPropagator (tracer) {
-  if (datadogOnlyPropagator) return datadogOnlyPropagator
-  const config = tracer._config
-  // Persist only Datadog trace headers. The live config still supplies the x-datadog-tags size limit.
-  const shadowConfig = Object.create(config)
-  shadowConfig.propagation = { ...config.propagation, DD_TRACE_PROPAGATION_STYLE_INJECT: ['datadog'] }
-  shadowConfig.baggage = { ...config.baggage, DD_TRACE_LEGACY_BAGGAGE_ENABLED: false }
-  datadogOnlyPropagator = new TextMapPropagator(shadowConfig)
-  return datadogOnlyPropagator
-}
+let checkpointPropagator
 
 /**
  * Build the Datadog-format headers dict from a span context.
@@ -39,9 +24,9 @@ function getDatadogOnlyPropagator (tracer) {
  */
 function injectHeaders (tracer, span) {
   const headers = /** @type {Record<string, string>} */ ({})
-  const propagator = getDatadogOnlyPropagator(tracer)
+  checkpointPropagator ??= new TextMapPropagator(tracer._config)
   const ctx = typeof span?.context === 'function' ? span.context() : span
-  propagator.inject(ctx, headers)
+  checkpointPropagator.inject(ctx, headers, 'datadog')
   return headers
 }
 

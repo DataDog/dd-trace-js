@@ -129,8 +129,6 @@ function getSupportedConfigurationInfo (filePath) {
     for (const entry of entries) {
       if (typeof entry.namespace === 'string') {
         targets.add(`${entry.namespace}.${envName}`)
-      } else if (typeof entry.internalPropertyName === 'string') {
-        targets.add(entry.internalPropertyName)
       }
 
       for (const alias of entry.aliases ?? []) {

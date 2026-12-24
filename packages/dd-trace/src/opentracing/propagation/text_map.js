@@ -297,6 +297,20 @@ function extractB3SingleContext (carrier) {
   return extractB3Context(extractB3SingleHeader(header))
 }
 
+/** @param {DatadogSpanContext} spanContext */
+function publishTraceTagInjection (spanContext) {
+  /** @type {TraceTagInjection} */
+  const injection = { spanContext }
+  injectCh.publish(injection)
+  return injection
+}
+
+/** @param {Record<string, string>} carrier */
+function logInjectedCarrier (carrier) {
+  // eslint-disable-next-line eslint-rules/eslint-log-printf-style
+  log.debug(() => `Inject into carrier: ${JSON.stringify(pickTextMap(carrier))}.`)
+}
+
 class TextMapPropagator {
   /** @type {Set<string> | undefined} Cached `Set` view of the configured baggage tag keys. */
   #baggageTagKeysSet
@@ -388,15 +402,17 @@ class TextMapPropagator {
   /**
    * @param {DatadogSpanContext | null | undefined} spanContext
    * @param {Record<string, string>} [carrier]
+   * @param {'datadog'} [format]
    * @returns {Record<string, string> | undefined}
    */
-  inject (spanContext, carrier) {
+  inject (spanContext, carrier, format) {
     if (carrier === null) return
+    if (format === 'datadog') return this.#injectDatadog(spanContext, carrier)
+
     let injectedCarrier = this.#injectBaggageItems(spanContext, carrier)
     if (!spanContext) return injectedCarrier
 
-    const injectTraceContext = this.#config.tracing.DD_APM_TRACING_ENABLED !== false ||
-      hasTraceSourcePropagationTag(spanContext._trace.tags)
+    const injectTraceContext = this.#shouldInjectTraceContext(spanContext)
     let traceTagReplacements
     let optionalTraceTagCount = 0
     /** @type {TraceTagInjection | undefined} */
@@ -404,15 +420,16 @@ class TextMapPropagator {
     if (injectTraceContext && injectCh.hasSubscribers && (
       this.#hasPropagationStyle('inject', 'datadog') || this.#hasPropagationStyle('inject', 'tracecontext')
     )) {
-      traceTagInjection = { spanContext }
-      injectCh.publish(traceTagInjection)
+      traceTagInjection = publishTraceTagInjection(spanContext)
       traceTagReplacements = traceTagInjection.traceTagReplacements
       optionalTraceTagCount = traceTagInjection.optionalTraceTagCount ?? 0
     }
     if (injectTraceContext) {
-      injectedCarrier = this.#injectDatadog(
-        spanContext, injectedCarrier ?? carrier, traceTagReplacements, optionalTraceTagCount
-      ) ?? injectedCarrier
+      if (this.#hasPropagationStyle('inject', 'datadog')) {
+        injectedCarrier = this.#writeDatadogHeaders(
+          spanContext, injectedCarrier ?? carrier, traceTagReplacements, optionalTraceTagCount
+        )
+      }
       injectedCarrier = this.#injectB3MultipleHeaders(spanContext, injectedCarrier ?? carrier) ?? injectedCarrier
       injectedCarrier = this.#injectB3SingleHeader(spanContext, injectedCarrier ?? carrier) ?? injectedCarrier
     }
@@ -423,12 +440,24 @@ class TextMapPropagator {
 
     if (injectedCarrier === undefined) return
 
-    carrier = injectedCarrier
+    logInjectedCarrier(injectedCarrier)
 
-    // eslint-disable-next-line eslint-rules/eslint-log-printf-style
-    log.debug(() => `Inject into carrier: ${JSON.stringify(pickTextMap(carrier))}.`)
+    return injectedCarrier
+  }
 
-    return carrier
+  /**
+   * @param {DatadogSpanContext | null | undefined} spanContext
+   * @param {Record<string, string>} [carrier]
+   */
+  #injectDatadog (spanContext, carrier) {
+    if (!spanContext || !this.#shouldInjectTraceContext(spanContext)) return
+
+    const injection = injectCh.hasSubscribers ? publishTraceTagInjection(spanContext) : undefined
+    const injectedCarrier = this.#writeDatadogHeaders(
+      spanContext, carrier, injection?.traceTagReplacements, injection?.optionalTraceTagCount ?? 0
+    )
+    logInjectedCarrier(injectedCarrier)
+    return injectedCarrier
   }
 
   /**
@@ -461,14 +490,19 @@ class TextMapPropagator {
 
   /**
    * @param {DatadogSpanContext} spanContext
+   */
+  #shouldInjectTraceContext (spanContext) {
+    return this.#config.tracing.DD_APM_TRACING_ENABLED !== false ||
+      hasTraceSourcePropagationTag(spanContext._trace.tags)
+  }
+
+  /**
+   * @param {DatadogSpanContext} spanContext
    * @param {Record<string, string>} [carrier]
    * @param {Array<string | undefined>} [traceTagReplacements]
    * @param {number} optionalTraceTagCount
-   * @returns {Record<string, string> | undefined}
    */
-  #injectDatadog (spanContext, carrier, traceTagReplacements, optionalTraceTagCount) {
-    if (!this.#hasPropagationStyle('inject', 'datadog')) return
-
+  #writeDatadogHeaders (spanContext, carrier, traceTagReplacements, optionalTraceTagCount) {
     carrier ??= {}
     writeDatadogTraceId(carrier, spanContext.toTraceId())
     writeDatadogParentId(carrier, spanContext.toSpanId())

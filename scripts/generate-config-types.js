@@ -66,7 +66,10 @@ function getPropertyName (canonicalName, entry) {
   if (entry.namespace) {
     return `${entry.namespace}.${canonicalName}`
   }
-  return entry.internalPropertyName ?? entry.configurationNames?.[0] ?? canonicalName
+  if (entry.configurationNames?.length || entry.internalPropertyName !== undefined) {
+    throw new Error(`${canonicalName} requires a namespace when it defines a programmatic or internal name`)
+  }
+  return canonicalName
 }
 
 const FALLBACK_PATTERN =
