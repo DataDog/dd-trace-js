@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const path = require('node:path')
 
 const { describe, it, afterEach } = require('mocha')
 const proxyquire = require('proxyquire').noPreserveCache()
@@ -215,6 +216,30 @@ describe('Test Optimization framework plugin safety guards', () => {
   })
 
   describe('PlaywrightPlugin', () => {
+    it('checks imported test declarations without losing changes to their loading suite', () => {
+      const PlaywrightPlugin = proxyquire('../../../datadog-plugin-playwright/src', {})
+      const plugin = new PlaywrightPlugin({ _exporter: {}, _config: { testOptimization: {} } })
+      plugin.configure({ enabled: true, tracing: {} }, false)
+      const root = path.resolve(__dirname, '../../../../integration-tests/ci-visibility',
+        'playwright-tests-impacted-tests')
+      plugin.repositoryRoot = root
+      const filePath = path.join(root, 'impacted-test.js')
+      const file = path.join(root, 'impacted-cases.js')
+      const onDone = sinon.spy()
+      const modifiedFiles = { 'impacted-cases.js': [7] }
+      const check = channel('ci:playwright:test:is-modified')
+      try {
+        check.publish({ filePath, location: { file, line: 6 }, modifiedFiles, onDone })
+        check.publish({ filePath, location: { file, line: 10 }, modifiedFiles, onDone })
+        modifiedFiles['impacted-test.js'] = [4]
+        check.publish({ filePath, location: { file, line: 10 }, modifiedFiles, onDone })
+        check.publish({ filePath, modifiedFiles, onDone })
+        assert.deepStrictEqual(onDone.args, [[true], [false], [true], [true]])
+      } finally {
+        plugin.configure({ enabled: false, tracing: {} }, false)
+      }
+    })
+
     it('enriches worker reports, caches relative paths per root, and clears path caches when roots change', () => {
       const PlaywrightPlugin = proxyquire('../../../datadog-plugin-playwright/src', {})
       const exportedTraces = []

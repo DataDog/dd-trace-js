@@ -282,10 +282,11 @@ function isFlakyTestRetriesEnabledForTask (providedContext, task) {
  *     isDisabled?: boolean,
  *     isQuarantined?: boolean
  *   }>,
- *   isModified?: boolean
+ *   unchangedTitles?: import('../../dd-trace/src/ci-visibility/test-source').UnchangedTestTitles
  * }> }} providedContext
  * @param {string} testSuiteAbsolutePath
  * @param {string} testName
+ * @param {{ name: string, each?: boolean, location?: { line: number, column?: number } }} task
  * @returns {{
  *   testSuite?: string,
  *   isNew: boolean,
@@ -295,15 +296,22 @@ function isFlakyTestRetriesEnabledForTask (providedContext, task) {
  *   isQuarantined?: boolean
  * }}
  */
-function getVitestTestProperties (providedContext, testSuiteAbsolutePath, testName) {
+function getVitestTestProperties (providedContext, testSuiteAbsolutePath, testName, task) {
   const testProperties = providedContext.testPropertiesByFilepath?.[testSuiteAbsolutePath]
   const knownTests = testProperties?.knownTests
   const testManagementProperties = testProperties?.testManagementTests?.[testName] || {}
+  const unchangedTitles = testProperties?.unchangedTitles
+  const title = unchangedTitles && task.location && unchangedTitles[task.location.line]
+  // Older Vitest runners add one to the stack column for test.each calls.
+  const unchanged = typeof title === 'string'
+    ? title === task.name
+    : title && task.location.column >= title.start && task.location.column <= title.open + (task.each ? 1 : 0) &&
+      task.name.startsWith(title.prefix) && !unchangedTitles.changed.includes(task.name)
 
   return {
     testSuite: testProperties?.testSuite,
     isNew: Array.isArray(knownTests) && !knownTests.includes(testName),
-    isModified: testProperties?.isModified === true,
+    isModified: Boolean(unchangedTitles) && !unchanged,
     isAttemptToFix: testManagementProperties.isAttemptToFix,
     isDisabled: testManagementProperties.isDisabled,
     isQuarantined: testManagementProperties.isQuarantined,

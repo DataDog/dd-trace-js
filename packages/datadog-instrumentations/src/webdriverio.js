@@ -1282,8 +1282,9 @@ function completeCoordinatorInitialization (state) {
  * @param {CoordinatorState} state
  * @param {import('node:diagnostics_channel').Channel} requestChannel
  * @param {(response: object) => void} onDone
+ * @param {string[]} [candidateFiles] Repository-relative spec files for impacted test detection.
  */
-function requestCoordinatorData (state, requestChannel, onDone) {
+function requestCoordinatorData (state, requestChannel, onDone, candidateFiles) {
   if (!requestChannel.hasSubscribers) {
     onDone({ err: new Error('Test optimization was not initialized correctly') })
     return
@@ -1291,6 +1292,7 @@ function requestCoordinatorData (state, requestChannel, onDone) {
 
   try {
     requestChannel.runStores({
+      candidateFiles,
       onDone: response => state.asyncResource.runInAsyncScope(onDone, undefined, response),
     }, () => {})
   } catch (error) {
@@ -1412,6 +1414,7 @@ function configureCoordinator (state, response) {
 
   if (configuration.isImpactedTestsEnabled) {
     pendingRequests++
+    const root = repositoryRoot || process.cwd()
     requestCoordinatorData(state, modifiedFilesCh, ({ err, modifiedFiles } = {}) => {
       if (err) {
         configuration.isImpactedTestsEnabled = false
@@ -1419,7 +1422,7 @@ function configureCoordinator (state, response) {
         configuration.modifiedFiles = modifiedFiles
       }
       finishRequest()
-    })
+    }, Array.from(state.scheduledFiles, file => getTestSuitePath(file, root)))
   }
 
   finishRequest()

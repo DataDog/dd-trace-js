@@ -713,6 +713,8 @@ describe('getGitDiff', () => {
       'diff',
       '-U0',
       '--no-renames',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
       'base-commit',
       'target-commit',
     ])
@@ -729,6 +731,8 @@ describe('getGitDiff', () => {
       'diff',
       '-U0',
       '--no-renames',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
       'base-commit',
     ])
   })
@@ -750,11 +754,14 @@ describe('getGitDiff', () => {
     cachedExecStub.resetHistory()
     getGitDiff('base-commit', 'target-commit', undefined, { paths: ['src/a.js'], skipFetchCheck: true })
     sinon.assert.calledWith(cachedExecStub, 'git', [
+      '--literal-pathspecs',
       '-c',
       'core.quotepath=false',
       'diff',
       '-U0',
       '--no-renames',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
       'base-commit',
       'target-commit',
       '--',

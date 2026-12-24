@@ -1,13 +1,96 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
 
 const proxyquire = require('proxyquire').noPreserveCache()
 const sinon = require('sinon')
 
+const VitestPlugin = require('../../../datadog-plugin-vitest/src')
+const Tracer = require('../../../dd-trace/src/opentracing/tracer')
 const {
+  TEST_NAME,
+  TEST_SOURCE_END,
+  TEST_SOURCE_START,
   VITEST_WORKER_EFD_SUITE_ADMISSION_REQUEST_CODE,
 } = require('../../../dd-trace/src/plugins/util/test')
+const { getConfigFresh } = require('../../../dd-trace/test/helpers/config')
+
+describe('vitest worker source ranges', () => {
+  for (const version of ['1.6.0', '5.1.2']) {
+    it(`refreshes executed and skipped declarations when a worker reruns a file (${version})`, async () => {
+      const hooks = []
+      const config = getConfigFresh({ experimental: { exporter: 'log' } })
+      const tracer = new Tracer(config)
+      const spans = []
+      tracer._exporter.export = trace => spans.push(...trace)
+      tracer._exporter.flush = done => done()
+      const plugin = new VitestPlugin(tracer, config)
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-vitest-worker-'))
+      const filepath = path.join(root, 'watch.test.mjs')
+      const legacy = version === '1.6.0'
+      const workerConfig = legacy
+        ? { pool: 'threads', poolOptions: { threads: { isolate: false } } }
+        : { pool: 'forks', isolate: false }
+      const previous = globalThis.__vitest_worker__
+      try {
+        globalThis.__vitest_worker__ = { config: workerConfig, providedContext: { _ddRepositoryRoot: root } }
+        plugin.configure({ enabled: true, tracing: config.tracing })
+        proxyquire('../../src/vitest-worker', {
+          './helpers/instrument': {
+            addHook (target, hook) { hooks.push({ target, hook }) },
+          },
+        })
+        class VitestTestRunner {
+          config = workerConfig
+          async onBeforeRunTask () {}
+          async onBeforeTryTask () {}
+          async onAfterTryTask () {}
+          async onAfterRunTask () {}
+        }
+        const runners = hooks.find(({ target }) => legacy
+          ? target.file === 'dist/runners.js'
+          : target.filePattern === 'dist/chunks/index.*')
+        runners.hook({ VitestTestRunner }, version)
+        const runner = new VitestTestRunner()
+        const pkg = {
+          async startTests () {
+            const file = { filepath, result: { state: 'pass' }, tasks: [] }
+            const task = { name: 'moves', type: 'test', file, location: { line, column: 1 }, result: { state: 'run' } }
+            file.tasks.push(task, { name: 'grows', type: 'test', mode: 'skip', file, location: { line: 1, column: 1 } })
+            await runner.onBeforeRunTask(task)
+            await runner.onBeforeTryTask(task, { retry: 0, repeats: 0 })
+            task.result.state = 'pass'
+            await runner.onAfterRunTask(task)
+            return [file]
+          },
+        }
+        for (const { target, hook } of hooks) {
+          if (legacy ? target.name === '@vitest/runner' : target.filePattern === 'dist/chunks/run.*') hook(pkg, version)
+        }
+        const files = [legacy ? filepath : { filepath }]
+        let line = 2
+        fs.writeFileSync(filepath, "test.skip('grows', () => {})\ntest('moves', () => {})\n")
+        await pkg.startTests(files, runner)
+        line = 4
+        fs.writeFileSync(filepath, "test.skip('grows', () => {\n  return 1\n})\ntest('moves', () => {})\n")
+        await pkg.startTests(files, runner)
+      } finally {
+        plugin.configure({ enabled: false }, false)
+        if (previous === undefined) delete globalThis.__vitest_worker__
+        else globalThis.__vitest_worker__ = previous
+        fs.rmSync(root, { recursive: true, force: true })
+      }
+
+      const tests = spans.filter(span => span.name === 'vitest.test')
+      assert.deepStrictEqual(tests.map(({ meta, metrics }) => [
+        meta[TEST_NAME], metrics[TEST_SOURCE_START], metrics[TEST_SOURCE_END],
+      ]), [['moves', 2, 2], ['grows', 1, 1], ['moves', 4, 4], ['grows', 1, 3]])
+    })
+  }
+})
 
 describe('vitest worker EFD suite admission IPC', () => {
   let originalSend

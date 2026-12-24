@@ -809,6 +809,8 @@ moduleTypes.forEach(({
     })
 
     context('impacted tests', () => {
+      const mixedSpec = 'cypress/e2e/attempt-to-fix-order.js'
+
       beforeEach(() => {
         receiver.setKnownTests({
           cypress: {
@@ -834,14 +836,17 @@ moduleTypes.forEach(({
         execSync('git add cypress/e2e/impacted-test.js', { cwd, stdio: 'ignore' })
         execSync('git commit -m "modify impacted-test.js"', { cwd, stdio: 'ignore' })
 
-        // Modify impacted-test-order.js to make it "impacted"
+        // A change outside a declaration still impacts the entire spec.
         const currentContent = fs.readFileSync(path.join(cwd, 'cypress/e2e/impacted-test-order.js'), 'utf-8')
         fs.writeFileSync(
           path.join(cwd, 'cypress/e2e/impacted-test-order.js'),
           currentContent + '\n// modified'
         )
-        execSync('git add cypress/e2e/impacted-test-order.js', { cwd, stdio: 'ignore' })
-        execSync('git commit -m "modify impacted-test-order.js"', { cwd, stdio: 'ignore' })
+        // Reuse the three passing tests, editing only the first test body.
+        const file = path.join(cwd, mixedSpec)
+        fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace("cy.visit('/')", "cy.visit('/') // modified"))
+        execSync(`git add cypress/e2e/impacted-test-order.js ${mixedSpec}`, { cwd, stdio: 'ignore' })
+        execSync('git commit -m "modify Cypress specs"', { cwd, stdio: 'ignore' })
       })
 
       after(function () {
@@ -1062,6 +1067,46 @@ moduleTypes.forEach(({
         ])
       })
 
+      it('retries only modified or new tests in the same spec', async () => {
+        const changed = 'attempt to fix order first test'
+        const unchanged = 'attempt to fix order second test'
+        const added = 'attempt to fix order third test'
+        receiver.setKnownTests({ cypress: { [mixedSpec]: [changed, unchanged] } })
+        receiver.setSettings({
+          impacted_tests_enabled: true,
+          known_tests_enabled: true,
+          early_flake_detection: { enabled: true, slow_test_retries: { '5s': 2 } },
+        })
+        childProcess = exec(version === 'latest' ? testCommand : `${testCommand} --spec ${mixedSpec}`, {
+          cwd,
+          env: {
+            ...getCiVisEvpProxyConfig(receiver.port),
+            CYPRESS_BASE_URL: webAppBaseUrl,
+            SPEC_PATTERN: mixedSpec,
+            GITHUB_BASE_REF: '',
+          },
+        })
+
+        await receiver.gatherPayloadsUntilChildExit(
+          childProcess,
+          ({ url }) => url.endsWith('/api/v2/citestcycle'),
+          payloads => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test').map(event => event.content.meta)
+            assert.strictEqual(tests.length, 7)
+            for (const name of [changed, unchanged, added]) {
+              const attempts = tests.filter(meta => meta[TEST_NAME] === name)
+              assert.strictEqual(attempts.length, name === unchanged ? 1 : 3, name)
+              for (const [index, meta] of attempts.entries()) {
+                assert.strictEqual(meta[TEST_IS_MODIFIED], name === changed ? 'true' : undefined, name)
+                assert.strictEqual(meta[TEST_IS_NEW], name === added ? 'true' : undefined, name)
+                assert.strictEqual(meta[TEST_IS_RETRY], index ? 'true' : undefined, name)
+                assert.strictEqual(meta[TEST_RETRY_REASON], index ? TEST_RETRY_REASON_TYPES.efd : undefined, name)
+              }
+            }
+          }, { hardTimeout: 25000 })
+      })
+
       it('retries impacted tests in the correct order (right after original test)', async () => {
         let testOutput = ''
         receiver.setSettings({
@@ -1109,7 +1154,7 @@ moduleTypes.forEach(({
               const events = payloads.flatMap(({ payload }) => payload.events)
               const tests = events.filter(event => event.type === 'test').map(event => event.content)
 
-              // All tests in the file are new and modified, so they should all be retried
+              // A change outside both known tests makes both eligible for EFD.
               // 2 tests * (1 original + 2 retries) = 6 tests total
               assert.equal(tests.length, 6)
 

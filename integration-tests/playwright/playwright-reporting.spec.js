@@ -25,6 +25,7 @@ const {
   TEST_STATUS,
   TEST_FINAL_STATUS,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
   TEST_TYPE,
   TEST_SOURCE_FILE,
   TEST_PARAMETERS,
@@ -393,10 +394,33 @@ versions.forEach((version) => {
   if (PLAYWRIGHT_VERSION === 'latest' && version !== latest) return
 
   describe(`playwright@${version} worker traces`, function () {
-    const it = version === 'latest' || satisfies(version, '>=1.38.0') ? createPlaywrightIt() : global.it.skip
+    const it = createPlaywrightIt()
+    const workerTraceIt = version === 'latest' || satisfies(version, '>=1.38.0') ? it : global.it.skip
     useSandbox([`@playwright/test@${version}`])
 
-    it('round-trips trace, span, and parent IDs from parallel workers', async (receiver, run) => {
+    it('reports source ranges for executed and statically skipped declarations', async (receiver, run) => {
+      const proc = run('./node_modules/.bin/playwright test -c playwright.config.js /attempt-to-fix-test.js', {
+        cwd: sandboxCwd(),
+        env: {
+          ...getCiVisAgentlessConfig(receiver.port),
+          TEST_DIR: './ci-visibility/playwright-tests-test-management',
+          SHOULD_ALWAYS_PASS: 'true',
+          SHOULD_INCLUDE_SKIPPED_TEST: 'true',
+        },
+      })
+      const events = receiver.gatherPayloadsUntilChildExit(proc, ({ url }) => url === '/api/v2/citestcycle',
+        payloads => {
+          const ranges = payloads.flatMap(({ payload }) => payload.events)
+            .filter(event => event.type === 'test')
+            .map(({ content: { metrics } }) => [metrics[TEST_SOURCE_START], metrics[TEST_SOURCE_END]])
+            .sort(([a], [b]) => a - b)
+          assert.deepStrictEqual(ranges, [[7, 23], [25, 27], [41, 43]])
+        })
+      const [[exitCode]] = await Promise.all([once(proc, 'close'), events])
+      assert.strictEqual(exitCode, 0)
+    })
+
+    workerTraceIt('round-trips trace, span, and parent IDs from parallel workers', async (receiver, run) => {
       const proc = run(
         './node_modules/.bin/playwright test -c playwright.config.js --repeat-each=2 --workers=2',
         {

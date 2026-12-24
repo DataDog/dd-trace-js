@@ -600,6 +600,9 @@ export default function initializeBrowserSupport () {
       testAnnotations.push({
         testId: test.id,
         testName: test.fullTitle(),
+        testItTitle: test.title,
+        testSourceLine: test.invocationDetails && test.invocationDetails.line,
+        testSourceColumn: test.invocationDetails && test.invocationDetails.column,
         pending: test.isPending && test.isPending() || undefined,
         mustFail: annotations.mustFail,
         noAutoRetry: annotations.noAutoRetry,
@@ -738,7 +741,7 @@ export default function initializeBrowserSupport () {
     let testManagementAttemptToFixRetries = 0
     let testManagementTests = {}
     let isImpactedTestsEnabled = false
-    let isModifiedTest = false
+    let testImpactById
     let isTestIsolationEnabled = false
     let isDynamicAtrEnabled = false
     let shouldCollectCoverage = false
@@ -1023,7 +1026,7 @@ export default function initializeBrowserSupport () {
 
         const annotations = getTestAnnotations(test)
         const isAtemptToFix = isTestManagementEnabled && isAttemptToFix && !isSkipped && !annotations.noAutoRetry
-        const isModified = isImpactedTestsEnabled && isModifiedTest
+        const isModified = isImpactedTestsEnabled && Boolean(testImpactById) && testImpactById[test.id] !== false
         const isNew = isKnownTestsEnabled && !isSkipped && isNewTest(test)
 
         // We want is_modified and is_new regardless of the retry reason
@@ -1354,7 +1357,8 @@ export default function initializeBrowserSupport () {
           testManagementAttemptToFixRetries = suiteConfig.testManagementAttemptToFixRetries
           testManagementTests = suiteConfig.testManagementTests
           isImpactedTestsEnabled = suiteConfig.isImpactedTestsEnabled
-          isModifiedTest = suiteConfig.isModifiedTest
+          // Older Node plugins only report whether the spec changed.
+          testImpactById = suiteConfig.testImpactById || (suiteConfig.isModifiedTest && {})
           isTestIsolationEnabled = suiteConfig.isTestIsolationEnabled
           isDynamicAtrEnabled = suiteConfig.isDynamicAtrEnabled
           shouldCollectCoverage = Boolean(suiteConfig.shouldCollectCoverage)
@@ -1451,6 +1455,7 @@ export default function initializeBrowserSupport () {
       try {
         const invocationDetails = Cypress.mocha.getRunner().currentRunnable.invocationDetails
         testInfo.testSourceLine = invocationDetails.line
+        testInfo.testSourceColumn = invocationDetails.column
         testInfo.testSourceStack = invocationDetails.stack
       } catch {}
 

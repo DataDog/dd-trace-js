@@ -6,6 +6,7 @@ const { storage } = require('../../datadog-core')
 const id = require('../../dd-trace/src/id')
 const CiPlugin = require('../../dd-trace/src/plugins/ci_plugin')
 const getConfig = require('../../dd-trace/src/config')
+const { getTestDeclaration, isTestImpacted } = require('../../dd-trace/src/ci-visibility/test-source')
 const {
   SCREENSHOT_UPLOAD_RESULT_ERROR,
   SCREENSHOT_UPLOAD_RESULT_UPLOADED,
@@ -25,7 +26,6 @@ const {
   finishAllTraceSpans,
   getTestSuiteCommonTags,
   getTestSuitePath,
-  isModifiedTest,
   setRumTestCorrelation,
   TEST_BROWSER_NAME,
   TEST_CODE_OWNERS,
@@ -49,6 +49,7 @@ const {
   TEST_RETRY_REASON_TYPES,
   TEST_RETRY_REASON,
   TEST_SESSION_ID,
+  TEST_SOURCE_END,
   TEST_SOURCE_FILE,
   TEST_SOURCE_START,
   TEST_STATUS,
@@ -122,12 +123,19 @@ class PlaywrightPlugin extends CiPlugin {
 
     this.addSub('ci:playwright:test:is-modified', ({
       filePath,
+      location,
+      testTitle,
       modifiedFiles,
       onDone,
     }) => {
-      const testSuite = getTestSuitePath(filePath, this.repositoryRoot)
-      const isModified = isModifiedTest(testSuite, 0, 0, modifiedFiles, this.constructor.id)
-      onDone(isModified)
+      // Imported tests have coordinates in the declaration file, but share setup in the loading suite.
+      const sourceFile = location?.file || filePath
+      if (sourceFile !== filePath) {
+        const suitePath = this.#getCachedRelativePath(filePath, this.repositoryRoot, false)
+        if (modifiedFiles?.[suitePath]?.length) return onDone(true)
+      }
+      const sourcePath = this.#getCachedRelativePath(sourceFile, this.repositoryRoot, false)
+      onDone(isTestImpacted(sourceFile, modifiedFiles?.[sourcePath], location, testTitle))
     })
 
     this.addSub('ci:playwright:session:start', ({
@@ -344,7 +352,7 @@ class PlaywrightPlugin extends CiPlugin {
       }
     })
 
-    this.addSub('ci:playwright:worker:report', ({ traces, takeFailureMedia }) => {
+    this.addSub('ci:playwright:worker:report', ({ traces, takeFailureMedia, resolveSerialEfdFinality }) => {
       const formattedTraces = new Array(traces.length)
       let formattedTestSpan
       const pluginId = this.constructor.id
@@ -467,10 +475,14 @@ class PlaywrightPlugin extends CiPlugin {
         finishPrevious?.(false)
         this.#pendingRetryTestFinishes.delete(retryTestId)
         if (deferFinalStatus) {
-          this.#pendingRetryTestFinishes.set(retryTestId, (isFinal) => {
+          const finish = (isFinal) => {
             isFinalExecution = isFinal
             if (!isFinal) delete formattedTestSpan.meta[TEST_FINAL_STATUS]
             if (readyToExport) exportTraces()
+          }
+          this.#pendingRetryTestFinishes.set(retryTestId, finish)
+          resolveSerialEfdFinality?.(retryTestId, isFinal => {
+            if (this.#pendingRetryTestFinishes.delete(retryTestId)) finish(isFinal)
           })
         }
       }
@@ -549,6 +561,8 @@ class PlaywrightPlugin extends CiPlugin {
         testSuiteAbsolutePath,
         testSourceFileAbsolutePath,
         testSourceLine,
+        testSourceColumn,
+        testTitle,
         browserName,
         isDisabled,
       } = ctx
@@ -565,7 +579,9 @@ class PlaywrightPlugin extends CiPlugin {
         testSourceFile,
         testSourceLine,
         browserName,
-        testSourceFileAbsolutePath
+        testSourceFileAbsolutePath,
+        testSourceColumn,
+        testTitle
       )
 
       span.addTags(ctx.extraTags)
@@ -634,10 +650,6 @@ class PlaywrightPlugin extends CiPlugin {
       }
       if (isNew) {
         span.setTag(TEST_IS_NEW, 'true')
-        if (isEfdRetry) {
-          span.setTag(TEST_IS_RETRY, 'true')
-          span.setTag(TEST_RETRY_REASON, TEST_RETRY_REASON_TYPES.efd)
-        }
       }
       if (hasDynamicName) {
         span.setTag(TEST_HAS_DYNAMIC_NAME, 'true')
@@ -673,10 +685,10 @@ class PlaywrightPlugin extends CiPlugin {
       }
       if (isModified) {
         span.setTag(TEST_IS_MODIFIED, 'true')
-        if (isEfdRetry) {
-          span.setTag(TEST_IS_RETRY, 'true')
-          span.setTag(TEST_RETRY_REASON, TEST_RETRY_REASON_TYPES.efd)
-        }
+      }
+      if (isEfdRetry) {
+        span.setTag(TEST_IS_RETRY, 'true')
+        span.setTag(TEST_RETRY_REASON, TEST_RETRY_REASON_TYPES.efd)
       }
       if (finalStatus && !isDeferredMainTest) {
         span.setTag(TEST_FINAL_STATUS, finalStatus)
@@ -764,10 +776,14 @@ class PlaywrightPlugin extends CiPlugin {
 
     this.addSub('ci:playwright:test:skip', ({
       extraTags,
+      finalStatus,
+      isEfdRetry,
       testName,
       testSuiteAbsolutePath,
       testSourceFileAbsolutePath,
       testSourceLine,
+      testSourceColumn,
+      testTitle,
       browserName,
       isNew,
       isAttemptToFix,
@@ -787,12 +803,18 @@ class PlaywrightPlugin extends CiPlugin {
         testSourceFile,
         testSourceLine,
         browserName,
-        testSourceFileAbsolutePath
+        testSourceFileAbsolutePath,
+        testSourceColumn,
+        testTitle
       )
 
       span.addTags(extraTags)
       span.setTag(TEST_STATUS, 'skip')
-      span.setTag(TEST_FINAL_STATUS, 'skip')
+      if (finalStatus) span.setTag(TEST_FINAL_STATUS, finalStatus)
+      if (isEfdRetry) {
+        span.setTag(TEST_IS_RETRY, 'true')
+        span.setTag(TEST_RETRY_REASON, TEST_RETRY_REASON_TYPES.efd)
+      }
 
       if (isNew) {
         span.setTag(TEST_IS_NEW, 'true')
@@ -963,13 +985,15 @@ class PlaywrightPlugin extends CiPlugin {
     testSourceFile,
     testSourceLine,
     browserName,
-    testSourceFileAbsolutePath
+    testSourceFileAbsolutePath,
+    testSourceColumn,
+    testTitle
   ) {
     const testSuiteSpan = this._testSuiteSpansByTestSuiteAbsolutePath.get(testSuiteAbsolutePath)
-
-    const extraTags = {
-      [TEST_SOURCE_START]: testSourceLine,
-    }
+    const sourcePath = testSourceFileAbsolutePath || testSuiteAbsolutePath
+    const declaration = getTestDeclaration(sourcePath, testSourceLine, testSourceColumn, testTitle)
+    const extraTags = { [TEST_SOURCE_START]: declaration?.line ?? testSourceLine }
+    if (declaration) extraTags[TEST_SOURCE_END] = declaration.endLine
     if (testSourceFile) {
       extraTags[TEST_SOURCE_FILE] = testSourceFile
     }

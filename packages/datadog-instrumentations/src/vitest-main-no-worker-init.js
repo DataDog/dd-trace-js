@@ -8,6 +8,7 @@ const satisfies = require('../../../vendor/dist/semifies')
 const { getDynamicAtrRetryCount } = require('../../dd-trace/src/ci-visibility/dynamic-atr-retries')
 const { EMPTY_EFD_RETRY_POLICY, hasEfdRetries } = require('../../dd-trace/src/ci-visibility/efd-retry-policy')
 const { RUM_TEST_EXECUTION_ID_COOKIE_NAME } = require('../../dd-trace/src/ci-visibility/rum')
+const { clearTestSourceCache } = require('../../dd-trace/src/ci-visibility/test-source')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../dd-trace/src/config/helper')
 const log = require('../../dd-trace/src/log')
 const {
@@ -20,6 +21,7 @@ const {
 const {
   getTestName,
   getTypeTasks,
+  getVitestTestProperties,
   getWorkspaceProject,
   isFlakyTestRetriesEnabledForTask,
   realpath,
@@ -423,7 +425,6 @@ function configure (ctx, frameworkVersion, testSpecifications, setupData, option
 
   const {
     knownTestsBySuite,
-    modifiedFiles,
     repositoryRoot,
     testManagementTestsBySuite,
     testPropertiesByFilepath,
@@ -443,7 +444,7 @@ function configure (ctx, frameworkVersion, testSpecifications, setupData, option
       ]
     : undefined
 
-  setProvidedContext(ctx, {
+  const setupContext = {
     _ddVitestWorkerSetup: {
       isActive: true,
       attemptToFixRetries: state.testManagementAttemptToFixRetries,
@@ -457,15 +458,22 @@ function configure (ctx, frameworkVersion, testSpecifications, setupData, option
       flakyTestRetriesConfiguration,
       isRumCorrelationEnabled: !canRaceRumCorrelation(ctx, testSpecifications),
       knownTests: knownTestsBySuite || {},
-      modifiedFiles: modifiedFiles || {},
       quarantinedTests: getSelectedTestManagementTests(testManagementTestsBySuite, 'isQuarantined'),
       repositoryRoot: repositoryRoot || process.cwd(),
       rumTestExecutionIdCookieName: RUM_TEST_EXECUTION_ID_COOKIE_NAME,
       testPropertiesByFilepath: testPropertiesByFilepath || {},
     },
-  }, 'Could not send Vitest setup context, so main-process execution changes will not work.')
+  }
+  const provideSetup = () => setProvidedContext(ctx, setupContext,
+    'Could not send Vitest setup context, so main-process execution changes will not work.')
+  provideSetup()
 
   installMainProcessReporter(ctx, frameworkVersion, testSessionConfiguration || {}, setupData, state, {
+    refreshTestImpact: options.refreshTestImpact && (async () => {
+      await options.refreshTestImpact()
+      // Browser-safe context may be a serialized string rather than a reference to the updated map.
+      provideSetup()
+    }),
     shouldReportTestModule,
   })
 }
@@ -722,6 +730,8 @@ function installMainProcessReporter (
   const reporterState = {
     frameworkVersion,
     isActive: true,
+    needsImpactRefresh: false,
+    refreshTestImpact: options.refreshTestImpact,
     shouldReportTestModule: options.shouldReportTestModule,
     state,
     testSessionConfiguration,
@@ -789,6 +799,12 @@ function createMainProcessReporter (reporterState) {
 
       runState = createMainProcessReporterRunState()
       runStateStack.push(runState)
+      // Vitest awaits run start before serializing the pool context. A changed spec set
+      // has already reconfigured this reporter and obtained a fresh diff in runFiles.
+      if (reporterState.needsImpactRefresh) {
+        reporterState.needsImpactRefresh = false
+        return reporterState.refreshTestImpact()
+      }
     },
 
     onTestRunEnd () {
@@ -852,6 +868,9 @@ function createMainProcessReporter (reporterState) {
       runState.finishedTaskIds.clear()
       runState.taskAttemptStatuses.clear()
       runState.tasksWithRecordedFinalAttempt.clear()
+      // Watch reruns reuse the session, so cached titles can point to pre-edit declarations.
+      clearTestSourceCache()
+      reporterState.needsImpactRefresh = isReporterActive() && !!reporterState.refreshTestImpact
     },
 
     onFinished (files) {
@@ -1086,23 +1105,19 @@ function createMainProcessReporter (reporterState) {
 
   function getMainProcessTestProperties (task, testSuiteAbsolutePath, testName) {
     const { state, testOptimizationData, testSessionConfiguration } = reporterState
-    const testProperties = testOptimizationData.testPropertiesByFilepath?.[testSuiteAbsolutePath]
-    const testSuite = testProperties?.testSuite || getTestSuitePath(
+    const assignedProperties = getVitestTestProperties(testOptimizationData, testSuiteAbsolutePath, testName, task)
+    const testSuite = assignedProperties.testSuite || getTestSuitePath(
       testSuiteAbsolutePath,
       testSessionConfiguration.repositoryRoot || process.cwd()
     )
-    const knownTests = testProperties?.knownTests
-    const testManagementProperties = testProperties?.testManagementTests?.[testName] || {}
     const annotations = task.meta?.__ddTestOptAnnotations || {}
-    const isAttemptToFix = testManagementProperties.isAttemptToFix && !annotations.noAutoRetry
+    const isAttemptToFix = assignedProperties.isAttemptToFix && !annotations.noAutoRetry
     const isNew = !!(
       !isAttemptToFix &&
       state.isKnownTestsEnabled &&
-      knownTests &&
       (state.isEfdSuiteAdmissionEnabled || !state.isEarlyFlakeDetectionFaulty) &&
-      !knownTests.includes(testName)
+      assignedProperties.isNew
     )
-    const isModified = testProperties?.isModified === true
     const { flakyTestRetriesConfiguration } = testOptimizationData
     const isFlakyTestRetries = !annotations.noAutoRetry && !!flakyTestRetriesConfiguration &&
       isFlakyTestRetriesEnabledForTask({
@@ -1116,12 +1131,12 @@ function createMainProcessReporter (reporterState) {
     return {
       isAttemptToFix,
       annotations,
-      assignedProperties: testManagementProperties,
-      isDisabled: testManagementProperties.isDisabled && !annotations.mustFail,
+      assignedProperties,
+      isDisabled: assignedProperties.isDisabled && !annotations.mustFail,
       isEarlyFlakeDetection: task.meta?.__ddTestOptEfdRetries !== undefined,
       isFlakyTestRetries,
-      isQuarantined: testManagementProperties.isQuarantined && !annotations.mustFail,
-      isModified,
+      isQuarantined: assignedProperties.isQuarantined && !annotations.mustFail,
+      isModified: assignedProperties.isModified,
       isNew,
       testSuite,
       hasDynamicName: isNew && DYNAMIC_NAME_RE.test(testName),
@@ -1184,6 +1199,7 @@ function createTaskFromReportedTask (reportedTask, file, suite) {
     type: reportedTask.type,
     name: reportedTask.name || reportedTask.relativeModuleId || reportedTask.moduleId,
     location: reportedTask.location,
+    each: reportedTask.options?.each,
     mode: reportedTask.options?.mode,
     meta: getReportedTaskMeta(reportedTask),
     result: getReportedTaskResult(reportedTask),
@@ -1474,6 +1490,8 @@ function reportFinalTestAttempt (testReport) {
       startTime: Number.isFinite(attemptStartTime) ? attemptStartTime : undefined,
       duration: task.meta?.__ddTestOptAttemptDurations?.[attemptIndex],
       testStartLine: task.location?.line,
+      testStartColumn: task.location?.column,
+      testTitle: task.name,
       testExecutionId,
       ...testSuiteStore,
     })
@@ -1564,6 +1582,8 @@ function reportTestAttempt (testReport, attempt) {
       ? attemptStartTime
       : (Number.isFinite(duration) && duration >= 0 ? Date.now() - duration : undefined),
     testStartLine: task.location?.line,
+    testStartColumn: task.location?.column,
+    testTitle: task.name,
     testExecutionId,
   }
   recordTestManagementExecution({

@@ -4190,6 +4190,9 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
 
   context('impacted tests', () => {
     const NUM_RETRIES = 3
+    const siblingSuite = 'ci-visibility/test-impacted-test/test-impacted-2.js'
+    const hookSuite = 'ci-visibility/test-impacted-test/adjacent-hook.js'
+    const duplicateSuite = 'ci-visibility/test-impacted-test/duplicate-titles.js'
     // Written into the sandbox fixture by the before hook below.
     const manualRetryTestTitle = 'fails first then passes after manual retry'
     const manualRetryTestName = `impacted tests ${manualRetryTestTitle}`
@@ -4202,7 +4205,6 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
       })
     })
 
-    // Modify `test-impacted-1.js` to mark it as impacted
     before(() => {
       execSync('git checkout -b feature-branch', { cwd, stdio: 'ignore' })
       fs.writeFileSync(
@@ -4241,8 +4243,17 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
           })
         })`
       )
-      execSync('git add ci-visibility/test-impacted-test/test-impacted-1.js', { cwd, stdio: 'ignore' })
-      execSync('git commit -m "modify test-impacted-1.js"', { cwd, stdio: 'ignore' })
+      // Unlike the first file, this diff is confined to a single test body.
+      const file = path.join(cwd, siblingSuite)
+      const source = fs.readFileSync(file, 'utf8')
+      fs.writeFileSync(file, source.replace('assert.strictEqual(1 + 2, 4)', 'assert.strictEqual(1 + 2, 3)'))
+      const hookFile = path.join(cwd, hookSuite)
+      fs.writeFileSync(hookFile, fs.readFileSync(hookFile, 'utf8')
+        .replace('  beforeEach(function () { this.timeout(4000) })\n', '')
+        .replace('function (done)', 'function(done)'))
+      execSync(`git add ${hookSuite}`, { cwd, stdio: 'ignore' })
+      execSync(`git add ci-visibility/test-impacted-test/test-impacted-1.js ${siblingSuite}`, { cwd, stdio: 'ignore' })
+      execSync('git commit -m "modify impacted tests"', { cwd, stdio: 'ignore' })
     })
 
     after(() => {
@@ -4308,9 +4319,6 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
           }
 
           if (isEfd) {
-            // Need to filter down to 'impacted tests can pass normally' because
-            // the other test is also retried. This is because we don't have line visibility:
-            // We'll retry all the test in a file as long as any of them is modified.
             const retriedTests = tests.filter(
               test => test.meta[TEST_IS_RETRY] === 'true' &&
               test.meta[TEST_NAME] === 'impacted tests can pass normally'
@@ -4416,7 +4424,186 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
       assert.strictEqual(finalStatusTests[0].meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
     }
 
+    for (const [scenario, parallel] of [
+      ['body', false], ['body', true], ['header and body', false], ['replace shared setup', false],
+      ['delete standalone test', false], ['insert test and hook together', false],
+    ]) {
+      const run = parallel ? parallelIt : it
+      run(`checks impact with duplicate titles (${scenario}, parallel=${parallel})`, async () => {
+        const known = ['first same title', 'edited', 'second same title', 'known one', 'known two', 'known three']
+          .map(name => `ranges ${name}`)
+        const shared = scenario === 'replace shared setup' || scenario === 'insert test and hook together'
+        const deleted = scenario === 'delete standalone test'
+        if (shared) known.push('ranges inserted')
+        const files = ['./test-impacted-test/duplicate-titles']
+        if (parallel) files.push('./test-impacted-test/parallel-helper')
+        receiver.setKnownTests({
+          mocha: {
+            [duplicateSuite]: known,
+            'ci-visibility/test-impacted-test/parallel-helper.js': ['impacted tests parallel helper can pass normally'],
+          },
+        })
+        receiver.setSettings({
+          early_flake_detection: { enabled: true, faulty_session_threshold: 100, slow_test_retries: { '5s': 2 } },
+          impacted_tests_enabled: true,
+          known_tests_enabled: true,
+        })
+        const file = path.join(cwd, duplicateSuite)
+        const source = fs.readFileSync(file, 'utf8')
+        try {
+          let updated = source.replace('1 + 2', '2 + 1')
+          if (scenario === 'header and body') updated = updated.replace('function ()', 'function()')
+          if (scenario === 'replace shared setup') {
+            updated = source.replace('registerSetup(() => {})', "it('inserted', () => {\n    return 1\n  })")
+          }
+          if (scenario === 'insert test and hook together') {
+            updated = source.replace("  it('new'", "  it('inserted', () => {}); beforeEach(() => {})\n  it('new'")
+          }
+          if (deleted) updated = source.replace("  it('known two', () => {})\n", '')
+          fs.writeFileSync(file, updated)
+          childProcess = exec(runTestsCommand, {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              GITHUB_BASE_REF: '',
+              ...(parallel && { RUN_IN_PARALLEL: 'true' }),
+              TESTS_TO_RUN: JSON.stringify(files),
+              SHOULD_CHECK_RESULTS: '1',
+            },
+          })
+          const events = receiver.gatherPayloadsUntilChildExit(
+            childProcess, ({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
+              const events = payloads.flatMap(({ payload }) => payload.events)
+              const tests = events.filter(event => event.type === 'test' &&
+                event.content.meta[TEST_SOURCE_FILE] === duplicateSuite).map(event => event.content.meta)
+              assert.strictEqual(tests.length, shared ? 24 : deleted ? 8 : 11)
+              for (const name of [...known, 'ranges new']) {
+                const attempts = tests.filter(meta => meta[TEST_NAME] === name)
+                if (deleted && name === 'ranges known two') {
+                  assert.strictEqual(attempts.length, 0)
+                  continue
+                }
+                const edited = shared || (!deleted && name === 'ranges edited')
+                const added = name === 'ranges new'
+                assert.strictEqual(attempts.length, edited || added ? 3 : 1, name)
+                for (const [index, meta] of attempts.entries()) {
+                  assert.strictEqual(meta[TEST_IS_MODIFIED], edited ? 'true' : undefined, name)
+                  assert.strictEqual(meta[TEST_IS_NEW], added ? 'true' : undefined, name)
+                  assert.strictEqual(meta[TEST_IS_RETRY], index ? 'true' : undefined, name)
+                  assert.strictEqual(meta[TEST_RETRY_REASON], index ? TEST_RETRY_REASON_TYPES.efd : undefined, name)
+                }
+              }
+            }
+          )
+          const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), events])
+          assert.strictEqual(exitCode, 0)
+        } finally {
+          fs.writeFileSync(file, source)
+        }
+      })
+    }
+
+    it('retries every test once per round when a hook deletion and a declaration edit share a hunk', async () => {
+      const known = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth'].map(name => `adjacent ${name}`)
+      receiver.setKnownTests({ mocha: { [hookSuite]: known } })
+      receiver.setSettings({
+        early_flake_detection: { enabled: true, faulty_session_threshold: 100, slow_test_retries: { '5s': 2 } },
+        impacted_tests_enabled: true,
+        known_tests_enabled: true,
+      })
+      childProcess = exec(runTestsCommand, {
+        cwd,
+        env: {
+          ...getCiVisAgentlessConfig(receiver.port),
+          GITHUB_BASE_REF: '',
+          TESTS_TO_RUN: JSON.stringify(['./test-impacted-test/adjacent-hook']),
+          SHOULD_CHECK_RESULTS: '1',
+        },
+      })
+      const events = receiver.gatherPayloadsUntilChildExit(
+        childProcess, ({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
+          const tests = payloads.flatMap(({ payload }) => payload.events)
+            .filter(event => event.type === 'test').map(event => event.content.meta)
+          assert.strictEqual(tests.filter(meta => meta[TEST_IS_RETRY] === 'true').length, 14)
+          assert.strictEqual(tests.length, 21)
+          for (const name of [...known, 'adjacent new']) {
+            const attempts = tests.filter(meta => meta[TEST_NAME] === name)
+            assert.strictEqual(attempts.length, 3, name)
+            const retries = attempts.filter(meta => meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd)
+            assert.strictEqual(retries.length, 2, name)
+            assert.ok(attempts.every(meta => meta[TEST_IS_MODIFIED] === 'true'), name)
+            const isNew = name === 'adjacent new' ? 'true' : undefined
+            assert.ok(attempts.every(meta => meta[TEST_IS_NEW] === isNew), name)
+          }
+        }
+      )
+      const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), events])
+      assert.strictEqual(exitCode, 0)
+    })
+
     context('test is not new', () => {
+      for (const parallel of [false, true]) {
+        const test = parallel ? parallelIt : it
+        test(`retries only the changed known test in a modified file (parallel=${parallel})`, async () => {
+          const changed = 'impacted tests 2 can fail'
+          const unchanged = 'impacted tests 2 can pass normally'
+          receiver.setKnownTests({
+            mocha: {
+              [siblingSuite]: [changed, unchanged],
+              'ci-visibility/test-impacted-test/parallel-helper.js': [
+                'impacted tests parallel helper can pass normally',
+              ],
+            },
+          })
+          receiver.setSettings({
+            early_flake_detection: {
+              enabled: true,
+              faulty_session_threshold: 100,
+              slow_test_retries: { '5s': NUM_RETRIES },
+            },
+            impacted_tests_enabled: true,
+            known_tests_enabled: true,
+          })
+
+          const files = ['./test-impacted-test/test-impacted-2']
+          if (parallel) files.push('./test-impacted-test/parallel-helper')
+          childProcess = exec(runTestsCommand, {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              GITHUB_BASE_REF: '',
+              ...(parallel && { RUN_IN_PARALLEL: 'true' }),
+              TESTS_TO_RUN: JSON.stringify(files),
+              SHOULD_CHECK_RESULTS: '1',
+            },
+          })
+          const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+            childProcess, ({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
+              const events = payloads.flatMap(({ payload }) => payload.events)
+              const tests = events.filter(event => event.type === 'test').map(event => event.content.meta)
+              if (parallel) {
+                const session = events.find(event => event.type === 'test_session_end')
+                assert.strictEqual(session.content.meta[MOCHA_IS_PARALLEL], 'true')
+              }
+              const attempts = tests.filter(meta => meta[TEST_NAME] === changed)
+              assert.strictEqual(attempts.length, NUM_RETRIES + 1)
+              assert.ok(attempts.every(meta => meta[TEST_IS_MODIFIED] === 'true'))
+              assert.ok(tests.every(meta => !meta[TEST_IS_NEW]))
+              const retries = attempts.filter(meta => meta[TEST_IS_RETRY] === 'true')
+              assert.strictEqual(retries.length, NUM_RETRIES)
+              assert.ok(retries.every(meta => meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd))
+              const siblings = tests.filter(meta => meta[TEST_NAME] === unchanged)
+              assert.strictEqual(siblings.length, 1)
+              assert.strictEqual(siblings[0][TEST_STATUS], 'pass')
+              assert.strictEqual(siblings[0][TEST_IS_MODIFIED], undefined)
+              assert.strictEqual(siblings[0][TEST_IS_RETRY], undefined)
+            }
+          )
+          const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), eventsPromise])
+          assert.strictEqual(exitCode, 0)
+        })
+      }
+
       it('should be detected as impacted', async () => {
         receiver.setSettings({ impacted_tests_enabled: true })
 

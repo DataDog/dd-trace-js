@@ -39,6 +39,8 @@ const {
   TEST_LEVELS_METADATA,
   TEST_MODULE,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
+  getTestSourceEnd,
   finishAllTraceSpans,
   getRelativeCoverageFiles,
   getTestCoverageLinesData,
@@ -151,6 +153,12 @@ const {
   RUNTIME_VERSION,
 } = require('../../dd-trace/src/plugins/util/env')
 const { DD_MAJOR } = require('../../../version')
+const {
+  clearTestSourceCache,
+  getTestDeclarationLines,
+  getTestImpact,
+  getUnchangedTestTitles,
+} = require('../../dd-trace/src/ci-visibility/test-source')
 const collectCoverage = require('./coverage')
 const observeRetryConfig = require('./retry-config-observer')
 const observeSetupHandoff = require('./setup-handoff')
@@ -172,6 +180,41 @@ const CYPRESS_STATUS_TO_TEST_STATUS = {
 }
 
 const SCREENSHOT_ATTEMPT_RE = /\(attempt \d+\)/
+
+/**
+ * @param {Array<{ absolute?: string }> | undefined} specs
+ * @param {string} repositoryRoot
+ */
+function getImpactCandidateFiles (specs, repositoryRoot) {
+  if (!specs?.length) return
+  const files = []
+  for (const { absolute } of specs) {
+    if (!absolute) return
+    files.push(getTestSuitePath(absolute, repositoryRoot))
+    const original = resolveOriginalSourceFile(absolute)
+    if (original) files.push(getTestSuitePath(original, repositoryRoot))
+  }
+  return files
+}
+
+/**
+ * @param {import('../../dd-trace/src/opentracing/span')} span
+ * @param {string | undefined} file
+ * @param {string | undefined} title
+ * @param {{ testSourceLine?: number, testSourceColumn?: number, testSourceStack?: string }} [details]
+ */
+function setTestSourceLines (span, file, title, details) {
+  if (!details?.testSourceLine) return
+  const { testSourceLine, testSourceColumn, testSourceStack } = details
+  const direct = file && shouldTrustInvocationDetailsLine(file, testSourceLine)
+  const line = direct ? testSourceLine : file && title && resolveSourceLineForTest(file, title, testSourceStack)
+  span.setTag(TEST_SOURCE_START, line || testSourceLine)
+  // Never use generated coordinates to index a different source file.
+  if (!line) return
+  const sourceFile = direct ? file : resolveOriginalSourceFile(file) || file
+  const end = getTestSourceEnd(sourceFile, line, direct ? testSourceColumn : undefined, title)
+  if (end) span.setTag(TEST_SOURCE_END, end)
+}
 
 function getScreenshotFilePath (screenshot) {
   return typeof screenshot === 'string' ? screenshot : screenshot?.path
@@ -1124,16 +1167,48 @@ class CypressPlugin {
     return this.libraryConfigurationPromise
   }
 
-  getIsTestModified (testSuiteAbsolutePath) {
-    const relativeTestSuitePath = getTestSuitePath(testSuiteAbsolutePath, this.repositoryRoot)
-    if (!this.modifiedFiles) {
-      return false
+  /**
+   * @param {string | undefined} file
+   * @param {Array<{ testId?: string, testItTitle?: string, testSourceLine?: number }>} declarations
+   */
+  #getTestImpactById (file, declarations) {
+    if (!this.isImpactedTestsEnabled || !file) return
+    const original = resolveOriginalSourceFile(file)
+    const generatedLines = this.modifiedFiles?.[getTestSuitePath(file, this.repositoryRoot)]
+    const originalLines = original && original !== file
+      ? this.modifiedFiles?.[getTestSuitePath(original, this.repositoryRoot)]
+      : undefined
+    // Neither set of coordinates accounts for edits in the other file.
+    if (generatedLines?.length && originalLines?.length) return {}
+    const source = originalLines?.length ? original : file
+    const lines = originalLines?.length ? originalLines : generatedLines
+    const impact = getTestImpact(source, lines)
+    if (!impact) return
+
+    // Only send exclusions. Missing IDs and unresolved locations retain whole-file eligibility.
+    const byId = {}
+    const linesByTitle = getTestDeclarationLines(source, impact)
+    let unchangedTitles
+    const seen = new Set()
+    for (const { testItTitle } of declarations) {
+      if (seen.has(testItTitle) && linesByTitle.get(testItTitle)) linesByTitle.delete(testItTitle)
+      seen.add(testItTitle)
     }
-    const lines = this.modifiedFiles[relativeTestSuitePath]
-    if (!lines) {
-      return false
+    for (const { testId, testItTitle, testSourceLine } of declarations) {
+      if (testId == null) continue
+      // For duplicate source titles require a matching location AND an unchanged title group.
+      if (testItTitle && linesByTitle.has(testItTitle) && !linesByTitle.get(testItTitle)) {
+        unchangedTitles ??= getUnchangedTestTitles(source, lines)
+        if (testSourceLine && unchangedTitles[testSourceLine] === testItTitle) byId[testId] = false
+        continue
+      }
+      // Bundle coordinates can point at a sibling. Prefer the unique source title.
+      const line = testItTitle
+        ? linesByTitle.get(testItTitle)
+        : shouldTrustInvocationDetailsLine(file, testSourceLine) && testSourceLine
+      if (line && impact[line] === false) byId[testId] = false
     }
-    return lines.length > 0
+    return byId
   }
 
   getTestSuiteProperties (testSuite) {
@@ -1357,6 +1432,7 @@ class CypressPlugin {
   }
 
   async beforeRun (details) {
+    clearTestSourceCache()
     this.retryConfigObserver?.stop()
     // Manual setup can change the developer budget after awaiting init. Capture it
     // before interactive reinitialization can restore the previous native value.
@@ -1390,6 +1466,7 @@ class CypressPlugin {
       testEnvironmentMetadata: this.testEnvironmentMetadata,
       gitRoot: this.repositoryRoot,
       testFramework: TEST_FRAMEWORK_NAME,
+      candidateFiles: getImpactCandidateFiles(details.specs, this.repositoryRoot),
       waitForGitHistoryRecovery: this.tracer?._tracer?._exporter?.waitForGitHistoryRecovery
         ? () => this.tracer._tracer._exporter.waitForGitHistoryRecovery()
         : undefined,
@@ -1817,6 +1894,7 @@ class CypressPlugin {
           testName, testSuite: spec.relative, annotations, ...properties, startTime: testSuiteFinishTime - duration,
         })
         if (test.active && test.active === this.activeTestSpan) this.activeTestSpan = null
+        setTestSourceLines(testSpan, spec.absolute, cypressTest.title?.at(-1), annotations)
         testSpan.setTag(TEST_STATUS, testStatus)
         if (testStatus === 'fail') testSpan.setTag('error', testError || error || resultError)
         if (test.skipReason === 'tia' && testStatus === 'skip') testSpan.setTag(TEST_SKIPPED_BY_ITR, 'true')
@@ -2278,6 +2356,7 @@ class CypressPlugin {
             ? this.originalCypressRetries.experimentalOptions?.maxRetries ?? 0
             : configured || 0
         }
+        const testImpactById = this.#getTestImpactById(testSuiteAbsolutePath, testAnnotations)
         const suitePayload = {
           isEarlyFlakeDetectionEnabled:
             this.isEarlyFlakeDetectionEnabled && hasEfdRetries(this.earlyFlakeDetectionRetryPolicy),
@@ -2291,7 +2370,8 @@ class CypressPlugin {
           testManagementAttemptToFixRetries: this.testManagementAttemptToFixRetries,
           testManagementTests: this.getTestSuiteProperties(testSuite),
           isImpactedTestsEnabled: this.isImpactedTestsEnabled,
-          isModifiedTest: this.getIsTestModified(testSuiteAbsolutePath),
+          isModifiedTest: Boolean(testImpactById),
+          testImpactById,
           repositoryRoot: this.repositoryRoot,
           isTestIsolationEnabled: this.isTestIsolationEnabled,
           isDynamicAtrEnabled: this.isDynamicAtrEnabled,
@@ -2374,8 +2454,6 @@ class CypressPlugin {
           state,
           error,
           isRUMActive,
-          testSourceLine,
-          testSourceStack,
           testSuite,
           testSuiteAbsolutePath,
           testId,
@@ -2449,30 +2527,7 @@ class CypressPlugin {
           this.activeTestSpan.setTag('error', error)
         }
         setRumTestTags(this.activeTestSpan, isRUMActive)
-        // Source-line resolution strategy:
-        // 1. If plain JS and no source map, trust invocationDetails.line directly.
-        // 2. Otherwise, try invocationDetails.stack line mapped through source map.
-        // 3. If that fails, scan generated file for it/test/specify declaration by test name.
-        // 4. If declaration found:
-        //    - .ts file: use declaration line directly.
-        //    - .js file: map declaration line through source map.
-        // 5. If all fail, keep original invocationDetails.line.
-        if (testSourceLine) {
-          let resolvedLine = testSourceLine
-          if (testSuiteAbsolutePath && testItTitle) {
-            // Use invocationDetails directly only for plain JS specs without source maps.
-            // Otherwise, resolve from the test declaration in the spec and map via source map.
-            const shouldTrustInvocationDetails = shouldTrustInvocationDetailsLine(testSuiteAbsolutePath, testSourceLine)
-            if (!shouldTrustInvocationDetails) {
-              resolvedLine = resolveSourceLineForTest(
-                testSuiteAbsolutePath,
-                testItTitle,
-                testSourceStack
-              ) ?? testSourceLine
-            }
-          }
-          this.activeTestSpan.setTag(TEST_SOURCE_START, resolvedLine)
-        }
+        setTestSourceLines(this.activeTestSpan, testSuiteAbsolutePath, testItTitle, test)
         if (isNew) {
           this.activeTestSpan.setTag(TEST_IS_NEW, 'true')
           if (isEfdRetry) {

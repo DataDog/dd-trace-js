@@ -3784,6 +3784,12 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
       )
       execSync('git add ci-visibility/test-impacted-test/test-impacted-1.js', { cwd, stdio: 'ignore' })
 
+      // The edit is beyond the end inferred by counting lines of the callback from the it() line.
+      const rangesPath = path.join(cwd, 'ci-visibility/test-impacted-test/declaration-ranges.js')
+      fs.writeFileSync(rangesPath, fs.readFileSync(rangesPath, 'utf8')
+        .replace('expect(value).toBe(2)', 'expect(value + 1).toBe(3)'))
+      execSync('git add ci-visibility/test-impacted-test/declaration-ranges.js', { cwd, stdio: 'ignore' })
+
       // Also modify test file with mock for mock state reset test
       fs.writeFileSync(
         path.join(cwd, 'ci-visibility/test-impacted-test/test-impacted-with-mock.js'),
@@ -3951,6 +3957,43 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         done()
       }).catch(done)
     }
+
+    it('retries only the edited declaration and independently new tests in the same file', async () => {
+      receiver.setKnownTests({
+        jest: { 'ci-visibility/test-impacted-test/declaration-ranges.js': ['ranges edited', 'ranges unchanged'] },
+      })
+      receiver.setSettings({
+        impacted_tests_enabled: true,
+        known_tests_enabled: true,
+        early_flake_detection: { enabled: true, slow_test_retries: { '5s': NUM_RETRIES } },
+      })
+      const proc = execTest(runTestsCommand, {
+        cwd,
+        env: {
+          ...getCiVisAgentlessConfig(receiver.port),
+          TESTS_TO_RUN: 'test-impacted-test/declaration-ranges',
+          GITHUB_BASE_REF: '',
+        },
+      })
+      const events = receiver.gatherPayloadsUntilChildExit(proc, ({ url }) => url.endsWith('/api/v2/citestcycle'),
+        payloads => {
+          const tests = payloads.flatMap(({ payload }) => payload.events)
+            .filter(event => event.type === 'test').map(event => event.content.meta)
+          for (const name of ['edited', 'unchanged', 'new']) {
+            const attempts = tests.filter(meta => meta[TEST_NAME] === `ranges ${name}`)
+            const retries = name === 'unchanged' ? 0 : NUM_RETRIES
+            assert.strictEqual(attempts.length, 1 + retries, name)
+            const efd = attempts.filter(meta => meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd)
+            assert.strictEqual(efd.length, retries, name)
+            for (const meta of attempts) {
+              assert.strictEqual(meta[TEST_IS_MODIFIED], name === 'edited' ? 'true' : undefined, name)
+              assert.strictEqual(meta[TEST_IS_NEW], name === 'new' ? 'true' : undefined, name)
+            }
+          }
+        })
+      const [[exitCode]] = await Promise.all([once(proc, 'exit'), events])
+      assert.strictEqual(exitCode, 0)
+    })
 
     context('test is not new', () => {
       it('should be detected as impacted', (done) => {

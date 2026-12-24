@@ -1,23 +1,22 @@
 'use strict'
 
-const assert = require('node:assert')
+const assert = require('node:assert/strict')
+const { exec, execSync } = require('node:child_process')
 const { once } = require('node:events')
-const { exec, execSync } = require('child_process')
-const path = require('path')
-const fs = require('fs')
+const fs = require('node:fs')
+const path = require('node:path')
+
 const satisfies = require('semifies')
 
 const {
   sandboxCwd,
   useSandbox,
-  installPlaywrightChromium,
   getCiVisAgentlessConfig,
-  assertObjectContains,
   createParallelIt,
 } = require('../helpers')
-const { createWebAppServer } = require('../ci-visibility/web-app-server')
 const {
   TEST_STATUS,
+  TEST_FINAL_STATUS,
   TEST_SOURCE_FILE,
   TEST_IS_NEW,
   TEST_IS_RETRY,
@@ -35,6 +34,11 @@ const {
 const { PLAYWRIGHT_VERSION } = process.env
 
 const NUM_RETRIES_EFD = 3
+const IMPACTED_SOURCE = 'ci-visibility/playwright-tests-impacted-tests/impacted-cases.js'
+const SERIAL_SOURCE = 'ci-visibility/playwright-serial-impacted/serial-test.js'
+const NEW_SERIAL_SOURCE = 'ci-visibility/playwright-serial-new/serial-new-test.js'
+const CHANGED_TEST = 'impacted test should be impacted'
+const UNCHANGED_TEST = 'impacted test unchanged sibling'
 
 const { getLatestPlaywrightSpecifier, oldest } = require('./versions')
 const latest = getLatestPlaywrightSpecifier()
@@ -49,8 +53,7 @@ function getUniqueOutputDir () {
 
 const DEFAULT_IMPACTED_KNOWN_TESTS = {
   playwright: {
-    'impacted-test.js':
-      ['impacted test should be impacted', 'impacted test 2 should be impacted 2'],
+    'impacted-test.js': [CHANGED_TEST, UNCHANGED_TEST],
     'unimpacted-test.js':
       ['unimpacted test should not be impacted'],
   },
@@ -61,7 +64,7 @@ const IMPACTED_QUARANTINE_MANAGEMENT_TESTS = {
     suites: {
       'impacted-test.js': {
         tests: {
-          'impacted test should be impacted': {
+          [CHANGED_TEST]: {
             properties: {
               quarantined: true,
             },
@@ -77,7 +80,7 @@ const IMPACTED_ATF_MANAGEMENT_TESTS = {
     suites: {
       'impacted-test.js': {
         tests: {
-          'impacted test should be impacted': {
+          [CHANGED_TEST]: {
             properties: {
               attempt_to_fix: true,
               quarantined: true,
@@ -93,163 +96,37 @@ versions.forEach((version) => {
   if (PLAYWRIGHT_VERSION === 'oldest' && version !== oldest) return
   if (PLAYWRIGHT_VERSION === 'latest' && version !== latest) return
 
-  // TODO: Remove this once we drop suppport for v5
+  // Playwright 1.38 introduced the root-suite hook used for Impacted Tests and EFD.
   const contextNewVersions = satisfies(version, '>=1.38.0') || version === 'latest' ? context : context.skip
 
   describe(`playwright@${version}`, function () {
     const it = createParallelIt(global.it, { withReceiver: true })
 
-    let cwd, webAppPort, webAppServer
-
     this.timeout(80000)
-
-    useSandbox([`@playwright/test@${version}`, '@types/node', 'typescript'], true)
-
-    before(function (done) {
-      // Increase timeout for this hook specifically to account for slow chromium installation in CI
-      this.timeout(120000)
-
-      cwd = sandboxCwd()
-      installPlaywrightChromium(cwd)
-
-      // Create fresh server instance to avoid issues with retries
-      webAppServer = createWebAppServer()
-
-      webAppServer.listen(0, (err) => {
-        if (err) {
-          return done(err)
-        }
-        webAppPort = webAppServer.address().port
-        done()
-      })
-    })
-
-    after(async () => {
-      await new Promise(resolve => webAppServer.close(resolve))
-    })
+    useSandbox([`@playwright/test@${version}`], true)
 
     contextNewVersions('impacted tests', () => {
+      let cwd
+
       // Add git setup before running impacted tests
       before(function () {
+        cwd = sandboxCwd()
         execSync('git checkout -b feature-branch', { cwd, stdio: 'ignore' })
-        fs.writeFileSync(
-          path.join(cwd, 'ci-visibility/playwright-tests-impacted-tests/impacted-test.js'),
-          `const { test, expect } = require('@playwright/test')
-
-          test.beforeEach(async ({ page }) => {
-            await page.goto(process.env.PW_BASE_URL)
-          })
-
-          test.describe('impacted test', () => {
-            test('should be impacted', async ({ page }) => {
-              await expect(page.locator('.hello-world')).toHaveText([
-                'Hello Worldd'
-              ])
-            })
-          })
-          test.describe('impacted test 2', () => {
-            test('should be impacted 2', async ({ page }) => {
-              await expect(page.locator('.hello-world')).toHaveText([
-                'Hello World'
-              ])
-            })
-          })`
-        )
-        execSync('git add ci-visibility/playwright-tests-impacted-tests/impacted-test.js', { cwd, stdio: 'ignore' })
-        execSync('git commit -m "modify impacted-test.js" --no-verify', { cwd, stdio: 'ignore' })
+        const file = path.join(cwd, IMPACTED_SOURCE)
+        fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('toBe(2)', 'toBe(3)'))
+        const serial = path.join(cwd, SERIAL_SOURCE)
+        fs.writeFileSync(serial, fs.readFileSync(serial, 'utf8')
+          .replace('toBe(true)', 'toBeTruthy()').replace('1 + 1', '2 + 0'))
+        const newSerial = path.join(cwd, NEW_SERIAL_SOURCE)
+        fs.writeFileSync(newSerial, fs.readFileSync(newSerial, 'utf8').replace('1 + 1', '2 + 0'))
+        execSync(`git add ${IMPACTED_SOURCE} ${SERIAL_SOURCE} ${NEW_SERIAL_SOURCE}`, { cwd, stdio: 'ignore' })
+        execSync('git commit -m "modify selected test bodies" --no-verify', { cwd, stdio: 'ignore' })
       })
 
       after(function () {
         execSync('git checkout -', { cwd, stdio: 'ignore' })
         execSync('git branch -D feature-branch', { cwd, stdio: 'ignore' })
       })
-
-      /**
-       * @param {import('../ci-visibility-intake').FakeCiVisIntake} receiver
-       * @param {object} options
-       * @param {boolean} options.isModified
-       * @param {boolean} [options.isEfd]
-       * @param {boolean} [options.isEfdEnabled]
-       * @param {boolean} [options.isNew]
-       */
-      const getTestAssertions = (receiver, { isModified, isEfd, isEfdEnabled = isEfd, isNew }) =>
-        receiver
-          .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), (payloads) => {
-            const events = payloads.flatMap(({ payload }) => payload.events)
-            const tests = events.filter(event => event.type === 'test').map(event => event.content)
-            const testSession = events.find(event => event.type === 'test_session_end').content
-
-            if (isEfdEnabled) {
-              assertObjectContains(testSession.meta, {
-                [TEST_EARLY_FLAKE_ENABLED]: 'true',
-              })
-            } else {
-              assert.ok(!(TEST_EARLY_FLAKE_ENABLED in testSession.meta))
-            }
-
-            const resourceNames = tests.map(span => span.resource)
-
-            assert.ok(resourceNames.includes('unimpacted-test.js.unimpacted test should not be impacted'))
-            assert.ok(resourceNames.includes('impacted-test.js.impacted test should be impacted'))
-            assert.ok(resourceNames.includes('impacted-test.js.impacted test 2 should be impacted 2'))
-
-            const impactedTests = tests.filter(test =>
-              test.meta[TEST_SOURCE_FILE] === 'ci-visibility/playwright-tests-impacted-tests/impacted-test.js')
-
-            if (isEfd) {
-              assert.strictEqual(impactedTests.length, (NUM_RETRIES_EFD + 1) * 2) // Retries + original test
-            } else {
-              assert.strictEqual(impactedTests.length, 2)
-            }
-
-            for (const impactedTest of impactedTests) {
-              if (isModified) {
-                assertObjectContains(impactedTest.meta, {
-                  [TEST_IS_MODIFIED]: 'true',
-                })
-              } else {
-                assert.ok(!(TEST_IS_MODIFIED in impactedTest.meta))
-              }
-              if (isNew) {
-                assertObjectContains(impactedTest.meta, {
-                  [TEST_IS_NEW]: 'true',
-                })
-              } else {
-                assert.ok(!(TEST_IS_NEW in impactedTest.meta))
-              }
-              if (!isEfd) {
-                assert.ok(!(TEST_EARLY_FLAKE_ABORT_REASON in impactedTest.meta))
-              }
-            }
-
-            const unmodifiedTests = tests.filter(test =>
-              test.meta[TEST_SOURCE_FILE] ===
-                'ci-visibility/playwright-tests-impacted-tests/unimpacted-test.js')
-
-            assert.strictEqual(unmodifiedTests.length, 1)
-            assert.ok(!(TEST_IS_MODIFIED in unmodifiedTests[0].meta))
-            assert.ok(!(TEST_IS_NEW in unmodifiedTests[0].meta))
-            assert.ok(!(TEST_IS_RETRY in unmodifiedTests[0].meta))
-
-            if (isEfd) {
-              const retriedTests = tests.filter(
-                test => test.meta[TEST_IS_RETRY] === 'true'
-              )
-              assert.strictEqual(retriedTests.length, NUM_RETRIES_EFD * 2)
-              let retriedTestNew = 0
-              let retriedTestsWithReason = 0
-              retriedTests.forEach(test => {
-                if (test.meta[TEST_IS_NEW] === 'true') {
-                  retriedTestNew++
-                }
-                if (test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd) {
-                  retriedTestsWithReason++
-                }
-              })
-              assert.strictEqual(retriedTestNew, isNew ? NUM_RETRIES_EFD * 2 : 0)
-              assert.strictEqual(retriedTestsWithReason, NUM_RETRIES_EFD * 2)
-            }
-          }, 60000)
 
       /**
        * @param {import('../ci-visibility-intake').FakeCiVisIntake} receiver
@@ -265,12 +142,6 @@ versions.forEach((version) => {
         { isModified, isEfd = false, isEfdEnabled = isEfd, isNew = false },
         extraEnvVars = {}
       ) => {
-        const testAssertionsPromise = getTestAssertions(receiver, {
-          isModified,
-          isEfd,
-          isEfdEnabled,
-          isNew,
-        })
         let proc
         try {
           proc = exec(
@@ -279,7 +150,6 @@ versions.forEach((version) => {
               cwd,
               env: {
                 ...getCiVisAgentlessConfig(receiver.port),
-                PW_BASE_URL: `http://localhost:${webAppPort}`,
                 TEST_DIR: './ci-visibility/playwright-tests-impacted-tests',
                 GITHUB_BASE_REF: '',
                 PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
@@ -288,13 +158,246 @@ versions.forEach((version) => {
             }
           )
 
-          await Promise.all([once(proc, 'exit'), testAssertionsPromise])
+          const testAssertions = receiver.gatherPayloadsUntilChildExit(
+            proc, ({ url }) => url.endsWith('/api/v2/citestcycle'), (payloads) => {
+              const events = payloads.flatMap(({ payload }) => payload.events)
+              const tests = events.filter(event => event.type === 'test').map(event => event.content)
+              const session = events.find(event => event.type === 'test_session_end').content
+              assert.strictEqual(session.meta[TEST_EARLY_FLAKE_ENABLED], isEfdEnabled ? 'true' : undefined)
+
+              const retries = isEfd ? NUM_RETRIES_EFD : 0
+              const expected = [
+                { resource: `impacted-test.js.${CHANGED_TEST}`, file: IMPACTED_SOURCE, isModified, isNew, retries },
+                {
+                  resource: `impacted-test.js.${UNCHANGED_TEST}`,
+                  file: IMPACTED_SOURCE,
+                  isNew,
+                  retries: isNew ? retries : 0,
+                },
+                {
+                  resource: 'unimpacted-test.js.unimpacted test should not be impacted',
+                  file: 'ci-visibility/playwright-tests-impacted-tests/unimpacted-test.js',
+                  retries: 0,
+                },
+              ]
+              for (const test of expected) {
+                const attempts = tests.filter(({ resource }) => resource === test.resource)
+                assert.strictEqual(attempts.length, 1 + test.retries, test.resource)
+                const retried = attempts.filter(({ meta }) => meta[TEST_IS_RETRY] === 'true')
+                assert.strictEqual(retried.length, test.retries, test.resource)
+                for (const { meta } of attempts) {
+                  const status = meta[TEST_NAME] === CHANGED_TEST ? 'fail' : 'pass'
+                  assert.strictEqual(meta[TEST_STATUS], status, test.resource)
+                  assert.strictEqual(meta[TEST_SOURCE_FILE], test.file, test.resource)
+                  assert.strictEqual(meta[TEST_IS_MODIFIED], test.isModified ? 'true' : undefined, test.resource)
+                  assert.strictEqual(meta[TEST_IS_NEW], test.isNew ? 'true' : undefined, test.resource)
+                  assert.strictEqual(meta[TEST_EARLY_FLAKE_ABORT_REASON], undefined, test.resource)
+                  const reason = TEST_IS_RETRY in meta ? TEST_RETRY_REASON_TYPES.efd : undefined
+                  assert.strictEqual(meta[TEST_RETRY_REASON], reason, test.resource)
+                }
+              }
+              assert.strictEqual(tests.length, expected.reduce((sum, test) => sum + 1 + test.retries, 0))
+            }, { hardTimeout: 60_000 }
+          )
+          await Promise.all([once(proc, 'exit'), testAssertions])
         } finally {
           proc?.kill()
         }
       }
 
+      for (const { scenario, newPrerequisite, newDependent, slowMember, slowRetries = 1, atf, faulty, staticSkip } of [
+        { scenario: 'known prerequisite' },
+        { scenario: 'new prerequisite', newPrerequisite: true },
+        { scenario: 'new dependent with only an independent edit', newDependent: true },
+        { scenario: 'statically skipped sibling', staticSkip: true },
+        { scenario: 'faulty session', faulty: true },
+        { scenario: 'slow prerequisite', slowMember: 'prerequisite' },
+        { scenario: 'slow dependent', slowMember: 'dependent' },
+        { scenario: 'dependent with zero retries', slowMember: 'dependent', slowRetries: 0 },
+        { scenario: 'Attempt to Fix prerequisite', atf: true },
+      ]) {
+        it(`never retries a serial dependent alone (${scenario})`, async (receiver, run) => {
+          const names = ['serial prerequisite', 'serial nested dependent', 'independent']
+          const source = newDependent ? NEW_SERIAL_SOURCE : SERIAL_SOURCE
+          const newName = newPrerequisite ? names[0] : newDependent ? names[1] : undefined
+          const known = names.filter(name => name !== newName)
+          if (staticSkip) known.push('serial skipped sibling')
+          receiver.setKnownTests({ playwright: faulty ? {} : { [path.basename(source)]: known } })
+          if (atf) {
+            receiver.setTestManagementTests({
+              playwright: {
+                suites: { 'serial-test.js': { tests: { [names[0]]: { properties: { attempt_to_fix: true } } } } },
+              },
+            })
+          }
+          receiver.setSettings({
+            impacted_tests_enabled: true,
+            known_tests_enabled: true,
+            test_management: { enabled: Boolean(atf), attempt_to_fix_retries: 1 },
+            early_flake_detection: {
+              enabled: true,
+              slow_test_retries: { '5s': 2, '10s': slowRetries, '30s': slowRetries },
+              faulty_session_threshold: faulty ? 0 : 100,
+            },
+          })
+          const proc = run('./node_modules/.bin/playwright test -c playwright.config.js', {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              TEST_DIR: path.dirname(source),
+              SLOW_SERIAL_MEMBER: slowMember,
+              STATIC_SERIAL_SKIP: staticSkip ? '1' : undefined,
+              PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+              GITHUB_BASE_REF: '',
+            },
+          })
+          const events = receiver.gatherPayloadsUntilChildExit(proc, ({ url }) => url.endsWith('/api/v2/citestcycle'),
+            payloads => {
+              const events = payloads.flatMap(({ payload }) => payload.events)
+              const tests = events.filter(event => event.type === 'test').map(event => event.content.meta)
+              if (faulty) {
+                const session = events.find(event => event.type === 'test_session_end').content
+                assert.strictEqual(session.meta[TEST_EARLY_FLAKE_ABORT_REASON], 'faulty')
+                assert.strictEqual(session.meta[TEST_EARLY_FLAKE_ENABLED], undefined)
+              }
+              if (staticSkip) {
+                const skipped = tests.filter(meta => meta[TEST_NAME] === 'serial skipped sibling')
+                assert.strictEqual(skipped.length, 1)
+                assert.strictEqual(skipped[0][TEST_STATUS], 'skip')
+                assert.strictEqual(skipped[0][TEST_IS_RETRY], undefined)
+              }
+              for (const [index, name] of names.entries()) {
+                const attempts = tests.filter(meta => meta[TEST_NAME] === name)
+                const serialRetries = atf ? 0 : slowMember ? slowRetries : 2
+                const efd = faulty ? 0 : index === 2 ? 2 : serialRetries
+                const retries = atf && index === 0 ? 1 : efd
+                assert.strictEqual(attempts.length, retries + 1, name)
+                assert.strictEqual(attempts.filter(meta => meta[TEST_IS_RETRY]).length, retries, name)
+                const efdAttempts = attempts.filter(meta => meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd)
+                assert.strictEqual(efdAttempts.length, efd, name)
+                assert.strictEqual(attempts.filter(meta => meta[TEST_FINAL_STATUS] === 'pass').length, 1, name)
+                for (const meta of attempts) {
+                  assert.strictEqual(meta[TEST_STATUS], 'pass', name)
+                  const modified = index === 2 || (index === 1 && !newDependent)
+                  assert.strictEqual(meta[TEST_IS_MODIFIED], modified ? 'true' : undefined, name)
+                  assert.strictEqual(meta[TEST_IS_NEW], name === newName ? 'true' : undefined, name)
+                }
+              }
+            })
+          const [[exitCode]] = await Promise.all([once(proc, 'exit'), events])
+          assert.strictEqual(exitCode, 0)
+        })
+      }
+
+      it('releases serial retry workers after the dispatcher skips a dependent', async (receiver, run) => {
+        receiver.setKnownTests({
+          playwright: { 'serial-test.js': ['serial prerequisite', 'serial nested dependent', 'independent'] },
+        })
+        receiver.setSettings({
+          impacted_tests_enabled: true,
+          known_tests_enabled: true,
+          early_flake_detection: { enabled: true, slow_test_retries: { '5s': 1 } },
+        })
+        const proc = run('./node_modules/.bin/playwright test -c playwright.config.js --workers=2', {
+          cwd,
+          env: {
+            ...getCiVisAgentlessConfig(receiver.port),
+            TEST_DIR: path.dirname(SERIAL_SOURCE),
+            FAIL_SERIAL_ORIGINAL: '1',
+            PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+            GITHUB_BASE_REF: '',
+          },
+        })
+        const events = receiver.gatherPayloadsUntilChildExit(proc, ({ url }) => url.endsWith('/api/v2/citestcycle'),
+          payloads => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test').map(event => event.content.meta)
+            for (const name of ['serial prerequisite', 'serial nested dependent']) {
+              const retries = tests.filter(meta =>
+                meta[TEST_NAME] === name && meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd)
+              assert.strictEqual(retries.length, 1, name)
+              assert.strictEqual(retries[0][TEST_STATUS], 'pass', name)
+              assert.strictEqual(retries[0][TEST_FINAL_STATUS], 'pass', name)
+              const finals = tests.filter(meta => meta[TEST_NAME] === name && meta[TEST_FINAL_STATUS])
+              assert.strictEqual(finals.length, 1, name)
+            }
+          })
+        const [[exitCode]] = await Promise.all([once(proc, 'exit'), events])
+        assert.strictEqual(exitCode, 1)
+      })
+
+      for (const middle of ['pass', 'fail', 'skip']) {
+        it(`preserves the EFD outcome across skip, ${middle}, skip in a serial group`, async (receiver, run) => {
+          const dependent = 'serial nested dependent'
+          receiver.setKnownTests({
+            playwright: { 'serial-test.js': ['serial prerequisite', dependent, 'independent'] },
+          })
+          receiver.setSettings({
+            impacted_tests_enabled: true,
+            known_tests_enabled: true,
+            early_flake_detection: { enabled: true, slow_test_retries: { '5s': 2 } },
+          })
+          // One worker makes the last failed prerequisite deterministically follow the middle attempt.
+          const proc = run('./node_modules/.bin/playwright test -c playwright.config.js --workers=1', {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              TEST_DIR: path.dirname(SERIAL_SOURCE),
+              SERIAL_MIDDLE_OUTCOME: middle,
+              PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+              GITHUB_BASE_REF: '',
+            },
+          })
+          const events = receiver.gatherPayloadsUntilChildExit(proc, ({ url }) => url.endsWith('/api/v2/citestcycle'),
+            payloads => {
+              const attempts = payloads.flatMap(({ payload }) => payload.events)
+                .filter(event => event.type === 'test' && event.content.meta[TEST_NAME] === dependent)
+                .map(event => event.content.meta)
+              assert.deepStrictEqual(attempts.map(meta => meta[TEST_STATUS]).sort(), ['skip', middle, 'skip'].sort())
+              const finals = attempts.filter(meta => meta[TEST_FINAL_STATUS])
+              assert.strictEqual(finals.length, 1)
+              assert.strictEqual(finals[0][TEST_STATUS], 'skip')
+              assert.strictEqual(finals[0][TEST_FINAL_STATUS], middle)
+              assert.strictEqual(finals[0][TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.efd)
+            })
+          const [[exitCode]] = await Promise.all([once(proc, 'exit'), events])
+          assert.strictEqual(exitCode, 1)
+        })
+      }
+
       context('test is not new', () => {
+        it('does not report out-of-budget EFD clones when fail-fast stops dispatch', async (receiver, run) => {
+          receiver.setKnownTests(DEFAULT_IMPACTED_KNOWN_TESTS)
+          receiver.setSettings({
+            impacted_tests_enabled: true,
+            known_tests_enabled: true,
+            // Plan two rounds at discovery, but the original failure earns none.
+            early_flake_detection: { enabled: true, slow_test_retries: { '5s': 0, '5m': 2 } },
+          })
+          const proc = run('./node_modules/.bin/playwright test -c playwright.config.js --workers=1 --max-failures=1', {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              TEST_DIR: path.dirname(IMPACTED_SOURCE),
+              PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+              GITHUB_BASE_REF: '',
+            },
+          })
+          const events = receiver.gatherPayloadsUntilChildExit(proc, ({ url }) => url.endsWith('/api/v2/citestcycle'),
+            payloads => {
+              const attempts = payloads.flatMap(({ payload }) => payload.events)
+                .filter(event => event.type === 'test' && event.content.meta[TEST_NAME] === CHANGED_TEST)
+                .map(event => event.content.meta)
+              assert.strictEqual(attempts.length, 1)
+              assert.strictEqual(attempts[0][TEST_STATUS], 'fail')
+              assert.strictEqual(attempts[0][TEST_FINAL_STATUS], 'fail')
+              assert.strictEqual(attempts[0][TEST_EARLY_FLAKE_ABORT_REASON], 'slow')
+              assert.strictEqual(attempts[0][TEST_IS_RETRY], undefined)
+            })
+          const [[exitCode]] = await Promise.all([once(proc, 'exit'), events])
+          assert.strictEqual(exitCode, 1)
+        })
+
         it('should be detected as impacted', async (receiver) => {
           receiver.setKnownTests(DEFAULT_IMPACTED_KNOWN_TESTS)
           receiver.setSettings({ impacted_tests_enabled: true })
@@ -327,7 +430,6 @@ versions.forEach((version) => {
                 cwd,
                 env: {
                   ...getCiVisAgentlessConfig(receiver.port),
-                  PW_BASE_URL: `http://localhost:${webAppPort}`,
                   TEST_DIR: './ci-visibility/playwright-tests-impacted-tests',
                   GITHUB_BASE_REF: '',
                   PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
@@ -365,7 +467,6 @@ versions.forEach((version) => {
 
         it('does not run EFD for a modified attempt to fix test', async (receiver) => {
           const numAttemptToFixRetries = 2
-          const testName = 'impacted test should be impacted'
           receiver.setKnownTests(DEFAULT_IMPACTED_KNOWN_TESTS)
           receiver.setTestManagementTests(IMPACTED_ATF_MANAGEMENT_TESTS)
           receiver.setSettings({
@@ -391,7 +492,6 @@ versions.forEach((version) => {
                 cwd,
                 env: {
                   ...getCiVisAgentlessConfig(receiver.port),
-                  PW_BASE_URL: `http://localhost:${webAppPort}`,
                   TEST_DIR: './ci-visibility/playwright-tests-impacted-tests',
                   GITHUB_BASE_REF: '',
                   PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
@@ -407,7 +507,7 @@ versions.forEach((version) => {
                 const tests = events
                   .filter(event => event.type === 'test')
                   .map(event => event.content)
-                  .filter(test => test.meta[TEST_NAME] === testName)
+                  .filter(test => test.meta[TEST_NAME] === CHANGED_TEST)
                 const testSession = events.find(event => event.type === 'test_session_end').content
 
                 assert.strictEqual(testSession.meta[TEST_STATUS], 'fail')
@@ -446,7 +546,7 @@ versions.forEach((version) => {
           await runImpactedTest(receiver, { isModified: true, isEfdEnabled: true })
         })
 
-        it('does not mark or retry tests in unmodified files', async (receiver) => {
+        it('retries only the changed known test, leaving its sibling and other files alone', async (receiver) => {
           receiver.setKnownTests(DEFAULT_IMPACTED_KNOWN_TESTS)
           receiver.setSettings({
             impacted_tests_enabled: true,
@@ -484,7 +584,7 @@ versions.forEach((version) => {
       })
 
       context('test is new', () => {
-        it('should be retried and marked both as new and modified', async (receiver) => {
+        it('retries each new test once per EFD round and marks only the changed one as modified', async (receiver) => {
           receiver.setKnownTests({
             playwright: {
               'unimpacted-test.js':

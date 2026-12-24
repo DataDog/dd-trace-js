@@ -6,6 +6,7 @@ const { URL } = require('url')
 const { stripVTControlCharacters } = require('node:util')
 const { getLageTestSessionName } = require('../../ci-visibility/lage')
 const resolveRunfilePath = require('../../ci-visibility/resolve-runfile-path')
+const { getSurvivingTestChanges, getTestSourceEnd } = require('../../ci-visibility/test-source')
 const log = require('../../log')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../config/helper')
 const { decodeFileUrl, getSegment } = require('../../util')
@@ -79,6 +80,7 @@ const {
   getGitInformationDiscrepancy,
   getGitDiff,
   getGitDiffAsync,
+  getGitBlobsAsync,
   getGitRemoteName,
   getGitRemoteNameAsync,
   getDefaultRemoteBranchAsync,
@@ -134,6 +136,7 @@ const TEST_IS_RUM_ACTIVE = 'test.is_rum_active'
 const TEST_CODE_OWNERS = 'test.codeowners'
 const TEST_SOURCE_FILE = 'test.source.file'
 const TEST_SOURCE_START = 'test.source.start'
+const TEST_SOURCE_END = 'test.source.end'
 const TEST_FAILURE_SCREENSHOT_UPLOADED = 'test.failure_screenshot.uploaded'
 const TEST_FAILURE_SCREENSHOT_UPLOAD_ERROR = 'test.failure_screenshot.upload_error'
 const TEST_FAILURE_VIDEO_UPLOADED = 'test.failure_video.uploaded'
@@ -269,14 +272,15 @@ const MINIMUM_FRAMEWORK_VERSION_FOR_FAILED_TEST_REPLAY = {
   playwright: '>=1.38.0',
 }
 
-const NOT_SUPPORTED_GRANULARITY_IMPACTED_TESTS_FRAMEWORKS = new Set([
+const LINE_LEVEL_IMPACTED_TESTS_FRAMEWORKS = new Set([
+  'jest',
+  'cucumber',
   'mocha',
   'playwright',
   'vitest',
   'cypress',
   'webdriverio',
 ])
-const LINE_LEVEL_IMPACTED_TESTS_FRAMEWORKS = new Set(['jest', 'cucumber'])
 const POSSIBLE_DEFAULT_BRANCHES = new Set(['main', 'master'])
 const MAX_RELEASE_CANDIDATE_BRANCHES = 10
 const GIT_DIFF_PATHS_CHUNK_SIZE = 100
@@ -566,6 +570,7 @@ module.exports = {
   VITEST_WORKER_EFD_SUITE_ADMISSION_RESPONSE_CODE,
   TEST_IS_TEST_FRAMEWORK_WORKER,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
   TEST_SKIPPED_BY_ITR,
   TEST_IS_NEW,
   TEST_IS_RETRY,
@@ -620,7 +625,8 @@ module.exports = {
   restoreCoverage,
   detachPriorSessionCoverage,
   finalizeSessionGlobalCoverage,
-  getTestLineStart,
+  getTestLocation,
+  getTestSourceEnd,
   getTestEndLine,
   removeInvalidMetadata,
   parseAnnotations,
@@ -2556,7 +2562,7 @@ function isAsciiDigit (code) {
  * right-to-left and discard V8's trailing anonymous location for eval frames.
  * @param {string} frame
  * @param {string} expectedPath A known path contained in the frame.
- * @returns {{ file: string, line: number } | null}
+ * @returns {{ file: string, line: number, column?: number } | null}
  */
 function parseStackFrameLocation (frame, expectedPath) {
   let pathStart = frame.lastIndexOf(expectedPath)
@@ -2600,26 +2606,29 @@ function parseStackFrameLocation (frame, expectedPath) {
         continue
       }
       const file = scope.slice(0, fileEnd)
-      return { file: isFileUrl ? decodeFileUrl(file) : file, line: Number(scope.slice(lineStart, colonBeforeLast)) }
+      return {
+        file: isFileUrl ? decodeFileUrl(file) : file,
+        line: Number(scope.slice(lineStart, colonBeforeLast)),
+        column: Number(scope.slice(lastNumberStart, end)),
+      }
     }
     const file = scope.slice(0, colonBeforeLast)
     return { file: isFileUrl ? decodeFileUrl(file) : file, line: Number(scope.slice(lastNumberStart, end)) }
   }
 }
 
-// Get the start line of a test by inspecting a given error's stack trace
-function getTestLineStart (err, testSuitePath) {
-  if (!err.stack) {
-    return null
-  }
-  const testFileLine = err.stack.split('\n').find(line => line.includes(testSuitePath))
-  if (!testFileLine) {
-    return null
-  }
-  return parseStackFrameLocation(testFileLine, testSuitePath)?.line || null
+/**
+ * @param {{ stack?: string } | undefined} err
+ * @param {string} testSuitePath
+ */
+function getTestLocation (err, testSuitePath) {
+  const stack = err?.stack
+  if (typeof stack !== 'string' || !testSuitePath) return
+  const testFileLine = stack.split('\n').find(line => line.includes(testSuitePath))
+  if (testFileLine) return parseStackFrameLocation(testFileLine, testSuitePath) ?? undefined
 }
 
-// Get the end line of a test by inspecting a given function's source code
+// Cucumber step definitions are callbacks in a different file from the Gherkin scenario.
 function getTestEndLine (testFn, startLine = 0) {
   const source = testFn.toString()
   const lineCount = source.split('\n').length
@@ -2766,7 +2775,7 @@ function getNonDependencyStackFramesFromError (error, repositoryRoot) {
 
     const location = parseStackFrameLocation(frame, repositoryRoot)
     if (location) {
-      locations.push(location)
+      locations.push({ file: location.file, line: location.line })
     }
   }
 
@@ -3231,13 +3240,14 @@ function parseNameOnlyDiff (namesOutput) {
 
 /**
  * @param {string[]} changedFiles
+ * @param {number} [marker] Zero is outside every declaration, so a failed patch cannot look like a line-one edit.
  * @returns {Record<string, number[]>}
  */
-function buildFileLevelModifiedFiles (changedFiles) {
+function buildFileLevelModifiedFiles (changedFiles, marker = 1) {
   /** @type {Record<string, number[]>} */
   const modifiedFiles = {}
   for (const file of changedFiles) {
-    modifiedFiles[file] = [1]
+    modifiedFiles[file] = [marker]
   }
   return modifiedFiles
 }
@@ -3252,7 +3262,7 @@ function isValidCachedModifiedFiles (data) {
   for (const lines of Object.values(data)) {
     if (!Array.isArray(lines)) return false
     for (const line of lines) {
-      if (!Number.isSafeInteger(line) || line < 0) return false
+      if (typeof line !== 'number' || !Number.isSafeInteger(line * 2) || line < 0) return false
     }
   }
   return true
@@ -3296,12 +3306,14 @@ async function getModifiedFilesForCheckout ({
   const targetCommit = commitHeadSha ||
     (isCustomCheckout && validateGitCommitSha(commitSha) ? commitSha : undefined)
   const isLineLevel = isLineLevelImpactedTestsFramework(testFramework)
+  const useDeclarations = isLineLevel && testFramework !== 'cucumber'
   const normalizedCandidateFiles = isLineLevel && Array.isArray(candidateFiles) && candidateFiles.length
     ? [...new Set(candidateFiles)].sort()
     : undefined
   const hasExplicitBaseBranchOverride = Boolean(!isCustomCheckout &&
     userProvidedGitMetadata?.[GIT_PULL_REQUEST_BASE_BRANCH])
 
+  let patchUnavailable = false
   const computeModifiedFiles = async () => {
     let baseBranchSha = pullRequestBaseBranchSha
     let diffTargetCommit = targetCommit
@@ -3459,60 +3471,81 @@ async function getModifiedFilesForCheckout ({
       return buildFileLevelModifiedFiles(changedFiles)
     }
 
-    // Stage 2 (line-level frameworks only): run -U0 --no-renames, narrowed to candidate files when known.
+    // Stage 2: keep the PR's file selection, but take declaration coordinates from the
+    // checkout being executed. A merge can introduce unrelated files and shift line numbers.
+    const useWorktree = useDeclarations && diffTargetCommit && diffTargetCommit !== currentHeadSha
+    let matchedFiles = changedFiles
     if (normalizedCandidateFiles) {
       const candidateSet = new Set(normalizedCandidateFiles)
-      const matchedFiles = changedFiles.filter(file => candidateSet.has(file))
-      if (!matchedFiles.length) {
-        return {}
-      }
-      const pathChunks = []
+      matchedFiles = changedFiles.filter(file => candidateSet.has(file))
+      if (!matchedFiles.length) return {}
+    }
+    const pathChunks = []
+    if (normalizedCandidateFiles || useWorktree) {
       for (let i = 0; i < matchedFiles.length; i += GIT_DIFF_PATHS_CHUNK_SIZE) {
         pathChunks.push(matchedFiles.slice(i, i + GIT_DIFF_PATHS_CHUNK_SIZE))
       }
-      let chunkDiffs
-      try {
-        chunkDiffs = await Promise.all(pathChunks.map(paths =>
-          getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
-            paths,
-            remoteName,
-            skipFetchCheck: true,
-            throwOnError: true,
-          })
-        ))
-      } catch {
-        throw new Error('No modified tests could have been retrieved')
-      }
-      /** @type {Record<string, number[]>} */
-      const merged = {}
-      for (const chunkDiff of chunkDiffs) {
-        const chunkModified = getModifiedFilesFromDiff(chunkDiff)
-        if (chunkModified) {
-          Object.assign(merged, chunkModified)
-        }
-      }
-      return merged
+    } else {
+      pathChunks.push(undefined)
     }
-
-    let diff
+    const removals = useDeclarations ? new Map() : undefined
+    let diffs
     try {
-      diff = await getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
-        remoteName,
-        skipFetchCheck: true,
-        throwOnError: true,
-      })
+      diffs = await Promise.all(pathChunks.map(paths =>
+        getGitDiffAsync(baseBranchSha, useWorktree ? undefined : diffTargetCommit, gitRoot, {
+          paths,
+          fullIndex: !!removals,
+          remoteName,
+          skipFetchCheck: true,
+          throwOnError: true,
+        })
+      ))
     } catch {
-      throw new Error('No modified tests could have been retrieved')
+      // A large checkout patch can exceed Git's output buffer even when the name-only diff succeeded.
+      patchUnavailable = true
+      return buildFileLevelModifiedFiles(matchedFiles, 0)
     }
 
-    return getModifiedFilesFromDiff(diff) || {}
+    /** @type {Record<string, number[]>} */
+    const modified = {}
+    for (const diff of diffs) Object.assign(modified, getModifiedFilesFromDiff(diff, removals))
+    if (useDeclarations) {
+      // An empty, binary or unrecognized patch cannot prove a known changed file is unaffected.
+      for (const file of matchedFiles) {
+        if (!modified[file]?.length) modified[file] = [0]
+      }
+    }
+    if (!removals?.size) return modified
+
+    // New-side locations alone cannot distinguish a reformatted test from deleted shared setup.
+    // Read each original blob once across all path chunks. Only numeric positions cross workers.
+    const ids = new Set()
+    for (const { id } of removals.values()) {
+      if (id) ids.add(id)
+    }
+    let originals
+    try {
+      if (ids.size) originals = await getGitBlobsAsync([...ids], gitRoot)
+    } catch (err) {
+      log.debug('Could not read original test sources: %s', err.message)
+    }
+    for (const [file, { id, ranges }] of removals) {
+      const original = originals?.get(id)
+      if (original === undefined) {
+        patchUnavailable = true
+        modified[file] = [0]
+      } else {
+        modified[file] = getSurvivingTestChanges(file, original, ranges, modified[file])
+      }
+    }
+    return modified
   }
 
   const hasPinnedBaseSha = validateGitCommitSha(pullRequestBaseBranchSha)
   const hasValidTargetCommit = !targetCommit || validateGitCommitSha(targetCommit)
   let currentHeadSha = ''
   let canUseFsCache = Boolean(isCacheEnabled() && commitSha && hasPinnedBaseSha && hasValidTargetCommit)
-  if (canUseFsCache && !targetCommit) {
+  if ((canUseFsCache && !targetCommit) || (useDeclarations && targetCommit)) {
     const [hasWorkingTreeChanges, headSha] = await Promise.all([
       hasWorkingTreeChangesAsync(gitRoot),
       getRevParseAsync('HEAD', gitRoot),
@@ -3538,7 +3571,7 @@ async function getModifiedFilesForCheckout ({
     pullRequestBaseBranchHeadSha || '',
     ciGitMergeCommitSha || '',
     hasExplicitBaseBranchOverride,
-    isLineLevel ? 'line' : 'file',
+    isLineLevel ? (testFramework === 'cucumber' ? 'line-v2' : 'line-v7') : 'file',
     normalizedCandidateFiles || null,
   ])
 
@@ -3546,7 +3579,7 @@ async function getModifiedFilesForCheckout ({
     withCache(cacheKey, (activeCacheKey, done) => {
       computeModifiedFiles().then(
         modifiedFiles => {
-          if (activeCacheKey) {
+          if (activeCacheKey && !patchUnavailable) {
             writeToCache(activeCacheKey, modifiedFiles)
           }
           done(null, modifiedFiles)
@@ -3560,25 +3593,34 @@ async function getModifiedFilesForCheckout ({
   })
 }
 
-function getModifiedFilesFromDiff (diff) {
+/**
+ * @param {string} diff
+ * @param {Map<string, { id?: string, ranges: { start: number, end: number, gap?: number }[] }>} [removals]
+ */
+function getModifiedFilesFromDiff (diff, removals) {
   if (!diff) return null
   const result = {}
   let hasModifiedFiles = false
 
-  const filesRegex = /^diff --git a\/(?<file>.+) b\/(?<file2>.+)$/g
-  const linesRegex = /^@@ -\d+(,\d+)? \+(?<start>\d+)(,(?<count>\d+))? @@/g
+  const filesRegex = /^diff --git a\/(?<file>.+) b\/(?<file2>.+)$/
+  const linesRegex = /^@@ -(?<oldStart>\d+)(?:,(?<removed>\d+))? \+(?<start>\d+)(?:,(?<count>\d+))? @@/
 
   let currentFile = null
+  let id
 
   // Go line by line
-  const lines = diff.split('\n')
-  for (const line of lines) {
+  for (const line of diff.split('\n')) {
     // Check for new file
     const fileMatch = filesRegex.exec(line)
     if (fileMatch && fileMatch.groups.file) {
       currentFile = fileMatch.groups.file
+      id = undefined
       result[currentFile] = []
       hasModifiedFiles = true
+      continue
+    }
+    if (removals && line.startsWith('index ')) {
+      id = /^index ([a-f0-9]{40}|[a-f0-9]{64})\.\./.exec(line)?.[1]
       continue
     }
 
@@ -3587,18 +3629,23 @@ function getModifiedFilesFromDiff (diff) {
     if (lineMatch && currentFile) {
       const start = Number(lineMatch.groups.start)
       const count = lineMatch.groups.count ? Number(lineMatch.groups.count) : 1
+      const removed = Number(lineMatch.groups.removed ?? 1)
       if (count === 0) {
-        // Keep the surviving line before a deletion so line-based consumers can match its scope.
-        result[currentFile].push(start)
+        // Git anchors a pure deletion *after* the surviving line. Keep the gap between lines:
+        // deleting a hook after `})` is outside that test, but deleting a statement inside it is not.
+        result[currentFile].push(start + 0.5)
       }
-      for (let j = 0; j < count; j++) {
-        result[currentFile].push(start + j)
+      if (removals && removed && /\.[cm]?[jt]sx?$/i.test(currentFile)) {
+        if (!removals.has(currentFile)) removals.set(currentFile, { id, ranges: [] })
+        const oldStart = Number(lineMatch.groups.oldStart)
+        removals.get(currentFile).ranges.push({
+          start: oldStart,
+          end: oldStart + removed - 1,
+          gap: count === 0 ? start + 0.5 : undefined,
+        })
       }
+      for (let j = 0; j < count; j++) result[currentFile].push(start + j)
     }
-
-    // Reset regexes to allow re-use
-    filesRegex.lastIndex = 0
-    linesRegex.lastIndex = 0
   }
 
   if (!hasModifiedFiles) {
@@ -4208,10 +4255,11 @@ function isModifiedTest (testPath, testStartLine, testEndLine, modifiedFiles, te
   }
 
   // For unsupported frameworks, consider the test modified if any lines were changed
-  if (NOT_SUPPORTED_GRANULARITY_IMPACTED_TESTS_FRAMEWORKS.has(testFramework)) {
+  if (!isLineLevelImpactedTestsFramework(testFramework)) {
     return lines.length > 0
   }
 
-  // For supported frameworks, check if the test's line range overlaps with modified lines
-  return lines.some(line => line >= testStartLine && line <= testEndLine)
+  // Gherkin scope ranges include the gap after their last line (e.g. a deleted Background).
+  const end = testFramework === 'cucumber' ? testEndLine + 0.5 : testEndLine
+  return lines[0] === 0 || lines.some(line => line >= testStartLine && line <= end)
 }

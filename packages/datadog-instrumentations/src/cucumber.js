@@ -943,8 +943,6 @@ function wrapRun (pl, isLatestVersion, version) {
     const testFileAbsolutePath = this.pickle.uri
     const testSuitePath = getTestSuitePath(testFileAbsolutePath, process.cwd())
 
-    const testSourceLine = this.gherkinDocument?.feature?.location?.line
-
     const testAnnotations = getScenarioAnnotations(this.pickle)
     // Explicit native retries already include the pickle's retry-tag-filter decision.
     if (testAnnotations.noAutoRetry && frameworkRetryCount === 0) this.maxAttempts = 1
@@ -955,7 +953,8 @@ function wrapRun (pl, isLatestVersion, version) {
         : undefined,
       testName: this.pickle.name,
       testFileAbsolutePath,
-      testSourceLine,
+      feature: this.gherkinDocument?.feature,
+      scenarioId: this.pickle.astNodeIds?.[0],
       isParallel: !!getEnvironmentVariable('CUCUMBER_WORKER_ID'),
       // Older Cucumber runners do not expose an awaited retry boundary. Failed Test Replay
       // intentionally skips DI setup there instead of bringing back the synchronous wait.
