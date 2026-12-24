@@ -60,17 +60,19 @@ function collectVmCoverage (vitest) {
     isCodeCoverageEnabled = vitest.inject('_ddIsCodeCoverageEnabled') === true
     repositoryRoot = vitest.inject('_ddRepositoryRoot')
   } catch {}
-  if (!isCodeCoverageEnabled || !repositoryRoot) return
+  // Setup files evaluated in parallel can run before coverage starts, and their dependencies would be missing.
+  if (!isCodeCoverageEnabled || !repositoryRoot || worker.config?.sequence?.setupFiles === 'parallel') return
 
-  // Vitest's V8 provider owns precise coverage, so read its counters instead of resetting them.
+  // Vitest's V8 provider owns precise coverage: enabling the profiler in a second session and disconnecting it
+  // resets Vitest's counters, so only read them.
   const coverageOptions = worker.config?.coverage
   const usesVitestV8Coverage = coverageOptions?.enabled === true && coverageOptions.provider === 'v8'
   let session
   try {
     session = new inspector.Session()
     session.connect()
-    session.post('Profiler.enable')
     if (!usesVitestV8Coverage) {
+      session.post('Profiler.enable')
       session.post('Profiler.startPreciseCoverage', { callCount: false, detailed: false })
     }
   } catch {
@@ -78,25 +80,29 @@ function collectVmCoverage (vitest) {
     return
   }
 
+  // The first aroundAll hook is the outermost one, so it resumes after every user hook and teardown has run.
   // eslint-disable-next-line no-empty-pattern
-  vitest.afterAll(async function ({}, suite) {
-    suite ||= arguments[0]
+  vitest.aroundAll(async function (runSuite, {}, suite) {
     try {
-      const coverage = await new Promise((resolve, reject) => {
-        session.post(
-          usesVitestV8Coverage ? 'Profiler.getBestEffortCoverage' : 'Profiler.takePreciseCoverage',
-          (error, result) => error ? reject(error) : resolve(result)
-        )
-      })
-      const file = suite?.file || suite
-      if (file) {
-        file.meta ||= {}
-        file.meta.__ddTestOptCoverageFiles = getCoveredFiles(coverage, repositoryRoot)
-      }
-    } catch {
-      // Incomplete coverage would let TIA skip suites it must run, so report none.
+      await runSuite()
     } finally {
-      disconnect(session)
+      try {
+        const coverage = await new Promise((resolve, reject) => {
+          session.post(
+            usesVitestV8Coverage ? 'Profiler.getBestEffortCoverage' : 'Profiler.takePreciseCoverage',
+            (error, result) => error ? reject(error) : resolve(result)
+          )
+        })
+        const file = suite?.file || suite
+        if (file) {
+          file.meta ||= {}
+          file.meta.__ddTestOptCoverageFiles = getCoveredFiles(coverage, repositoryRoot)
+        }
+      } catch {
+        // Incomplete coverage would let TIA skip suites it must run, so report none.
+      } finally {
+        disconnect(session)
+      }
     }
   })
 }

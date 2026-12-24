@@ -106,6 +106,13 @@ if (process.env.VITEST_HOOKS_SEQUENCE) {
   }
 }
 
+if (process.env.VITEST_SETUP_FILES_SEQUENCE) {
+  config.test.sequence = {
+    ...config.test.sequence,
+    setupFiles: process.env.VITEST_SETUP_FILES_SEQUENCE,
+  }
+}
+
 if (process.env.VITEST_RUNNER) {
   config.test.runner = process.env.VITEST_RUNNER
 }

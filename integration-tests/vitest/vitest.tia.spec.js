@@ -1125,12 +1125,47 @@ versions.forEach((version) => {
             )
           }, {
             coverageProvider: 'v8',
-            env: { POOL_CONFIG: vmPool },
+            env: {
+              POOL_CONFIG: vmPool,
+              TEST_DIR: 'ci-visibility/vitest-tests/tia-{first,second,v8-detail}.mjs',
+            },
           })
 
           assert.strictEqual(childProcess.exitCode, 0, testOutput)
-          // Reading V8's counters for TIA must leave the user's report intact.
-          assert.match(testOutput, /Statements\s+: [\d.]+% \( [1-9]\d*\//)
+          // A second profiler session resets Vitest's call counts unless TIA only reads them.
+          assert.match(fs.readFileSync(path.join(cwd, 'coverage', 'lcov.info'), 'utf8'), /FNDA:3,pick/)
+        })
+
+        vmPoolIt(`reports files that ${vmPool} suites only load during teardown`, async () => {
+          const teardownSuite = 'ci-visibility/vitest-tests/tia-teardown.mjs'
+
+          await runTiaTests((payloads) => {
+            const { coverageBySuite } = getTiaPayloads(payloads)
+
+            assert.deepStrictEqual(coverageBySuite.get(teardownSuite), [
+              'ci-visibility/vitest-tests/tia-teardown-after-all-source.mjs',
+              'ci-visibility/vitest-tests/tia-teardown-around-all-source.mjs',
+              teardownSuite,
+            ])
+          }, {
+            // With the list order, hooks registered by setup files run before the test file's own hooks.
+            env: { POOL_CONFIG: vmPool, TEST_DIR: teardownSuite, VITEST_HOOKS_SEQUENCE: 'list' },
+          })
+
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
+        })
+
+        vmPoolIt(`reports no coverage in ${vmPool} when setup files run in parallel`, async () => {
+          await runTiaTests((payloads) => {
+            const { coverages } = getTiaPayloads(payloads)
+
+            // Another setup file can run before coverage starts, so a partial file list must not be reported.
+            assert.strictEqual(coverages.length, 0, testOutput)
+          }, {
+            env: { POOL_CONFIG: vmPool, VITEST_SETUP_FILES_SEQUENCE: 'parallel' },
+          })
+
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
         })
 
         vmPoolIt(`reports each suite's own coverage when suites reuse one ${vmPool} worker`, async () => {
