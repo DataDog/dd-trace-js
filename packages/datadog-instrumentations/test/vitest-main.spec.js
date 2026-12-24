@@ -960,6 +960,35 @@ describe('vitest main instrumentation', () => {
       )
     })
 
+    it('keeps TIA available for VM pools on vitest >=5.0.0 without Browser Mode or no-worker-init', async () => {
+      const vmProject = { config: { name: 'vm', pool: 'vmForks' }, name: 'vm' }
+      const vmSpec = { moduleId: '/repo/vm.test.mjs', project: vmProject, taskId: 'vm-task-1' }
+      const browserSpec = { moduleId: '/repo/browser.test.mjs', pool: 'browser', taskId: 'browser-task-1' }
+
+      for (const { expectedDisabled, frameworkVersion = '5.0.0', shouldUseNoWorkerInit = false, specs } of [
+        { expectedDisabled: false, specs: [vmSpec] },
+        { expectedDisabled: true, frameworkVersion: '4.1.12', specs: [vmSpec] },
+        { expectedDisabled: true, specs: [vmSpec, browserSpec] },
+        { expectedDisabled: true, shouldUseNoWorkerInit: true, specs: [vmSpec] },
+      ]) {
+        const harness = createVitestMainHarness({ shouldUseNoWorkerInit })
+        const Vitest = class Vitest {
+          async runFiles (testSpecifications) {
+            return testSpecifications
+          }
+        }
+        harness.cliApiHook({ async startVitest () {}, Vitest }, frameworkVersion)
+
+        await Vitest.prototype.runFiles.call(harness.createVitestContext({ pool: 'vmForks' }), specs)
+
+        assert.strictEqual(harness.libraryConfigurationRequests[0].disableTestImpactAnalysis, expectedDisabled)
+        assert.strictEqual(
+          harness.configureCalls[0].options.getTestImpactAnalysisSuiteState('vm.test.mjs').disableTestImpactAnalysis,
+          expectedDisabled
+        )
+      }
+    })
+
     it('warns once when rejecting VM pools on vitest <4.0.0 in no-worker-init mode', async () => {
       const previousEnv = process.env.DD_EXPERIMENTAL_TEST_OPT_VITEST_NO_WORKER_INIT
       process.env.DD_EXPERIMENTAL_TEST_OPT_VITEST_NO_WORKER_INIT = 'true'

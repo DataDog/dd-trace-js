@@ -1,5 +1,8 @@
+import fs from 'node:fs'
+import inspector from 'node:inspector'
 import { createRequire } from 'node:module'
-import { pathToFileURL } from 'node:url'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { captureDeclarations } from './vitest-no-worker-init-annotations.mjs'
 
@@ -35,6 +38,115 @@ if (worker && (isNoWorkerInitActive || isVmWorker)) {
   globalThis[Symbol.for('dd-trace.vitest.skip-task')] = skip => skip('Skipped by Datadog Test Optimization')
   captureDeclarations(vitest.test, vitestRunner.getCurrentSuite)
 
+  if (isVmWorker) {
+    collectVmCoverage(vitest)
+  }
+
   const { setup } = await import('./vitest-no-worker-init-setup.mjs')
   setup()
+}
+
+/**
+ * Collects the files a VM pool test suite covers and reports them through the suite task metadata.
+ *
+ * VM pool workers run without dd-trace, so the main-process reporter turns the file list into TIA coverage.
+ *
+ * @param {typeof import('vitest')} vitest
+ */
+function collectVmCoverage (vitest) {
+  let isCodeCoverageEnabled = false
+  let repositoryRoot
+  try {
+    isCodeCoverageEnabled = vitest.inject('_ddIsCodeCoverageEnabled') === true
+    repositoryRoot = vitest.inject('_ddRepositoryRoot')
+  } catch {}
+  if (!isCodeCoverageEnabled || !repositoryRoot) return
+
+  // Vitest's V8 provider owns precise coverage, so read its counters instead of resetting them.
+  const coverageOptions = worker.config?.coverage
+  const usesVitestV8Coverage = coverageOptions?.enabled === true && coverageOptions.provider === 'v8'
+  let session
+  try {
+    session = new inspector.Session()
+    session.connect()
+    session.post('Profiler.enable')
+    if (!usesVitestV8Coverage) {
+      session.post('Profiler.startPreciseCoverage', { callCount: false, detailed: false })
+    }
+  } catch {
+    disconnect(session)
+    return
+  }
+
+  // eslint-disable-next-line no-empty-pattern
+  vitest.afterAll(async function ({}, suite) {
+    suite ||= arguments[0]
+    try {
+      const coverage = await new Promise((resolve, reject) => {
+        session.post(
+          usesVitestV8Coverage ? 'Profiler.getBestEffortCoverage' : 'Profiler.takePreciseCoverage',
+          (error, result) => error ? reject(error) : resolve(result)
+        )
+      })
+      const file = suite?.file || suite
+      if (file) {
+        file.meta ||= {}
+        file.meta.__ddTestOptCoverageFiles = getCoveredFiles(coverage, repositoryRoot)
+      }
+    } catch {
+      // Incomplete coverage would let TIA skip suites it must run, so report none.
+    } finally {
+      disconnect(session)
+    }
+  })
+}
+
+/**
+ * Returns the repository files with executed code, resolving symlinks like the worker instrumentation does.
+ *
+ * @param {{ result: Array<{ url: string, functions: Array<{ ranges: Array<{ count: number }> }> }> }} coverage
+ * @param {string} repositoryRoot
+ * @returns {string[]}
+ */
+function getCoveredFiles (coverage, repositoryRoot) {
+  const files = new Set()
+  for (const { functions, url } of coverage.result) {
+    if (!url || !functions.some(({ ranges }) => ranges.some(({ count }) => count > 0))) continue
+
+    let filename
+    if (url.startsWith('file://')) {
+      try {
+        filename = fileURLToPath(url)
+      } catch {
+        continue
+      }
+    } else if (path.isAbsolute(url)) {
+      filename = url
+    } else {
+      continue
+    }
+
+    try {
+      filename = fs.realpathSync(filename)
+    } catch {}
+
+    const relativeFilename = path.relative(repositoryRoot, filename)
+    if (relativeFilename !== '..' &&
+      !relativeFilename.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relativeFilename) &&
+      !relativeFilename.startsWith(`node_modules${path.sep}`) &&
+      !relativeFilename.includes(`${path.sep}node_modules${path.sep}`)) {
+      files.add(filename)
+    }
+  }
+  return [...files]
+}
+
+/**
+ * @param {import('node:inspector').Session | undefined} session
+ */
+function disconnect (session) {
+  try {
+    session?.disconnect()
+  } catch {}
 }

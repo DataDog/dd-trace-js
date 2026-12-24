@@ -21,6 +21,7 @@ const {
   getTestName,
   getTypeTasks,
   getWorkspaceProject,
+  isFileInRepository,
   isFlakyTestRetriesEnabledForTask,
   realpath,
   setProvidedContext,
@@ -466,6 +467,7 @@ function configure (ctx, frameworkVersion, testSpecifications, setupData, option
   }, 'Could not send Vitest setup context, so main-process execution changes will not work.')
 
   installMainProcessReporter(ctx, frameworkVersion, testSessionConfiguration || {}, setupData, state, {
+    getTestImpactAnalysisSuiteState: options.getTestImpactAnalysisSuiteState,
     shouldReportTestModule,
   })
 }
@@ -721,6 +723,7 @@ function installMainProcessReporter (
 
   const reporterState = {
     frameworkVersion,
+    getTestImpactAnalysisSuiteState: options.getTestImpactAnalysisSuiteState,
     isActive: true,
     shouldReportTestModule: options.shouldReportTestModule,
     state,
@@ -945,6 +948,9 @@ function createMainProcessReporter (reporterState) {
 
     testSuiteFinishCh.publish({
       status: getDatadogStatus(testSuiteResult),
+      coverageFiles: getReportedCoverageFiles(testModuleTask, testSuiteCtx),
+      coverageLibrary: testSuiteCtx.coverageLibrary,
+      testSuiteAbsolutePath: testSuiteCtx.testSuiteAbsolutePath,
       deferFlush: true,
       onDone: noop,
       ...testSuiteCtx.currentStore,
@@ -956,17 +962,26 @@ function createMainProcessReporter (reporterState) {
     const { frameworkVersion, testSessionConfiguration } = reporterState
     const testModuleId = getTestModuleId(testModule)
     const browserEnvironment = getTestModuleBrowserEnvironment(testModule)
+    const testSuiteAbsolutePath = getTestModuleFilepath(testModule)
+    const repositoryRoot = testSessionConfiguration.repositoryRoot
+    const testImpactAnalysisState = reporterState.getTestImpactAnalysisSuiteState?.(
+      getTestSuitePath(testSuiteAbsolutePath, repositoryRoot || process.cwd())
+    )
     const testSuiteCtx = {
+      // Suites reported from the main process support TIA only when the caller provides its state (VM pools).
+      disableTestImpactAnalysis: true,
+      ...testImpactAnalysisState,
+      coverageLibrary: testImpactAnalysisState?.isCodeCoverageEnabled ? 'v8' : undefined,
       browserEnvironment,
       browserDriver: browserEnvironment?.browserDriver,
       browserName: browserEnvironment?.browserName,
       browserProjectName: browserEnvironment?.browserProjectName,
-      testSuiteAbsolutePath: getTestModuleFilepath(testModule),
+      testSuiteAbsolutePath,
       frameworkVersion,
       testSessionId: testSessionConfiguration.testSessionId,
       testModuleId: testSessionConfiguration.testModuleId,
       testCommand: testSessionConfiguration.testCommand,
-      repositoryRoot: testSessionConfiguration.repositoryRoot,
+      repositoryRoot,
       codeOwnersEntries: testSessionConfiguration.codeOwnersEntries ?? undefined,
       requestErrorTags: reporterState.state.requestErrorTags,
       isTestFrameworkWorker: true,
@@ -1222,6 +1237,27 @@ function getReportedTaskChildren (reportedTask) {
   }
 
   return [...children]
+}
+
+/**
+ * Returns the repository files a VM pool worker covered while running a test suite.
+ *
+ * @param {{ meta?: { __ddTestOptCoverageFiles?: string[] } }} testModuleTask
+ * @param {{ isCodeCoverageEnabled?: boolean, repositoryRoot?: string }} testSuiteCtx
+ * @returns {string[] | undefined}
+ */
+function getReportedCoverageFiles (testModuleTask, testSuiteCtx) {
+  const reportedFiles = testModuleTask.meta?.__ddTestOptCoverageFiles
+  if (!testSuiteCtx.isCodeCoverageEnabled || !Array.isArray(reportedFiles)) return
+
+  const repositoryRoot = realpath(testSuiteCtx.repositoryRoot || process.cwd())
+  const coverageFiles = []
+  for (const filename of reportedFiles) {
+    if (typeof filename === 'string' && isFileInRepository(filename, repositoryRoot)) {
+      coverageFiles.push(filename)
+    }
+  }
+  return coverageFiles
 }
 
 function getReportedTaskMeta (reportedTask) {

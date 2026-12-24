@@ -738,8 +738,12 @@ async function runMainProcessSetup (
     mainProcessReporterContexts.add(ctx)
   }
   const isMainProcessReporterActive = mainProcessReporterContexts.has(ctx)
+  // VM pool workers collect per-suite coverage from the injected setup file. Vitest <5.0.0 evaluates that file
+  // once per worker, so later suites would report no coverage and TIA stays disabled there.
+  const isVmReporterOnly = shouldInstallVmReporter && !shouldInstallBrowserReporter &&
+    satisfies(frameworkVersion, '>=5.0.0')
   isTestImpactAnalysisDisabled =
-    disableTestImpactAnalysis || shouldInstallNoWorkerInit || isMainProcessReporterActive
+    disableTestImpactAnalysis || shouldInstallNoWorkerInit || (isMainProcessReporterActive && !isVmReporterOnly)
   testImpactAnalysisDisabledByContext.set(ctx, isTestImpactAnalysisDisabled)
   let repositoryRoot = process.cwd()
   let testSessionConfiguration
@@ -975,6 +979,7 @@ async function runMainProcessSetup (
       testPropertiesByFilepath: testPropertiesByFilepath || {},
       testSessionConfiguration,
     }, {
+      getTestImpactAnalysisSuiteState,
       reserveEarlyFlakeDetectionSuite,
       shouldReportTestModule,
       state: activeNoWorkerInitState,
@@ -984,6 +989,21 @@ async function runMainProcessSetup (
   wrapCoverageProvider(ctx)
   wrapSessionFinish(ctx)
   return shouldInstallNoWorkerInit
+}
+
+/**
+ * Returns the TIA state that the main-process reporter attaches to a test suite.
+ *
+ * @param {string} testSuite
+ */
+function getTestImpactAnalysisSuiteState (testSuite) {
+  return {
+    disableTestImpactAnalysis: isTestImpactAnalysisDisabled,
+    isCodeCoverageEnabled,
+    isForcedToRun: forcedToRunSuites[testSuite] === true,
+    isUnskippable: unskippableSuites[testSuite] === true,
+    itrCorrelationId,
+  }
 }
 
 function getNoWorkerInitState () {
