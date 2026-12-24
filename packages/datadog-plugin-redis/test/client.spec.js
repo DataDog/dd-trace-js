@@ -5,6 +5,7 @@ const assert = require('node:assert')
 const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
 
 const { storage } = require('../../datadog-core')
+const { channel } = require('../../datadog-instrumentations/src/helpers/instrument')
 const { assertObjectContains } = require('../../../integration-tests/helpers')
 const { ERROR_MESSAGE, ERROR_TYPE } = require('../../dd-trace/src/constants')
 const { getErrorType } = require('../../dd-trace/src/util')
@@ -204,12 +205,24 @@ describe('Plugin', () => {
           rawExpectedSchema.outbound
         )
 
-        it('should restore the parent context in the callback', async () => {
-          const span = tracer._tracer.startSpan('test')
-          storage('legacy').run({ span }, () => {
-            client.get('foo', () => {
-              assert.strictEqual(storage('legacy').getStore()?.span, span)
-            })
+        it('restores the parent span and its metadata after a command', async () => {
+          await tracer.trace('parent', async span => {
+            const parent = storage('legacy').getStore()
+            parent.request = {}
+            let commandStore
+            const start = channel('apm:redis:command:start')
+            const onStart = () => { commandStore = storage('legacy').getStore() }
+            start.subscribe(onStart)
+            try {
+              await client.get('foo')
+            } finally {
+              start.unsubscribe(onStart)
+            }
+            assert.ok(commandStore.span)
+            assert.notStrictEqual(commandStore.span, span)
+            assert.strictEqual(commandStore.request, parent.request)
+            assert.strictEqual(tracer.scope().active(), span)
+            assert.strictEqual(storage('legacy').getStore(), parent)
           })
         })
       })
