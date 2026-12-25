@@ -2,8 +2,10 @@
 
 const { createHash } = require('node:crypto')
 const fs = require('node:fs')
+const { syncBuiltinESMExports } = require('node:module')
 const os = require('node:os')
 const path = require('node:path')
+const workerThreads = require('node:worker_threads')
 
 const { channel } = require('dc-polyfill')
 
@@ -33,6 +35,7 @@ const {
   modifiedFilesCh,
   normalizeFilePath,
   normalizeRstestError,
+  realpath,
   sessionConfigCh,
   sessionFinishCh,
   sessionStartCh,
@@ -61,6 +64,8 @@ const childProcessStartCh = channel('tracing:datadog:child_process:execution:sta
 const activeRunStateByContext = new WeakMap()
 
 let workerEnvRefCount = 0
+let originalWorkerCtor = null
+let wrappedWorkerCtor = null
 
 /**
  * Returns the live process environment object for constructing worker launch environments.
@@ -68,6 +73,41 @@ let workerEnvRefCount = 0
 function getProcessEnv () {
   // eslint-disable-next-line eslint-rules/eslint-process-env
   return process.env
+}
+
+/**
+ * Builds sanitized launch options for an Rstest worker (fork or worker_thread), stripping
+ * Datadog preload flags from `NODE_OPTIONS` / `execArgv` and setting `DD_RSTEST_WORKER=1`
+ * without mutating the host `process.env`.
+ *
+ * @param {Record<string, unknown>} existingOptions
+ * @returns {Record<string, unknown>}
+ */
+function sanitizeRstestWorkerOptions (existingOptions) {
+  const baseEnv = existingOptions.env && typeof existingOptions.env === 'object'
+    ? /** @type {Record<string, string|undefined>} */ (existingOptions.env)
+    : getProcessEnv()
+
+  const nextEnv = { ...baseEnv }
+  const strippedNodeOptions = stripDatadogBootstrapFromNodeOptions(nextEnv.NODE_OPTIONS)
+  if (strippedNodeOptions !== undefined) {
+    nextEnv.NODE_OPTIONS = strippedNodeOptions
+  }
+  nextEnv[RSTEST_WORKER_ENV] = '1'
+
+  const nextOptions = {
+    ...existingOptions,
+    env: nextEnv,
+  }
+  if (Array.isArray(existingOptions.execArgv)) {
+    nextOptions.execArgv = stripDatadogBootstrapFromExecArgv(existingOptions.execArgv)
+  } else if (Array.isArray(process.execArgv)) {
+    const strippedHostExecArgv = stripDatadogBootstrapFromExecArgv(process.execArgv)
+    if (strippedHostExecArgv.length !== process.execArgv.length) {
+      nextOptions.execArgv = strippedHostExecArgv
+    }
+  }
+  return nextOptions
 }
 
 /**
@@ -86,32 +126,48 @@ function onChildProcessStart (ctx) {
   const existingOptions = ctx.callArgs[optionsIndex] && typeof ctx.callArgs[optionsIndex] === 'object'
     ? /** @type {Record<string, unknown>} */ (ctx.callArgs[optionsIndex])
     : {}
-  const baseEnv = existingOptions.env && typeof existingOptions.env === 'object'
-    ? /** @type {Record<string, string|undefined>} */ (existingOptions.env)
-    : getProcessEnv()
-
-  const nextEnv = { ...baseEnv }
-  const strippedNodeOptions = stripDatadogBootstrapFromNodeOptions(nextEnv.NODE_OPTIONS)
-  if (strippedNodeOptions !== undefined) {
-    nextEnv.NODE_OPTIONS = strippedNodeOptions
-  }
-  nextEnv[RSTEST_WORKER_ENV] = '1'
-
-  const nextOptions = {
-    ...existingOptions,
-    env: nextEnv,
-  }
-  if (Array.isArray(existingOptions.execArgv)) {
-    nextOptions.execArgv = stripDatadogBootstrapFromExecArgv(existingOptions.execArgv)
-  }
+  const nextOptions = sanitizeRstestWorkerOptions(existingOptions)
 
   ctx.callArgs[optionsIndex] = nextOptions
   ctx.options = nextOptions
 }
 
+function installWorkerThreadsIsolation () {
+  if (wrappedWorkerCtor || typeof workerThreads.Worker !== 'function') return
+  const BaseWorker = workerThreads.Worker
+  originalWorkerCtor = BaseWorker
+  wrappedWorkerCtor = new Proxy(BaseWorker, {
+    construct (Target, args, newTarget) {
+      const ctorTarget = newTarget === wrappedWorkerCtor ? Target : newTarget
+      if (workerEnvRefCount > 0 && args.length > 0 && isRstestWorkerEntry(args[0])) {
+        const existingOptions = args[1] && typeof args[1] === 'object'
+          ? /** @type {Record<string, unknown>} */ (args[1])
+          : {}
+        const nextOptions = sanitizeRstestWorkerOptions(existingOptions)
+        const nextArgs = [args[0], nextOptions, ...args.slice(2)]
+        return Reflect.construct(Target, nextArgs, ctorTarget)
+      }
+      return Reflect.construct(Target, args, ctorTarget)
+    },
+  })
+  workerThreads.Worker = wrappedWorkerCtor
+  syncBuiltinESMExports()
+}
+
+function uninstallWorkerThreadsIsolation () {
+  if (!wrappedWorkerCtor || !originalWorkerCtor) return
+  if (workerThreads.Worker === wrappedWorkerCtor) {
+    workerThreads.Worker = originalWorkerCtor
+    syncBuiltinESMExports()
+  }
+  wrappedWorkerCtor = null
+  originalWorkerCtor = null
+}
+
 function enterWorkerEnvIsolation () {
   if (workerEnvRefCount === 0) {
     childProcessStartCh.subscribe(onChildProcessStart)
+    installWorkerThreadsIsolation()
   }
   workerEnvRefCount++
 }
@@ -120,6 +176,7 @@ function exitWorkerEnvIsolation () {
   workerEnvRefCount = Math.max(0, workerEnvRefCount - 1)
   if (workerEnvRefCount === 0) {
     childProcessStartCh.unsubscribe(onChildProcessStart)
+    uninstallWorkerThreadsIsolation()
   }
 }
 
@@ -582,6 +639,7 @@ function collectCompiledOutputRoots (context, projects) {
  *   runState: object,
  *   coverageResolver: ReturnType<typeof createSourceMapCoverageResolver>,
  *   nonTestPaths: Set<string>,
+ *   parallelWrappedSetupPaths?: Set<string>,
  *   tempConfig: { tempDir: string, configPath: string } | null,
  *   workerConfigPayload: object,
  *   earlyFlakeDetectionFaultyThreshold?: number,
@@ -593,6 +651,7 @@ function createTestOptimizationPlugin ({
   runState,
   coverageResolver,
   nonTestPaths,
+  parallelWrappedSetupPaths,
   tempConfig,
   workerConfigPayload,
   earlyFlakeDetectionFaultyThreshold,
@@ -600,6 +659,22 @@ function createTestOptimizationPlugin ({
   return {
     name: RSTEST_SOURCEMAP_PLUGIN_NAME,
     setup (api) {
+      if (parallelWrappedSetupPaths && parallelWrappedSetupPaths.size > 0 && typeof api.transform === 'function') {
+        api.transform({
+          test: (resourcePath) => {
+            if (typeof resourcePath !== 'string' || !resourcePath) return false
+            if (parallelWrappedSetupPaths.has(normalizeFilePath(resourcePath))) return true
+            return parallelWrappedSetupPaths.has(normalizeFilePath(realpath(resourcePath)))
+          },
+        }, ({ code }) => ({
+          code: `${code}\n` +
+            'if (typeof __webpack_require__ !== \'undefined\' && ' +
+            'typeof __webpack_require__.rstest_register_setup_id === \'function\' && ' +
+            'typeof __webpack_module__ !== \'undefined\' && __webpack_module__.id != null) {\n' +
+            '  __webpack_require__.rstest_register_setup_id(__webpack_module__.id);\n' +
+            '}\n',
+        }))
+      }
       if (runState.isSuitesSkippingEnabled || runState.isEarlyFlakeDetectionEnabled) {
         api.modifyRspackConfig({
           order: 'post',
@@ -835,11 +910,11 @@ function getBrowserContextForProject (project, opts = {}) {
   const driver = typeof browserCfg.provider === 'string'
     ? browserCfg.provider
     : browserCfg.provider?.name || 'playwright'
-  const instances = Array.isArray(browserCfg.instances) && browserCfg.instances.length > 0
-    ? browserCfg.instances
-    : [{ browserName: 'chromium' }]
-  const chosenInstance = opts.instance || instances[0]
-  const browserName = getInstanceBrowserName(chosenInstance) || opts.fallbackBrowserName || 'chromium'
+  const firstInstance = Array.isArray(browserCfg.instances) ? browserCfg.instances[0] : undefined
+  const browserName = getInstanceBrowserName(opts.instance) ||
+    opts.fallbackBrowserName ||
+    getInstanceBrowserName(firstInstance || browserCfg) ||
+    'chromium'
 
   return {
     isBrowserMode: true,
@@ -883,7 +958,7 @@ function resolveBrowserContextForReportedProject (reportedProjectName, context, 
         const instances = Array.isArray(project.normalizedConfig.browser.instances) &&
           project.normalizedConfig.browser.instances.length > 0
           ? project.normalizedConfig.browser.instances
-          : [{ browserName: 'chromium' }]
+          : [project.normalizedConfig.browser]
         const matchedInstance = instances.find(inst => getInstanceLabel(inst) === instanceLabel)
         if (matchedInstance) {
           return getBrowserContextForProject(project, {
@@ -1025,10 +1100,16 @@ function getRetryReasonForAttempt (mode, attemptIdx) {
   return 'external'
 }
 
+function getAttemptRetryKey (attempt, fallbackIdx) {
+  if (Number.isInteger(attempt.runnerRetryCount)) return attempt.runnerRetryCount
+  return Number.isInteger(attempt.retryIndex) ? attempt.retryIndex : fallbackIdx
+}
+
 /**
  * Reconciles worker-recorded body/hook attempt entries with runner-level `retryErrors` /
- * `errors` (e.g. setup failures from unwrapped hooks or fixtures before a passing native retry),
- * avoiding duplicates for attempts already recorded by the worker wrapper.
+ * `errors` (e.g. setup failures from unwrapped hooks/fixtures before a passing native retry,
+ * or post-body `onTestFinished` failures after a passing body) scoped per native repeat so
+ * earlier repeats do not mask later repeats' retry indices.
  *
  * @param {Array<object>} recordedAttempts
  * @param {object} result
@@ -1047,15 +1128,45 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
     return recordedAttempts
   }
 
-  const coveredRetryIndices = new Set()
-  let maxRecordedRetryIdx = -1
+  const hasExplicitRepeatIndex = recordedAttempts.some(a => Number.isInteger(a.repeatIndex))
+  /** @type {Array<{ attempts: Array<object>, byRetry: Map<number, object>, maxRetry: number }>} */
+  const groups = []
+  let prevRetryKey = -1
+  let prevRepeatIndex = null
+
   for (let i = 0; i < recordedAttempts.length; i++) {
-    const attempt = recordedAttempts[i]
-    const key = Number.isInteger(attempt.runnerRetryCount)
-      ? attempt.runnerRetryCount
-      : (Number.isInteger(attempt.retryIndex) ? attempt.retryIndex : i)
-    coveredRetryIndices.add(key)
-    if (key > maxRecordedRetryIdx) maxRecordedRetryIdx = key
+    const attempt = { ...recordedAttempts[i] }
+    const retryKey = getAttemptRetryKey(attempt, i)
+    const repeatIndex = Number.isInteger(attempt.repeatIndex) ? attempt.repeatIndex : null
+    const startsNewGroup = groups.length === 0 || (
+      hasExplicitRepeatIndex
+        ? repeatIndex !== prevRepeatIndex
+        : retryKey <= prevRetryKey
+    )
+    if (startsNewGroup) {
+      groups.push({ attempts: [], byRetry: new Map(), maxRetry: -1 })
+    }
+    const group = groups.at(-1)
+    group.attempts.push(attempt)
+    if (!group.byRetry.has(retryKey)) {
+      group.byRetry.set(retryKey, attempt)
+    }
+    if (retryKey > group.maxRetry) {
+      group.maxRetry = retryKey
+    }
+    prevRetryKey = retryKey
+    prevRepeatIndex = repeatIndex
+  }
+
+  const indexedErrors = []
+  const unindexedErrors = []
+  for (const err of sourceErrors) {
+    if (!err) continue
+    if (typeof err.retryCount === 'number' && Number.isInteger(err.retryCount)) {
+      indexedErrors.push(err)
+    } else if (!runnerFailed) {
+      unindexedErrors.push(err)
+    }
   }
 
   // Dynamic ATR / EFD / quarantined runs intentionally short-circuit surplus runner retries
@@ -1063,62 +1174,164 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
   // Never synthesize those surplus retries as extra Datadog test attempts.
   const isShortCircuitStopped = Boolean(result.meta?.__ddTestOptStopAfterCurrentAttempt)
   const firstRecordedStart = recordedAttempts[0]?.startTime ?? Date.now()
-  const missingByRetryIdx = new Map()
-  const unindexedErrors = []
+  let mutated = false
 
-  for (const err of sourceErrors) {
-    if (!err) continue
-    if (typeof err.retryCount === 'number' && Number.isInteger(err.retryCount)) {
-      if (runnerFailed && isShortCircuitStopped && err.retryCount > maxRecordedRetryIdx) {
-        continue
+  if (runnerFailed) {
+    // When the runner failed, `result.errors` belongs solely to the final (failing) repeat.
+    const lastGroup = groups.at(-1)
+    const lastAttempt = lastGroup?.attempts.at(-1)
+    const lastGroupCleanlyPassed = Boolean(
+      lastAttempt &&
+      lastAttempt.status === 'pass' &&
+      lastAttempt.hasOnTestFailedHook &&
+      indexedErrors.length > 0
+    )
+
+    const targetGroup = lastGroupCleanlyPassed
+      ? (() => {
+          const newGroup = { attempts: [], byRetry: new Map(), maxRetry: -1 }
+          groups.push(newGroup)
+          return newGroup
+        })()
+      : lastGroup
+
+    if (targetGroup) {
+      const seenErrorRetries = new Set()
+      for (const err of indexedErrors) {
+        const retryIdx = err.retryCount
+        if (seenErrorRetries.has(retryIdx)) continue
+        seenErrorRetries.add(retryIdx)
+
+        if (!lastGroupCleanlyPassed && isShortCircuitStopped && retryIdx > targetGroup.maxRetry) {
+          continue
+        }
+
+        const existing = targetGroup.byRetry.get(retryIdx)
+        if (!existing) {
+          const synthesized = {
+            startTime: targetGroup.attempts[0]?.startTime ?? firstRecordedStart,
+            finishTime: targetGroup.attempts[0]?.startTime ?? firstRecordedStart,
+            status: 'fail',
+            error: err,
+            retryIndex: retryIdx,
+            runnerRetryCount: retryIdx,
+            retryReason: getRetryReasonForAttempt(mode, retryIdx),
+          }
+          targetGroup.attempts.push(synthesized)
+          targetGroup.byRetry.set(retryIdx, synthesized)
+          if (retryIdx > targetGroup.maxRetry) targetGroup.maxRetry = retryIdx
+          mutated = true
+        } else if (existing.status !== 'fail') {
+          existing.status = 'fail'
+          existing.error = err
+          mutated = true
+        }
       }
-      if (!coveredRetryIndices.has(err.retryCount) && !missingByRetryIdx.has(err.retryCount)) {
-        missingByRetryIdx.set(err.retryCount, err)
+    }
+  } else {
+    // Runner passed: every repeat `g` ended with a pass at `g.maxRetry`, so every prior retry
+    // index `0 .. g.maxRetry - 1` within repeat `g` necessarily failed at the runner level.
+    /** @type {Array<{ group: object, retryIdx: number }>} */
+    const requiredFailedSlots = []
+    for (const group of groups) {
+      for (let r = 0; r < group.maxRetry; r++) {
+        requiredFailedSlots.push({ group, retryIdx: r })
       }
-    } else if (!runnerFailed) {
-      unindexedErrors.push(err)
+    }
+
+    const remainingNeedsByRetry = new Map()
+    for (const slot of requiredFailedSlots) {
+      remainingNeedsByRetry.set(slot.retryIdx, (remainingNeedsByRetry.get(slot.retryIdx) || 0) + 1)
+    }
+    const remainingErrorsByRetry = new Map()
+    for (const err of indexedErrors) {
+      remainingErrorsByRetry.set(err.retryCount, (remainingErrorsByRetry.get(err.retryCount) || 0) + 1)
+    }
+
+    let errCursor = 0
+    for (const { group, retryIdx } of requiredFailedSlots) {
+      remainingNeedsByRetry.set(retryIdx, (remainingNeedsByRetry.get(retryIdx) || 1) - 1)
+      let matchedErr = null
+      for (let k = errCursor; k < indexedErrors.length; k++) {
+        if (indexedErrors[k].retryCount === retryIdx) {
+          matchedErr = indexedErrors[k]
+          for (let j = errCursor; j <= k; j++) {
+            const rc = indexedErrors[j].retryCount
+            remainingErrorsByRetry.set(rc, Math.max(0, (remainingErrorsByRetry.get(rc) || 0) - 1))
+          }
+          errCursor = k + 1
+          // Skip additional errors emitted by the same failed attempt when no later group
+          // needs another error at this retry index.
+          while (
+            errCursor < indexedErrors.length &&
+            indexedErrors[errCursor].retryCount === retryIdx &&
+            (remainingErrorsByRetry.get(retryIdx) || 0) > (remainingNeedsByRetry.get(retryIdx) || 0)
+          ) {
+            remainingErrorsByRetry.set(retryIdx, Math.max(0, (remainingErrorsByRetry.get(retryIdx) || 0) - 1))
+            errCursor++
+          }
+          break
+        }
+      }
+
+      const existing = group.byRetry.get(retryIdx)
+      if (!existing && matchedErr) {
+        const synthesized = {
+          startTime: group.attempts[0]?.startTime ?? firstRecordedStart,
+          finishTime: group.attempts[0]?.startTime ?? firstRecordedStart,
+          status: 'fail',
+          error: matchedErr,
+          retryIndex: retryIdx,
+          runnerRetryCount: retryIdx,
+          retryReason: getRetryReasonForAttempt(mode, retryIdx),
+        }
+        group.attempts.push(synthesized)
+        group.byRetry.set(retryIdx, synthesized)
+        mutated = true
+      } else if (existing && existing.status !== 'fail' && matchedErr) {
+        existing.status = 'fail'
+        existing.error = matchedErr
+        mutated = true
+      }
+    }
+
+    const totalCurrentCount = groups.reduce((acc, g) => acc + g.attempts.length, 0)
+    const expectedMinCount = groups.length +
+      (typeof result.retryCount === 'number' && result.retryCount > 0 ? result.retryCount : 0)
+    const remainingGap = Math.max(0, expectedMinCount - totalCurrentCount)
+    if (remainingGap > 0 && unindexedErrors.length > 0 && groups.length > 0) {
+      const targetGroup = groups.at(-1)
+      const toAdd = Math.min(remainingGap, unindexedErrors.length)
+      for (let i = 0; i < toAdd; i++) {
+        targetGroup.attempts.push({
+          startTime: targetGroup.attempts[0]?.startTime ?? firstRecordedStart,
+          finishTime: targetGroup.attempts[0]?.startTime ?? firstRecordedStart,
+          status: 'fail',
+          error: unindexedErrors[i],
+          retryIndex: -toAdd + i,
+          runnerRetryCount: -toAdd + i,
+          retryReason: undefined,
+        })
+      }
+      mutated = true
     }
   }
 
-  const synthesized = []
-  for (const [retryIdx, err] of missingByRetryIdx) {
-    synthesized.push({
-      startTime: firstRecordedStart,
-      finishTime: firstRecordedStart,
-      status: 'fail',
-      error: err,
-      retryIndex: retryIdx,
-      runnerRetryCount: retryIdx,
-      retryReason: getRetryReasonForAttempt(mode, retryIdx),
-    })
-  }
-
-  const expectedMinCount = 1 + (typeof result.retryCount === 'number' && result.retryCount > 0 ? result.retryCount : 0)
-  const remainingGap = Math.max(0, expectedMinCount - (recordedAttempts.length + synthesized.length))
-  if (remainingGap > 0 && unindexedErrors.length > 0) {
-    const toAdd = Math.min(remainingGap, unindexedErrors.length)
-    for (let i = 0; i < toAdd; i++) {
-      synthesized.push({
-        startTime: firstRecordedStart,
-        finishTime: firstRecordedStart,
-        status: 'fail',
-        error: unindexedErrors[i],
-        retryIndex: -toAdd + i,
-        runnerRetryCount: -toAdd + i,
-        retryReason: undefined,
-      })
-    }
-  }
-
-  if (synthesized.length === 0) {
+  if (!mutated) {
     return recordedAttempts
   }
 
-  const merged = [...recordedAttempts, ...synthesized].sort((a, b) => {
-    const aKey = Number.isInteger(a.runnerRetryCount) ? a.runnerRetryCount : (a.retryIndex ?? 0)
-    const bKey = Number.isInteger(b.runnerRetryCount) ? b.runnerRetryCount : (b.retryIndex ?? 0)
-    return aKey - bKey
-  })
+  const merged = []
+  for (const group of groups) {
+    const sorted = [...group.attempts].sort((a, b) => {
+      const aKey = getAttemptRetryKey(a, 0)
+      const bKey = getAttemptRetryKey(b, 0)
+      return aKey - bKey
+    })
+    for (const attempt of sorted) {
+      merged.push(attempt)
+    }
+  }
 
   return merged.map((attempt, idx) => ({
     ...attempt,
@@ -1467,7 +1680,13 @@ function getContextExitCode (context) {
 function snapshotDirectoryFiles (rootDir) {
   const snapshot = new Map()
   if (!rootDir) return snapshot
-  const stack = [rootDir]
+  let resolvedRoot
+  try {
+    resolvedRoot = fs.realpathSync(rootDir)
+  } catch {
+    return snapshot
+  }
+  const stack = [resolvedRoot]
   while (stack.length > 0) {
     const dir = stack.pop()
     let entries
@@ -1521,9 +1740,29 @@ function diffDirectoryFiles (beforeSnapshot, rootDir) {
   return changed
 }
 
+function countRunnerFailedTests (context, payload) {
+  if (typeof context?.stateManager?.getCountOfFailedTests === 'function') {
+    return context.stateManager.getCountOfFailedTests()
+  }
+  const results = Array.isArray(payload?.results) ? payload.results : []
+  let failed = 0
+  for (const fileResult of results) {
+    if (!fileResult) continue
+    const cases = Array.isArray(fileResult.results) ? fileResult.results : []
+    if (cases.length > 0) {
+      for (const testCase of cases) {
+        if (mapRstestStatus(testCase?.status) === 'fail') failed++
+      }
+    } else if (mapRstestStatus(fileResult.status) === 'fail') {
+      failed++
+    }
+  }
+  return failed
+}
+
 /**
  * Resets Rstest's exit code when every failure in the run cycle was suppressed by Datadog
- * quarantine and no unrelated runner, file, or coverage errors occurred.
+ * quarantine and no unrelated runner, bail, file, or coverage errors occurred.
  *
  * @param {object} context
  * @param {object} runState
@@ -1544,6 +1783,13 @@ function reconcileQuarantineExitCode (context, runState, payload) {
     return
   }
 
+  // If Rstest's `bail` threshold was reached, execution stopped early leaving later tests
+  // unrun; preserve the failure exit code so CI never reports green on an aborted run.
+  const bail = context?.normalizedConfig?.bail
+  if (typeof bail === 'number' && bail > 0 && countRunnerFailedTests(context, payload) >= bail) {
+    return
+  }
+
   // Verify every failing file in the runner snapshot was reported and reconciled as non-failing.
   const results = Array.isArray(payload?.results) ? payload.results : []
   for (const fileResult of results) {
@@ -1561,7 +1807,7 @@ function reconcileQuarantineExitCode (context, runState, payload) {
 
   if (getContextExitCode(context) === 1) {
     context.exitCode?.reset?.()
-    if (process.exitCode === 1) {
+    if (!context.embedded && runState.initialProcessExitCode !== 1 && process.exitCode === 1) {
       process.exitCode = 0
     }
   }
@@ -1996,6 +2242,7 @@ function instrumentRunTests (exports) {
       coverageGeneratedInRun: false,
       generatedCoverageFiles: [],
       originalProjectSetupFiles: new Map(),
+      initialProcessExitCode: process.exitCode,
       totalTestCount: 0,
       newTestCount: 0,
       coverageLinesPct: undefined,
@@ -2099,6 +2346,14 @@ function instrumentRunTests (exports) {
       context.normalizedConfig.includeTaskLocation = true
     }
 
+    const parallelUserSetupPaths = new Set()
+    const parallelWrappedSetupPaths = new Set()
+    const addParallelWrappedSetupPath = (filePath) => {
+      if (typeof filePath !== 'string' || !filePath) return
+      parallelWrappedSetupPaths.add(normalizeFilePath(filePath))
+      parallelWrappedSetupPaths.add(normalizeFilePath(realpath(filePath)))
+    }
+
     const injectSetupFiles = (cfg, filesToPrepend, parallelOpts) => {
       if (!cfg || cfg.browser?.enabled) return
       const setupFiles = Array.isArray(cfg.setupFiles)
@@ -2129,8 +2384,10 @@ function instrumentRunTests (exports) {
         )
         if (orchestratorPath) {
           excludedCoveragePaths.add(normalizeFilePath(orchestratorPath))
+          addParallelWrappedSetupPath(RSTEST_SETUP_FILE)
           for (const userPath of resolvedUserSetupFiles) {
-            excludedCoveragePaths.add(normalizeFilePath(userPath))
+            parallelUserSetupPaths.add(normalizeFilePath(userPath))
+            addParallelWrappedSetupPath(userPath)
           }
           if (parallelOpts.project) {
             runState.originalProjectSetupFiles.set(parallelOpts.project, [...setupFiles])
@@ -2177,10 +2434,15 @@ function instrumentRunTests (exports) {
       }
     }
 
-    const nonTestPaths = collectNonTestEntryPaths(context, activeProjects, excludedCoveragePaths)
+    const nonTestPaths = collectNonTestEntryPaths(
+      context,
+      activeProjects,
+      new Set([...excludedCoveragePaths, ...parallelUserSetupPaths])
+    )
     const needsTestOptPlugin = isCodeCoverageEnabled ||
       isSuitesSkippingEnabled ||
-      isEarlyFlakeDetectionEnabled
+      isEarlyFlakeDetectionEnabled ||
+      parallelWrappedSetupPaths.size > 0
     const testOptPlugin = needsTestOptPlugin
       ? createTestOptimizationPlugin({
         context,
@@ -2188,6 +2450,7 @@ function instrumentRunTests (exports) {
         runState,
         coverageResolver,
         nonTestPaths,
+        parallelWrappedSetupPaths,
         tempConfig,
         workerConfigPayload,
         earlyFlakeDetectionFaultyThreshold: libraryConfig.earlyFlakeDetectionFaultyThreshold,
@@ -2282,12 +2545,18 @@ function instrumentRunTests (exports) {
       return finalizePromise
     }
 
+    let keepAliveForWatch = false
+
     // Register main-process Datadog reporter.
     const reporter = createDatadogRstestReporter(context, runState, {
       tempConfig,
       workerConfigPayload,
       earlyFlakeDetectionFaultyThreshold: libraryConfig.earlyFlakeDetectionFaultyThreshold,
-      onExitSession: () => finalizeRun(),
+      onExitSession: async () => {
+        if (keepAliveForWatch) {
+          await finalizeRun()
+        }
+      },
     })
     if (!Array.isArray(context.reporters)) {
       context.reporters = []
@@ -2295,7 +2564,6 @@ function instrumentRunTests (exports) {
     context.reporters.push(reporter)
 
     let runError
-    let keepAliveForWatch = false
     enterWorkerEnvIsolation()
     try {
       const result = await originalRunTests.apply(this, arguments)
@@ -2356,6 +2624,24 @@ function instrumentGenerateCoverage (exports) {
       }
     }
 
+    let coverageRaisedExitCode = false
+    let wrappedExitCodeRaise = false
+    const origExitCodeRaise = context?.exitCode && typeof context.exitCode.raise === 'function'
+      ? context.exitCode.raise
+      : null
+
+    if (origExitCodeRaise) {
+      try {
+        context.exitCode.raise = function trackedExitCodeRaise (code) {
+          if (code === undefined || code !== 0) {
+            coverageRaisedExitCode = true
+          }
+          return origExitCodeRaise.apply(this, arguments)
+        }
+        wrappedExitCodeRaise = true
+      } catch {}
+    }
+
     let reportsSucceeded = false
     let wrappedGenerateReports = false
     const origGenerateReports = coverageProvider && typeof coverageProvider.generateReports === 'function'
@@ -2374,17 +2660,18 @@ function instrumentGenerateCoverage (exports) {
     try {
       const result = await originalGenerateCoverage.apply(this, arguments)
       const exitCodeAfter = getContextExitCode(context)
+      const coverageSignaledFailure = coverageRaisedExitCode || exitCodeAfter > exitCodeBefore
       if (runState) {
-        const generated = wrappedGenerateReports ? reportsSucceeded : exitCodeAfter === exitCodeBefore
+        const generated = wrappedGenerateReports ? reportsSucceeded : !coverageSignaledFailure
         if (generated) {
           runState.coverageGeneratedInRun = true
           if (trackFiles && beforeSnapshot) {
             runState.generatedCoverageFiles = diffDirectoryFiles(beforeSnapshot, rootDir)
           }
-          if (exitCodeAfter > exitCodeBefore) {
+          if (coverageSignaledFailure) {
             runState.hasCoverageThresholdError = true
           }
-        } else if (exitCodeAfter > exitCodeBefore) {
+        } else if (coverageSignaledFailure || wrappedGenerateReports) {
           runState.hasCoverageError = true
         }
         try {
@@ -2400,7 +2687,15 @@ function instrumentGenerateCoverage (exports) {
         }
       }
       return result
+    } catch (err) {
+      if (runState) {
+        runState.hasCoverageError = true
+      }
+      throw err
     } finally {
+      if (wrappedExitCodeRaise) {
+        context.exitCode.raise = origExitCodeRaise
+      }
       if (wrappedGenerateReports) {
         coverageProvider.generateReports = origGenerateReports
       }

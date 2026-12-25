@@ -182,8 +182,9 @@ function mapRstestStatus (status) {
  * @param {unknown} filePath
  */
 function isRstestWorkerEntry (filePath) {
-  if (typeof filePath !== 'string' || !filePath) return false
-  const fsPath = toFilesystemPath(filePath)
+  const raw = filePath instanceof URL ? filePath.href : filePath
+  if (typeof raw !== 'string' || !raw) return false
+  const fsPath = toFilesystemPath(raw)
   if (!fsPath) return false
   const normalized = normalizeFilePath(fsPath)
   return /\/@rstest\/core\/dist\/worker\.[cm]?js$/i.test(normalized)

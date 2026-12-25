@@ -446,7 +446,11 @@ function createPlanState (plan) {
     planId,
     plan,
     callIndex: 0,
+    repeatIndex: 0,
     repeatFailIndex: 0,
+    lastAttemptPassed: false,
+    lastRunnerRetryCount: undefined,
+    hasOnTestFailedHook: false,
     quarantinedTerminallyFailed: false,
     efdStopped: false,
     dynamicAtrStopped: false,
@@ -459,6 +463,7 @@ function createPlanState (plan) {
     currentAttemptStartMono: undefined,
     currentAttemptStartTime: undefined,
     currentAttemptRecord: null,
+    currentAttemptSuppressed: false,
     skipBodyForCurrentAttempt: false,
     skipHooksForCurrentAttempt: false,
   }
@@ -489,19 +494,52 @@ function ensurePlanMeta (planState, taskMeta) {
   return taskMeta
 }
 
-function beginAttemptIfNeeded (planState, contextArg, taskMeta) {
+function beginAttemptIfNeeded (planState, contextArg, task, taskMeta) {
   if (contextArg && planState.currentContext === contextArg) {
     return
+  }
+  const runnerRetryCount = Number.isInteger(task?.retryCount) ? task.retryCount : undefined
+  if (
+    planState.attempts.length > 0 &&
+    (
+      planState.lastAttemptPassed ||
+      (
+        runnerRetryCount !== undefined &&
+        planState.lastRunnerRetryCount !== undefined &&
+        runnerRetryCount <= planState.lastRunnerRetryCount
+      )
+    )
+  ) {
+    planState.repeatIndex++
   }
   planState.currentContext = contextArg || {}
   const mono = getMonotonicMs()
   planState.currentAttemptStartMono = mono
   planState.currentAttemptStartTime = Math.round(INIT_WALL_MS + mono)
   planState.currentAttemptRecord = null
+  planState.currentAttemptSuppressed = false
+  planState.lastAttemptPassed = false
+  planState.lastRunnerRetryCount = runnerRetryCount
+  planState.hasOnTestFailedHook = false
   planState.skipBodyForCurrentAttempt = false
   planState.skipHooksForCurrentAttempt = false
   if (taskMeta) {
     taskMeta.__ddTestOptSkipCurrentAttemptHooks = false
+  }
+  if (typeof contextArg?.onTestFailed === 'function') {
+    try {
+      contextArg.onTestFailed((failedCtx) => {
+        const failedRecord = planState.currentAttemptRecord
+        planState.lastAttemptPassed = false
+        if (failedRecord && failedRecord.status !== 'fail') {
+          const firstErr = failedCtx?.task?.result?.errors?.[0]
+          failedRecord.status = 'fail'
+          failedRecord.error = firstErr ? serializeError(firstErr) : serializeError(new Error('Test failed'))
+          failedRecord.finishTime = Math.round(INIT_WALL_MS + getMonotonicMs())
+        }
+      })
+      planState.hasOnTestFailedHook = true
+    } catch {}
   }
 }
 
@@ -686,7 +724,7 @@ function createWrappedTestFn (originalFn, planState, wrapperOptions = {}) {
     const task = getActiveTask(args, contextArgIndex)
     const taskMeta = task && task.meta && typeof task.meta === 'object' ? task.meta : null
     const contextArg = getContextArg(args, contextArgIndex)
-    beginAttemptIfNeeded(planState, contextArg, taskMeta)
+    beginAttemptIfNeeded(planState, contextArg, task, taskMeta)
 
     // If a per-test `beforeEach` already failed and suppressed this attempt (e.g. quarantine
     // or EFD continuation), skip the test body without recording a duplicate attempt.
@@ -756,6 +794,7 @@ function createWrappedTestFn (originalFn, planState, wrapperOptions = {}) {
         status: 'skip',
         retryIndex: attemptIdx,
         runnerRetryCount,
+        repeatIndex: planState.repeatIndex,
       }
       planState.attempts.push(skipRecord)
       planState.currentAttemptRecord = skipRecord
@@ -777,10 +816,15 @@ function createWrappedTestFn (originalFn, planState, wrapperOptions = {}) {
       error: effectiveError ? serializeError(effectiveError) : undefined,
       retryIndex: attemptIdx,
       runnerRetryCount,
+      repeatIndex: planState.repeatIndex,
+      hasOnTestFailedHook: planState.hasOnTestFailedHook,
       retryReason,
     }
     planState.attempts.push(record)
     planState.currentAttemptRecord = record
+    if (!effectiveFailed) {
+      planState.lastAttemptPassed = true
+    }
 
     const { suppress } = evaluateAttemptOutcome(planState, task, taskMeta, {
       attemptIdx,
@@ -790,6 +834,7 @@ function createWrappedTestFn (originalFn, planState, wrapperOptions = {}) {
     })
 
     if (suppress) {
+      planState.currentAttemptSuppressed = true
       if (isFails) {
         throw new Error('__dd_rstest_fails_pass__')
       }
@@ -1819,6 +1864,16 @@ function handleBeforeEachError (planState, task, taskMeta, err) {
   if (isSkipError(err) || !planState) {
     throw err
   }
+  // Under `sequence.hooks: 'parallel'`, multiple beforeEach hooks can reject during the
+  // same runner attempt. Record and evaluate each runner attempt only once so parallel
+  // setup failures do not double-increment callIndex or prematurely exhaust retry budgets.
+  if (planState.currentAttemptRecord) {
+    ensurePlanMeta(planState, taskMeta)
+    if (planState.currentAttemptSuppressed) {
+      return
+    }
+    throw err
+  }
   const finishMono = getMonotonicMs()
   const attemptStartMono = planState.currentAttemptStartMono ?? finishMono
   const startTime = planState.currentAttemptStartTime ?? Math.round(INIT_WALL_MS + attemptStartMono)
@@ -1834,6 +1889,8 @@ function handleBeforeEachError (planState, task, taskMeta, err) {
     error: serializeError(err),
     retryIndex: attemptIdx,
     runnerRetryCount,
+    repeatIndex: planState.repeatIndex,
+    hasOnTestFailedHook: planState.hasOnTestFailedHook,
     retryReason: getRetryReasonForMode(planState.plan.mode, attemptIdx),
   }
   planState.attempts.push(record)
@@ -1846,6 +1903,7 @@ function handleBeforeEachError (planState, task, taskMeta, err) {
     effectiveError: err,
   })
   if (suppress) {
+    planState.currentAttemptSuppressed = true
     planState.skipBodyForCurrentAttempt = true
     return
   }
@@ -1856,6 +1914,7 @@ function handleAfterEachError (planState, task, taskMeta, err) {
   if (isSkipError(err) || !planState) {
     throw err
   }
+  planState.lastAttemptPassed = false
   // If a prior hook or body already terminally failed & suppressed this quarantined attempt,
   // suppress subsequent teardown throws too without overwriting the original failure.
   if (planState.quarantinedTerminallyFailed) {
@@ -1872,6 +1931,9 @@ function handleAfterEachError (planState, task, taskMeta, err) {
   // preserve that recorded failure and do not double-count retry indices.
   if (planState.currentAttemptRecord && planState.currentAttemptRecord.status === 'fail') {
     ensurePlanMeta(planState, taskMeta)
+    if (planState.currentAttemptSuppressed) {
+      return
+    }
     throw err
   }
 
@@ -1892,6 +1954,8 @@ function handleAfterEachError (planState, task, taskMeta, err) {
       error: serializeError(err),
       retryIndex: attemptIdx,
       runnerRetryCount,
+      repeatIndex: planState.repeatIndex,
+      hasOnTestFailedHook: planState.hasOnTestFailedHook,
       retryReason: getRetryReasonForMode(planState.plan.mode, attemptIdx),
     }
     planState.attempts.push(record)
@@ -1906,6 +1970,7 @@ function handleAfterEachError (planState, task, taskMeta, err) {
     isFromAfterEach: true,
   })
   if (suppress) {
+    planState.currentAttemptSuppressed = true
     return
   }
   throw err
@@ -1948,7 +2013,7 @@ function wrapLifecycleHook (origHook, isBeforeEach) {
       const planState = getPlanState(taskMeta)
       const contextArg = getContextArg(args, 0)
       if (planState) {
-        beginAttemptIfNeeded(planState, contextArg, taskMeta)
+        beginAttemptIfNeeded(planState, contextArg, task, taskMeta)
         if (planState.skipBodyForCurrentAttempt) {
           return
         }
@@ -2040,7 +2105,7 @@ async function installSetup () {
         }
       }
     }
-    for (const key of ['beforeEach', 'afterEach']) {
+    for (const key of ['beforeEach', 'afterEach', 'onTestFinished']) {
       const orig = container[key]
       if (typeof orig === 'function' && !orig[WRAPPED_SYMBOL]) {
         const wrapped = wrapLifecycleHook(orig, key === 'beforeEach')

@@ -2904,5 +2904,277 @@ await watcher.close()
       const watchTests = tests.filter(t => t.meta[TEST_NAME] === 'watch test')
       assert.ok(watchTests.length >= 2, `expected >= 2 watch test events, got ${watchTests.length}:\n${testOutput}`)
     })
+
+    it('isolates Datadog preloads in Rstest thread pools', async () => {
+      receiver.setSettings({ itr_enabled: false })
+      for (const poolType of ['threads', 'vmThreads']) {
+        writeFixtureFiles(fixtureDir, {
+          'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/*.test.mjs'],
+  pool: { type: ${JSON.stringify(poolType)}, maxWorkers: 1 },
+}\n`,
+          'threads-pool.test.mjs': `import { expect, test } from '@rstest/core'
+
+test(${JSON.stringify(`${poolType} worker strips Datadog preloads and sets DD_RSTEST_WORKER`)}, () => {
+  expect(process.env.DD_RSTEST_WORKER).toBe('1')
+  expect(globalThis[Symbol.for('dd-trace')]).toBeUndefined()
+})
+`,
+        })
+
+        const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+        assert.strictEqual(exitCode, 0, `${poolType}:\n${testOutput}`)
+        const events = payloads.flatMap(({ payload }) => payload.events)
+        const { testSession, tests } = assertCompleteSession(events, testOutput)
+        assert.strictEqual(testSession.meta[TEST_STATUS], 'pass', `${poolType}:\n${testOutput}`)
+        assert.strictEqual(tests.length, 1, `${poolType}:\n${testOutput}`)
+        assert.strictEqual(tests[0].meta[TEST_STATUS], 'pass', `${poolType}:\n${testOutput}`)
+      }
+    })
+
+    it('preserves per-file execution and TIA coverage for parallel setup files under isolate: false', async () => {
+      receiver.setSettings({
+        itr_enabled: true,
+        code_coverage: true,
+        tests_skipping: false,
+      })
+      const runsLogPath = path.join(fixtureDir, 'per-file-runs.jsonl')
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/*.test.mjs'],
+  isolate: false,
+  pool: { type: 'forks', maxWorkers: 1 },
+  sequence: { setupFiles: 'parallel' },
+  setupFiles: ['rstest-fixtures/per-file-setup.mjs'],
+}\n`,
+        'per-file-setup.mjs': `import { beforeEach } from '@rstest/core'
+globalThis.__ddPerFileSetupRuns = (globalThis.__ddPerFileSetupRuns || 0) + 1
+const runNum = globalThis.__ddPerFileSetupRuns
+beforeEach(() => {
+  globalThis.__ddLastSetupRun = runNum
+})
+`,
+        'alpha.test.mjs': `import fs from 'node:fs'
+import { expect, test } from '@rstest/core'
+test('alpha sees fresh per-file setup execution', () => {
+  expect(globalThis.__ddLastSetupRun).toBe(globalThis.__ddPerFileSetupRuns)
+  const line = JSON.stringify({ file: 'alpha', runs: globalThis.__ddPerFileSetupRuns }) + '\\n'
+  fs.appendFileSync(${JSON.stringify(runsLogPath)}, line)
+})
+`,
+        'beta.test.mjs': `import fs from 'node:fs'
+import { expect, test } from '@rstest/core'
+test('beta sees fresh per-file setup execution', () => {
+  expect(globalThis.__ddLastSetupRun).toBe(globalThis.__ddPerFileSetupRuns)
+  const line = JSON.stringify({ file: 'beta', runs: globalThis.__ddPerFileSetupRuns }) + '\\n'
+  fs.appendFileSync(${JSON.stringify(runsLogPath)}, line)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest(
+        'run --config rstest-fixtures/rstest.config.mjs',
+        {},
+        ({ url }) => url.endsWith('/api/v2/citestcycle') || url.endsWith('/api/v2/citestcov')
+      )
+      assert.strictEqual(exitCode, 0, testOutput)
+      const recordedRuns = fs.readFileSync(runsLogPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line))
+      assert.strictEqual(recordedRuns.length, 2, testOutput)
+      assert.deepStrictEqual(recordedRuns.map(r => r.runs).sort((a, b) => a - b), [1, 2], testOutput)
+      const covEvents = payloads
+        .filter(({ url }) => url.endsWith('/api/v2/citestcov'))
+        .flatMap(({ payload }) => payload)
+        .flatMap(({ content }) => content.coverages || [])
+      const coveredFiles = covEvents.flatMap(c => (c.files || []).map(f => f.filename))
+      assert.ok(
+        coveredFiles.some(f => f.endsWith('rstest-fixtures/per-file-setup.mjs')),
+        `expected parallel user setup file in TIA coverage, got ${JSON.stringify(coveredFiles)}:\n${testOutput}`
+      )
+    })
+
+    it('counts parallel beforeEach failures once per attempt under dynamic ATR', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        flaky_test_retries_enabled: true,
+        early_flake_detection: {
+          enabled: false,
+          slow_test_retries: { '5s': 1, '10s': 1, '30s': 1, '5m': 1 },
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/*.test.mjs'],
+  sequence: { hooks: 'parallel' },
+}\n`,
+        'parallel-hooks-atr.test.mjs': `import { beforeEach, expect, test } from '@rstest/core'
+
+let attempt = 0
+
+beforeEach(async () => {
+  attempt++
+  if (attempt === 1) {
+    throw new Error('parallel hook A failed')
+  }
+})
+
+beforeEach(async () => {
+  if (attempt === 1) {
+    throw new Error('parallel hook B failed')
+  }
+})
+
+test('parallel beforeEach retries once under dynamic ATR budget of 1', () => {
+  expect(attempt).toBe(2)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const runs = tests.filter(
+        t => t.meta[TEST_NAME] === 'parallel beforeEach retries once under dynamic ATR budget of 1'
+      )
+      assert.strictEqual(runs.length, 2, testOutput)
+      assert.strictEqual(runs[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(runs[1].meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(runs[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atr, testOutput)
+    })
+
+    it('reconciles onTestFinished retry errors and setup failures within later native repeats', async () => {
+      receiver.setSettings({ itr_enabled: false })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/*.test.mjs'],
+}\n`,
+        'repeat-and-finished.test.mjs': `import { expect, onTestFinished, test } from '@rstest/core'
+
+let finishedCalls = 0
+test('onTestFinished fails on retry 0 then passes on retry 1', { retry: 1 }, () => {
+  finishedCalls++
+  const callNum = finishedCalls
+  onTestFinished(() => {
+    if (callNum === 1) {
+      throw new Error('onTestFinished transient failure')
+    }
+  })
+  expect(true).toBe(true)
+})
+
+let fixtureCalls = 0
+const repeatFixtureTest = test.extend({
+  item: async ({}, use) => {
+    fixtureCalls++
+    if (fixtureCalls === 2) {
+      throw new Error('second repeat fixture failure')
+    }
+    await use(fixtureCalls)
+  },
+})
+
+repeatFixtureTest(
+  'second repeat fixture fails at retry 0 then passes at retry 1',
+  { repeats: 1, retry: 1 },
+  ({ item }) => {
+    expect(item).toBeGreaterThan(0)
+  }
+)
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+
+      const onFinishedRuns = tests.filter(
+        t => t.meta[TEST_NAME] === 'onTestFinished fails on retry 0 then passes on retry 1'
+      )
+      assert.strictEqual(onFinishedRuns.length, 2, testOutput)
+      assert.strictEqual(onFinishedRuns[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(onFinishedRuns[1].meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(onFinishedRuns[1].meta[TEST_IS_RETRY], 'true', testOutput)
+
+      const repeatRuns = tests.filter(
+        t => t.meta[TEST_NAME] === 'second repeat fixture fails at retry 0 then passes at retry 1'
+      )
+      assert.strictEqual(repeatRuns.length, 3, testOutput)
+      assert.strictEqual(repeatRuns[0].meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(repeatRuns[1].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(repeatRuns[2].meta[TEST_STATUS], 'pass', testOutput)
+    })
+
+    it('suppresses quarantined onTestFinished before bail and preserves failure exit when bail aborts', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        test_management: {
+          enabled: true,
+          attempt_to_fix_retries: 0,
+        },
+      })
+      receiver.setTestManagementTests({
+        rstest: {
+          'rstest-fixtures/bail-suppressed.test.mjs': {
+            'quarantined onTestFinished': { properties: { quarantined: true } },
+          },
+          'rstest-fixtures/bail-aborted.test.mjs': {
+            'quarantined ctx onTestFinished': { properties: { quarantined: true } },
+          },
+        },
+      })
+
+      // Part 1: imported `onTestFinished` is suppressed in worker before Rstest counts it toward bail.
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/bail-suppressed.test.mjs'],
+  bail: 1,
+}\n`,
+        'bail-suppressed.test.mjs': `import { expect, onTestFinished, test } from '@rstest/core'
+
+test('quarantined onTestFinished', () => {
+  onTestFinished(() => {
+    throw new Error('quarantined onTestFinished boom')
+  })
+})
+
+test('later test still runs', () => {
+  expect(1 + 1).toBe(2)
+})
+`,
+      })
+      const run1 = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(run1.exitCode, 0, testOutput)
+      const events1 = run1.payloads.flatMap(({ payload }) => payload.events)
+      const { tests: tests1 } = assertCompleteSession(events1, testOutput)
+      const later1 = tests1.find(t => t.meta[TEST_NAME] === 'later test still runs')
+      assert.ok(later1, testOutput)
+      assert.strictEqual(later1.meta[TEST_STATUS], 'pass', testOutput)
+
+      // Part 2: `ctx.onTestFinished` reaches Rstest and triggers bail: 1 -> exit code stays non-zero.
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/bail-aborted.test.mjs'],
+  bail: 1,
+}\n`,
+        'bail-aborted.test.mjs': `import { expect, test } from '@rstest/core'
+
+test('quarantined ctx onTestFinished', (ctx) => {
+  ctx.onTestFinished(() => {
+    throw new Error('ctx onTestFinished boom')
+  })
+})
+
+test('aborted later test', () => {
+  expect(1 + 1).toBe(2)
+})
+`,
+      })
+      const run2 = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.notStrictEqual(run2.exitCode, 0, testOutput)
+    })
   })
 })

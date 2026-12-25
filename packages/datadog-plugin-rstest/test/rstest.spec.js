@@ -81,7 +81,8 @@ describe('datadog-plugin-rstest utilities', () => {
   describe('worker entrypoint and execArgv helpers', () => {
     it('matches only Rstest test worker entrypoints', () => {
       assert.strictEqual(isRstestWorkerEntry('/repo/node_modules/@rstest/core/dist/worker.js'), true)
-      const workerUrl = pathToFileURL('/repo/node_modules/@rstest/core/dist/worker.mjs').href
+      const workerUrl = pathToFileURL('/repo/node_modules/@rstest/core/dist/worker.mjs')
+      assert.strictEqual(isRstestWorkerEntry(workerUrl.href), true)
       assert.strictEqual(isRstestWorkerEntry(workerUrl), true)
       assert.strictEqual(isRstestWorkerEntry('/repo/node_modules/@rstest/core/dist/globalSetupWorker.js'), false)
       assert.strictEqual(isRstestWorkerEntry('/repo/scripts/service.js'), false)
@@ -698,7 +699,59 @@ describe('datadog-plugin-rstest utilities', () => {
           _writeFreshCoverage: true,
         })
         assert.strictEqual(harness.recorded.coverageUploads.length, 1)
-        assert.deepStrictEqual(harness.recorded.coverageUploads[0].generatedFiles, [freshFile])
+        assert.deepStrictEqual(harness.recorded.coverageUploads[0].generatedFiles, [fs.realpathSync(freshFile)])
+      } finally {
+        harness.cleanup()
+        fs.rmSync(tempRoot, { recursive: true, force: true })
+      }
+    })
+
+    it('matches fresh coverage reports through symlinked reportsDirectory ancestors', async () => {
+      const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-rstest-cov-sym-'))
+      const realWorkspace = path.join(tempRoot, 'real-ws')
+      const linkWorkspace = path.join(tempRoot, 'link-ws')
+      const realCovDir = path.join(realWorkspace, 'coverage')
+      fs.mkdirSync(realCovDir, { recursive: true })
+      fs.symlinkSync(realWorkspace, linkWorkspace, 'dir')
+      const freshFile = path.join(realCovDir, 'lcov.info')
+
+      const harness = setupMockChannels({
+        isCoverageReportUploadEnabled: true,
+        repositoryRoot: realWorkspace,
+      })
+      try {
+        const genExports = {
+          async generateCoverage (_context, _map, provider) {
+            await provider.generateReports()
+          },
+        }
+        instrumentGenerateCoverage(genExports)
+
+        const runExports = {
+          async runTests (context) {
+            await genExports.generateCoverage(
+              context,
+              { getCoverageSummary: () => ({ lines: { pct: 91 } }) },
+              {
+                async generateReports () {
+                  fs.writeFileSync(freshFile, 'TN:\nSF:src/a.js\nend_of_record\n')
+                },
+              }
+            )
+          },
+        }
+        instrumentRunTests(runExports)
+
+        await runExports.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: linkWorkspace,
+          reporters: [],
+          normalizedConfig: { coverage: { enabled: true, clean: false } },
+          projects: [{ name: 'rstest', rootPath: linkWorkspace, normalizedConfig: {} }],
+        })
+        assert.strictEqual(harness.recorded.coverageUploads.length, 1)
+        assert.deepStrictEqual(harness.recorded.coverageUploads[0].generatedFiles, [fs.realpathSync(freshFile)])
       } finally {
         harness.cleanup()
         fs.rmSync(tempRoot, { recursive: true, force: true })
@@ -785,6 +838,15 @@ describe('datadog-plugin-rstest utilities', () => {
       }
     })
 
+    const makeExitCode = () => {
+      let current = 0
+      return {
+        get current () { return current },
+        raise (code) { if (code > current) current = code },
+        reset () { current = 0 },
+      }
+    }
+
     it('resets exitCode only when every failure is quarantined and preserves unrelated runner errors', async () => {
       const harness = setupMockChannels({
         isTestManagementEnabled: true,
@@ -797,14 +859,6 @@ describe('datadog-plugin-rstest utilities', () => {
         },
       })
       try {
-        const makeExitCode = () => {
-          let current = 0
-          return {
-            get current () { return current },
-            raise (code) { if (code > current) current = code },
-            reset () { current = 0 },
-          }
-        }
         const exportsObj = {
           async runTests (context) {
             const reporter = context.reporters.at(-1)
@@ -860,6 +914,345 @@ describe('datadog-plugin-rstest utilities', () => {
         })
         assert.strictEqual(exitCode2.current, 1)
         assert.strictEqual(harness.recorded.sessions.at(-1).status, 'fail')
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('tracks coverage threshold failures independently of exitCode increases', async () => {
+      const harness = setupMockChannels({
+        isTestManagementEnabled: true,
+        testManagementTests: {
+          rstest: {
+            'q-cov.test.ts': {
+              'quarantined test': { properties: { quarantined: true } },
+            },
+          },
+        },
+      })
+      try {
+        const genExports = {
+          async generateCoverage (context, _map, provider) {
+            await provider.generateReports()
+            // Coverage threshold failure calls raise(1) when exitCode is already 1.
+            context.exitCode.raise(1)
+          },
+        }
+        instrumentGenerateCoverage(genExports)
+
+        const runExports = {
+          async runTests (context) {
+            const reporter = context.reporters.at(-1)
+            const fileResult = {
+              project: 'rstest',
+              testPath: '/repo/q-cov.test.ts',
+              status: 'failed',
+              duration: 5,
+              results: [
+                {
+                  name: 'quarantined test',
+                  testPath: '/repo/q-cov.test.ts',
+                  status: 'failed',
+                  errors: [{ message: 'onTestFinished failed' }],
+                },
+              ],
+            }
+            reporter.onTestFileResult(fileResult)
+            context.exitCode.raise(1)
+            await genExports.generateCoverage(
+              context,
+              { getCoverageSummary: () => ({ lines: { pct: 40 } }) },
+              { async generateReports () {} }
+            )
+            await reporter.onTestRunEnd({ results: [fileResult], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(runExports)
+
+        const exitCode = makeExitCode()
+        await runExports.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          exitCode,
+          normalizedConfig: { coverage: { enabled: true } },
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+        assert.strictEqual(exitCode.current, 1)
+        assert.strictEqual(harness.recorded.sessions.at(-1).status, 'fail')
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('reconciles passing attempts with retryErrors and isolates retries per native repeat', async () => {
+      const harness = setupMockChannels()
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters.at(-1)
+            const now = Date.now()
+            reporter.onTestFileResult({
+              project: 'rstest',
+              testPath: '/repo/reconcile-repeats.test.ts',
+              status: 'passed',
+              duration: 25,
+              results: [
+                {
+                  name: 'onTestFinished failed on retry 0 then passed on retry 1',
+                  testPath: '/repo/reconcile-repeats.test.ts',
+                  status: 'passed',
+                  retryCount: 1,
+                  retryErrors: [{ message: 'onTestFinished boom', retryCount: 0 }],
+                  meta: {
+                    __ddTestOptMeta: { mode: 'normal' },
+                    __ddTestOptAttempts: [
+                      { startTime: now, finishTime: now + 5, status: 'pass', retryIndex: 0, runnerRetryCount: 0 },
+                      { startTime: now + 6, finishTime: now + 10, status: 'pass', retryIndex: 1, runnerRetryCount: 1 },
+                    ],
+                  },
+                },
+                {
+                  name: 'repeat 0 passes then repeat 1 fixture fails at retry 0 and passes at retry 1',
+                  testPath: '/repo/reconcile-repeats.test.ts',
+                  status: 'passed',
+                  retryCount: 1,
+                  retryErrors: [{ message: 'repeat 1 fixture boom', retryCount: 0 }],
+                  meta: {
+                    __ddTestOptMeta: { mode: 'normal' },
+                    __ddTestOptAttempts: [
+                      {
+                        startTime: now,
+                        finishTime: now + 5,
+                        status: 'pass',
+                        retryIndex: 0,
+                        runnerRetryCount: 0,
+                        repeatIndex: 0,
+                      },
+                      {
+                        startTime: now + 10,
+                        finishTime: now + 15,
+                        status: 'pass',
+                        retryIndex: 1,
+                        runnerRetryCount: 1,
+                        repeatIndex: 1,
+                      },
+                    ],
+                  },
+                },
+                {
+                  name: 'repeat 0 passes cleanly then repeat 1 fails all retries in fixture setup',
+                  testPath: '/repo/reconcile-repeats.test.ts',
+                  status: 'failed',
+                  retryCount: 1,
+                  errors: [
+                    { message: 'repeat 1 retry 0 fixture boom', retryCount: 0 },
+                    { message: 'repeat 1 retry 1 fixture boom', retryCount: 1 },
+                  ],
+                  meta: {
+                    __ddTestOptMeta: { mode: 'normal' },
+                    __ddTestOptAttempts: [
+                      {
+                        startTime: now,
+                        finishTime: now + 5,
+                        status: 'pass',
+                        retryIndex: 0,
+                        runnerRetryCount: 0,
+                        repeatIndex: 0,
+                        hasOnTestFailedHook: true,
+                      },
+                    ],
+                  },
+                },
+              ],
+            })
+            await reporter.onTestRunEnd({ results: [], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+
+        const postHook = harness.recorded.tests.filter(
+          t => t.ctx.testName === 'onTestFinished failed on retry 0 then passed on retry 1'
+        )
+        assert.strictEqual(postHook.length, 2)
+        assert.strictEqual(postHook[0].outcome, 'fail')
+        assert.strictEqual(postHook[0].error.message, 'onTestFinished boom')
+        assert.strictEqual(postHook[1].outcome, 'pass')
+        assert.strictEqual(postHook[1].ctx.isRetry, true)
+
+        const repeated = harness.recorded.tests.filter(
+          t => t.ctx.testName === 'repeat 0 passes then repeat 1 fixture fails at retry 0 and passes at retry 1'
+        )
+        assert.strictEqual(repeated.length, 3)
+        assert.strictEqual(repeated[0].outcome, 'pass')
+        assert.strictEqual(repeated[1].outcome, 'fail')
+        assert.strictEqual(repeated[1].error.message, 'repeat 1 fixture boom')
+        assert.strictEqual(repeated[2].outcome, 'pass')
+
+        const failedLaterRepeat = harness.recorded.tests.filter(
+          t => t.ctx.testName === 'repeat 0 passes cleanly then repeat 1 fails all retries in fixture setup'
+        )
+        assert.strictEqual(failedLaterRepeat.length, 3)
+        assert.strictEqual(failedLaterRepeat[0].outcome, 'pass')
+        assert.strictEqual(failedLaterRepeat[1].outcome, 'fail')
+        assert.strictEqual(failedLaterRepeat[1].error.message, 'repeat 1 retry 0 fixture boom')
+        assert.strictEqual(failedLaterRepeat[2].outcome, 'fail')
+        assert.strictEqual(failedLaterRepeat[2].error.message, 'repeat 1 retry 1 fixture boom')
+        assert.strictEqual(failedLaterRepeat[2].finalStatus, 'fail')
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('preserves failure exit on quarantine bail and preserves host process.exitCode in embedded runs', async () => {
+      const harness = setupMockChannels({
+        isTestManagementEnabled: true,
+        testManagementTests: {
+          rstest: {
+            'q-bail.test.ts': {
+              'quarantined test': { properties: { quarantined: true } },
+            },
+          },
+        },
+      })
+      const savedExitCode = process.exitCode
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters.at(-1)
+            const fileResult = {
+              project: 'rstest',
+              testPath: '/repo/q-bail.test.ts',
+              status: 'failed',
+              duration: 5,
+              results: [
+                {
+                  name: 'quarantined test',
+                  testPath: '/repo/q-bail.test.ts',
+                  status: 'failed',
+                  errors: [{ message: 'hook threw' }],
+                },
+              ],
+            }
+            reporter.onTestFileResult(fileResult)
+            context.exitCode.raise(1)
+            await reporter.onTestRunEnd({ results: [fileResult], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(exportsObj)
+
+        // Bail triggered -> keep exitCode at 1.
+        const exitCodeBail = makeExitCode()
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          exitCode: exitCodeBail,
+          stateManager: { getCountOfFailedTests: () => 1 },
+          normalizedConfig: { bail: 1 },
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+        assert.strictEqual(exitCodeBail.current, 1)
+
+        // Embedded run with pre-set host process.exitCode = 1 -> do not clear host process.exitCode.
+        process.exitCode = 1
+        const exitCodeEmbedded = makeExitCode()
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          embedded: true,
+          rootPath: '/repo',
+          reporters: [],
+          exitCode: exitCodeEmbedded,
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+        assert.strictEqual(exitCodeEmbedded.current, 0)
+        assert.strictEqual(process.exitCode, 1)
+      } finally {
+        process.exitCode = savedExitCode
+        harness.cleanup()
+      }
+    })
+
+    it('captures startup errors even when Rstest calls reporter.onExit before runTests rejects', async () => {
+      const harness = setupMockChannels()
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters.at(-1)
+            try {
+              throw new Error('startup browser config invalid')
+            } finally {
+              await reporter.onExit()
+            }
+          },
+        }
+        instrumentRunTests(exportsObj)
+
+        await assert.rejects(
+          () => exportsObj.runTests({
+            command: 'run',
+            version: '1.0.0',
+            rootPath: '/repo',
+            reporters: [],
+            normalizedConfig: {},
+            projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+          }),
+          /startup browser config invalid/
+        )
+        assert.strictEqual(harness.recorded.sessions.length, 1)
+        assert.strictEqual(harness.recorded.sessions[0].status, 'fail')
+        assert.strictEqual(harness.recorded.sessions[0].error.message, 'startup browser config invalid')
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('preserves legacy Rstest 0.12 browser.browser name when browser.instances is absent', async () => {
+      const harness = setupMockChannels()
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters.at(-1)
+            reporter.onTestFileResult({
+              project: 'web',
+              testPath: '/repo/web.test.ts',
+              status: 'pass',
+              duration: 10,
+              results: [{ name: 'legacy firefox test', testPath: '/repo/web.test.ts', status: 'pass', duration: 10 }],
+            })
+            await reporter.onTestRunEnd({ results: [], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '0.12.6',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: {},
+          projects: [
+            {
+              name: 'web',
+              rootPath: '/repo',
+              normalizedConfig: { browser: { enabled: true, provider: 'playwright', browser: 'firefox' } },
+            },
+          ],
+        })
+        assert.strictEqual(harness.recorded.tests.length, 1)
+        assert.strictEqual(harness.recorded.tests[0].ctx.isBrowserMode, true)
+        assert.strictEqual(harness.recorded.tests[0].ctx.browserName, 'firefox')
       } finally {
         harness.cleanup()
       }
