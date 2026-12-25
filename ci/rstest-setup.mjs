@@ -47,20 +47,40 @@ function isRstestPreV1 (frameworkVersion) {
   return Number.isFinite(major) && major < 1
 }
 
+function normalizeComparablePath (input) {
+  if (typeof input !== 'string' || !input) return ''
+  let normalized = input
+  if (normalized.startsWith('file://')) {
+    try {
+      const parsed = new URL(normalized)
+      normalized = decodeURIComponent(parsed.pathname)
+      if (parsed.hostname) {
+        normalized = `//${parsed.hostname}${normalized}`
+      }
+    } catch {
+      normalized = normalized.slice('file://'.length)
+    }
+  }
+  normalized = normalized.replaceAll('\\', '/')
+  if (/^\/[A-Za-z]:\//.test(normalized)) {
+    normalized = normalized.slice(1)
+  }
+  if (/^[A-Za-z]:\//.test(normalized) || (IS_NODE_ENV && process.platform === 'win32')) {
+    normalized = normalized.toLowerCase()
+  }
+  while (normalized.endsWith('/')) {
+    normalized = normalized.slice(0, -1)
+  }
+  return normalized
+}
+
 function isCompiledOutputUrl (url) {
   if (RSTEST_TEMP_RE.test(url)) return true
   if (compiledOutputRoots.length === 0) return false
-  let normalizedUrl = normalizePath(url)
-  if (normalizedUrl.startsWith('file://')) {
-    try {
-      normalizedUrl = normalizePath(decodeURIComponent(new URL(url).pathname))
-    } catch {
-      normalizedUrl = normalizedUrl.slice('file://'.length)
-    }
-  }
+  const normalizedUrl = normalizeComparablePath(url)
   for (const root of compiledOutputRoots) {
     if (!root) continue
-    const prefix = root.endsWith('/') ? root : `${root}/`
+    const prefix = `${root}/`
     if (normalizedUrl === root || normalizedUrl.startsWith(prefix)) {
       return true
     }
@@ -427,6 +447,8 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
   let callIndex = 0
   let repeatFailIndex = 0
   let quarantinedTerminallyFailed = false
+  let efdStopped = false
+  let dynamicAtrStopped = false
   let determinedEfdRetries
   let efdAbortReason
   let determinedDynamicAtrRetries
@@ -456,7 +478,8 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
 
     // Once a quarantined normal/native-retry repeat exhausts its retry budget and is
     // suppressed to keep the process green, short-circuit any remaining scheduled repeats
-    // (along with their beforeEach/afterEach hooks via `__ddTestOptSkipCurrentAttemptHooks`).
+    // (along with their fixtures and beforeEach/afterEach hooks via
+    // `__ddTestOptStopAfterCurrentAttempt` / `__ddTestOptSkipCurrentAttemptHooks`).
     if (mode === 'normal' && quarantinedTerminallyFailed) {
       if (taskMeta) taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
       ensureMeta()
@@ -467,7 +490,11 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
     }
 
     // EFD short-circuit for extra scheduled repeats beyond duration-determined count.
-    if (mode === 'efd' && determinedEfdRetries !== undefined && attemptIdx > determinedEfdRetries) {
+    if (
+      mode === 'efd' &&
+      determinedEfdRetries !== undefined &&
+      (attemptIdx > determinedEfdRetries || efdStopped || taskMeta?.__ddTestOptStopAfterCurrentAttempt)
+    ) {
       if (taskMeta) taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
       ensureMeta()
       if (isFails) {
@@ -477,8 +504,12 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
     }
 
     // Dynamic ATR short-circuit for extra scheduled retries beyond duration-determined budget.
-    if (mode === 'atr' && isDynamicAtrEnabled && determinedDynamicAtrRetries !== undefined &&
-      attemptIdx > determinedDynamicAtrRetries) {
+    if (
+      mode === 'atr' &&
+      isDynamicAtrEnabled &&
+      determinedDynamicAtrRetries !== undefined &&
+      (attemptIdx > determinedDynamicAtrRetries || dynamicAtrStopped || taskMeta?.__ddTestOptStopAfterCurrentAttempt)
+    ) {
       if (taskMeta) taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
       ensureMeta()
       if (isQuarantined && !annotations?.mustFail) {
@@ -562,8 +593,11 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
           efdAbortReason = 'slow'
         }
       }
-      if (determinedEfdRetries !== undefined && attemptIdx >= determinedEfdRetries && taskMeta) {
-        taskMeta.__ddTestOptStopAfterCurrentAttempt = true
+      if (determinedEfdRetries !== undefined && attemptIdx >= determinedEfdRetries) {
+        efdStopped = true
+        if (taskMeta) {
+          taskMeta.__ddTestOptStopAfterCurrentAttempt = true
+        }
       }
       ensureMeta()
 
@@ -602,7 +636,7 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
     }
 
     if (mode === 'atr') {
-      if (attemptIdx === 0 && effectiveFailed && isDynamicAtrEnabled) {
+      if (determinedDynamicAtrRetries === undefined && effectiveFailed && isDynamicAtrEnabled) {
         determinedDynamicAtrRetries = getDynamicAtrRetryCount(durationMs, efdPolicy, dynamicAtrBuckets)
       }
       const budget = isDynamicAtrEnabled && determinedDynamicAtrRetries !== undefined
@@ -619,10 +653,12 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
         if (
           isDynamicAtrEnabled &&
           determinedDynamicAtrRetries !== undefined &&
-          effectiveRetryIdx >= budget &&
-          taskMeta
+          effectiveRetryIdx >= budget
         ) {
-          taskMeta.__ddTestOptStopAfterCurrentAttempt = true
+          dynamicAtrStopped = true
+          if (taskMeta) {
+            taskMeta.__ddTestOptStopAfterCurrentAttempt = true
+          }
         }
         if (effectiveRetryIdx >= budget && isQuarantined && !annotations?.mustFail) {
           if (taskMeta) taskMeta.__ddTestOptQuarantinedFailed = true
@@ -1291,6 +1327,65 @@ function wrapParameterizedMethod (origMethod, origFn, api, config, suiteStack, f
   }
 }
 
+function wrapUseFixtureFn (fn) {
+  if (typeof fn !== 'function' || fn[WRAPPED_SYMBOL]) return fn
+  const wrapped = function (...args) {
+    const taskMeta = getActiveTaskMeta(args, 0)
+    if (taskMeta?.__ddTestOptStopAfterCurrentAttempt) {
+      taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
+      const use = args[1]
+      if (typeof use === 'function') {
+        return use()
+      }
+      return
+    }
+    return fn.apply(this, args)
+  }
+  Object.defineProperty(wrapped, WRAPPED_SYMBOL, { value: true })
+  return preserveFnSignature(wrapped, fn)
+}
+
+function wrapNamedFixtureFn (fn) {
+  if (typeof fn !== 'function' || fn[WRAPPED_SYMBOL]) return fn
+  const wrapped = function (...args) {
+    const taskMeta = getActiveTaskMeta(args, 0)
+    if (taskMeta?.__ddTestOptStopAfterCurrentAttempt) {
+      taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
+      return
+    }
+    return fn.apply(this, args)
+  }
+  Object.defineProperty(wrapped, WRAPPED_SYMBOL, { value: true })
+  return preserveFnSignature(wrapped, fn)
+}
+
+function wrapExtendFixtureArgs (modArgs) {
+  if (modArgs.length === 2 && typeof modArgs[0] === 'string' && typeof modArgs[1] === 'function') {
+    return [modArgs[0], wrapNamedFixtureFn(modArgs[1])]
+  }
+  if (modArgs.length === 1 && modArgs[0] && typeof modArgs[0] === 'object' && !Array.isArray(modArgs[0])) {
+    const fixtures = modArgs[0]
+    const wrappedFixtures = {}
+    for (const key of Object.keys(fixtures)) {
+      const value = fixtures[key]
+      if (typeof value === 'function') {
+        wrappedFixtures[key] = wrapUseFixtureFn(value)
+      } else if (
+        Array.isArray(value) &&
+        typeof value[0] === 'function' &&
+        value[1]?.scope !== 'file' &&
+        value[1]?.scope !== 'worker'
+      ) {
+        wrappedFixtures[key] = [wrapUseFixtureFn(value[0]), ...value.slice(1)]
+      } else {
+        wrappedFixtures[key] = value
+      }
+    }
+    return [wrappedFixtures]
+  }
+  return modArgs
+}
+
 function wrapTestCallable (origFn, api, config, suiteStack, flags = {}, callReceiver = origFn) {
   if (typeof origFn !== 'function' || origFn[WRAPPED_SYMBOL]) return origFn
 
@@ -1362,7 +1457,13 @@ function wrapTestCallable (origFn, api, config, suiteStack, flags = {}, callRece
       if (prop === 'only' || prop === 'concurrent' || prop === 'sequential') {
         return wrapTestCallable(value, api, config, suiteStack, flags, origFn)
       }
-      if (prop === 'runIf' || prop === 'skipIf' || prop === 'extend') {
+      if (prop === 'extend') {
+        return (...modArgs) => {
+          const derived = value.apply(origFn, wrapExtendFixtureArgs(modArgs))
+          return wrapTestCallable(derived, api, config, suiteStack, flags, derived)
+        }
+      }
+      if (prop === 'runIf' || prop === 'skipIf') {
         return (...modArgs) => {
           const derived = value.apply(origFn, modArgs)
           return wrapTestCallable(derived, api, config, suiteStack, flags, derived)
@@ -1647,7 +1748,9 @@ async function installSetup () {
   if (!config || !api) return
 
   usesLegacyFormatName = isRstestPreV1(config.frameworkVersion)
-  compiledOutputRoots = Array.isArray(config.compiledOutputRoots) ? config.compiledOutputRoots : []
+  compiledOutputRoots = Array.isArray(config.compiledOutputRoots)
+    ? config.compiledOutputRoots.map(normalizeComparablePath).filter(Boolean)
+    : []
 
   if (IS_NODE_ENV && !nodeUtilFormat) {
     try {

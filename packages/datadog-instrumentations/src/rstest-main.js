@@ -401,7 +401,7 @@ function selectOnlyFailuresFromCache (entriesByProject, rootPath) {
     let covered = false
     const failedForProject = []
     for (const absPath of paths) {
-      const rel = normalizeFilePath(path.relative(rootPath, absPath))
+      const rel = path.relative(rootPath, absPath).replaceAll('\\', '/')
       const hint = parsed.files[`${projectName}\0${rel}`]
       if (hint !== undefined) {
         covered = true
@@ -551,11 +551,19 @@ function createTestOptimizationPlugin ({
           order: 'post',
           handler: (config, { environment }) => {
             try {
+              const liveProjects = Array.isArray(context.projects) && context.projects.length > 0
+                ? context.projects
+                : projects
               const envName = environment?.name || '__default__'
-              const matchedProject = projects.find(
+              const matchedProject = liveProjects.find(
+                p => p && (p.environmentName === envName || p.name === envName)
+              ) || projects.find(
                 p => p && (p.environmentName === envName || p.name === envName)
               )
-              const projectName = matchedProject?.name || (projects.length === 1 ? projects[0]?.name : '') || envName
+              const projectName = matchedProject?.name ||
+                (envName === '__default__' ? '' : envName) ||
+                (liveProjects.length === 1 ? liveProjects[0]?.name : '') ||
+                envName
               const entry = config?.entry
               if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return
 
@@ -579,13 +587,6 @@ function createTestOptimizationPlugin ({
                 }
 
                 const suitePath = getTestSuitePath(absPath, runState.repositoryRoot)
-                runState.selectedShardSuites.add(suitePath)
-                let projectEntries = runState.selectedEntriesByProject.get(projectName)
-                if (!projectEntries) {
-                  projectEntries = new Set()
-                  runState.selectedEntriesByProject.set(projectName, projectEntries)
-                }
-                projectEntries.add(absPath)
 
                 if (
                   runState.isSuitesSkippingEnabled &&
@@ -604,9 +605,18 @@ function createTestOptimizationPlugin ({
                       if (isFirstSeen) {
                         runState.skippedSuitesList.push(suitePath)
                       }
+                      continue
                     }
                   }
                 }
+
+                runState.selectedShardSuites.add(suitePath)
+                let projectEntries = runState.selectedEntriesByProject.get(projectName)
+                if (!projectEntries) {
+                  projectEntries = new Set()
+                  runState.selectedEntriesByProject.set(projectName, projectEntries)
+                }
+                projectEntries.add(absPath)
               }
 
               if (runState.isEarlyFlakeDetectionEnabled && runState.selectedShardSuites.size > 0) {
@@ -1163,7 +1173,12 @@ function createDatadogRstestReporter (context, runState, options = {}) {
       runState.reportedFiles.add(fileKey)
       runState.reportedSuitePaths.add(testSuiteAbsolutePath)
 
-      const project = projectsByName.get(fileResult.project) || context.projects?.[0]
+      const project = projectsByName.get(fileResult.project) ||
+        (Array.isArray(context.projects) ? context.projects.find(p => p?.name === fileResult.project) : undefined) ||
+        context.projects?.[0]
+      if (project && fileResult.project && !projectsByName.has(fileResult.project)) {
+        projectsByName.set(fileResult.project, project)
+      }
       const browserCtx = getBrowserContextForProject(project)
       const fileStartTime = fileStartTimes.get(fileKey)
       const fileDuration = typeof fileResult.duration === 'number' && fileResult.duration >= 0

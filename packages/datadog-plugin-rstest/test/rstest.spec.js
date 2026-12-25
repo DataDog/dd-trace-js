@@ -17,12 +17,17 @@ const {
 } = require('../../dd-trace/src/plugins/util/test')
 const {
   createSourceMapCoverageResolver,
+  getRstestCommand,
   getRstestTestName,
   globPatternToRegExp,
+  isDebugEnabled,
   isRepositorySourceFile,
   mapRstestStatus,
+  normalizeFilePath,
   normalizeRstestError,
+  realpath,
   stripDatadogBootstrapFromNodeOptions,
+  toFilesystemPath,
 } = require('../../datadog-instrumentations/src/rstest-util')
 
 describe('datadog-plugin-rstest utilities', () => {
@@ -72,6 +77,30 @@ describe('datadog-plugin-rstest utilities', () => {
       assert.strictEqual(normalizeRstestError(undefined), undefined)
       assert.strictEqual(normalizeRstestError(null), undefined)
     })
+
+    it('normalizes string, fullStack object, and primitive error values', () => {
+      const fromString = normalizeRstestError('boom')
+      assert.ok(fromString instanceof Error)
+      assert.strictEqual(fromString.message, 'boom')
+      assert.strictEqual(fromString.stack, '')
+
+      const fromFullStack = normalizeRstestError({
+        name: 'CustomError',
+        fullStack: 'CustomError: details\n    at suite.test.ts:1:1',
+      })
+      assert.strictEqual(fromFullStack.name, 'CustomError')
+      assert.strictEqual(fromFullStack.message, 'Test failed')
+      assert.match(fromFullStack.stack, /suite\.test\.ts:1:1/)
+
+      const fromStackOnly = normalizeRstestError({ stack: 'first line\nsecond line' })
+      assert.strictEqual(fromStackOnly.message, 'first line')
+
+      const fromMessageOnly = normalizeRstestError({ message: 'plain failure' })
+      assert.strictEqual(fromMessageOnly.stack, 'Error: plain failure')
+
+      const fromNumber = normalizeRstestError(42)
+      assert.strictEqual(fromNumber.message, '42')
+    })
   })
 
   describe('stripDatadogBootstrapFromNodeOptions', () => {
@@ -92,6 +121,40 @@ describe('datadog-plugin-rstest utilities', () => {
     it('leaves NODE_OPTIONS unchanged when no dd-trace bootstrap is present', () => {
       const input = '--max-old-space-size=2048 --enable-source-maps'
       assert.strictEqual(stripDatadogBootstrapFromNodeOptions(input), input)
+      assert.strictEqual(stripDatadogBootstrapFromNodeOptions('   '), '   ')
+      assert.strictEqual(stripDatadogBootstrapFromNodeOptions(undefined), undefined)
+    })
+
+    it('strips absolute and file URL dd-trace bootstraps while preserving quoted non-dd flags', () => {
+      const repoRoot = path.resolve(__dirname, '..', '..', '..')
+      const registerPath = path.join(repoRoot, 'register.js')
+      const registerUrl = pathToFileURL(registerPath).href
+      const input = [
+        `--require "${registerPath}"`,
+        `--import=${registerUrl}`,
+        '-r /other/preload.js',
+        '--title="my \\"app\\" test"',
+      ].join(' ')
+      const result = stripDatadogBootstrapFromNodeOptions(input)
+      assert.strictEqual(result, '-r /other/preload.js "--title=my \\"app\\" test"')
+    })
+  })
+
+  describe('path and environment helpers', () => {
+    it('converts file URLs and handles invalid inputs in toFilesystemPath', () => {
+      const absPath = path.resolve(__dirname, 'rstest.spec.js')
+      assert.strictEqual(toFilesystemPath(pathToFileURL(absPath).href), absPath)
+      assert.strictEqual(toFilesystemPath(absPath), absPath)
+      assert.strictEqual(toFilesystemPath('file://not-a-valid-host/path'), '')
+      assert.strictEqual(toFilesystemPath(''), '')
+    })
+
+    it('falls back to original path when realpath fails and normalizes separators', () => {
+      const missing = '/nonexistent-path-for-rstest-util-test/file.js'
+      assert.strictEqual(realpath(missing), missing)
+      assert.strictEqual(normalizeFilePath('a/b/../c.js'), 'a/c.js')
+      assert.strictEqual(typeof getRstestCommand(), 'string')
+      assert.strictEqual(typeof isDebugEnabled(), 'boolean')
     })
   })
 
@@ -122,6 +185,39 @@ describe('datadog-plugin-rstest utilities', () => {
         resolver.getStaticEntryFiles('/repo/test/math.test.ts').sort(),
         [path.resolve(repoRoot, 'src/math.ts'), path.resolve(repoRoot, 'src/other.ts')].sort()
       )
+    })
+
+    it('handles inline source maps, webpack/file URLs, direct repo files, and malformed maps', () => {
+      const repoRoot = '/repo'
+      const distPath = '/repo/.rstest-temp/inline.test.mjs'
+      const resolver = createSourceMapCoverageResolver(repoRoot)
+      const rawMap = JSON.stringify({
+        version: 3,
+        sources: ['webpack:///../src/inline.ts?query=1', pathToFileURL('/repo/src/direct.ts').href],
+        names: [],
+        mappings: 'AAAA;ACAA',
+      })
+      const encodedMap = Buffer.from(rawMap).toString('base64')
+      const inlineCode = `const x = 1;\nconst y = 2;\n//# sourceMappingURL=data:application/json;base64,${encodedMap}\n`
+      resolver.registerAsset(distPath, inlineCode, null)
+      resolver.registerAsset('/repo/.rstest-temp/broken.mjs', 'const z = 3;', '{invalid-json')
+
+      const resolved = resolver.resolveCoverageEntries([
+        { url: pathToFileURL(distPath).href, offsets: [0, 14, -1] },
+        { url: pathToFileURL('/repo/.rstest-temp/broken.mjs').href, offsets: [0] },
+        { url: pathToFileURL('/repo/src/unbundled.ts').href, offsets: [0] },
+        { url: 'file://invalid-url', offsets: [0] },
+      ])
+      assert.deepStrictEqual(
+        resolved.sort(),
+        [
+          path.resolve(repoRoot, 'src/direct.ts'),
+          path.resolve(repoRoot, 'src/inline.ts'),
+          path.resolve(repoRoot, 'src/unbundled.ts'),
+        ].sort()
+      )
+      assert.deepStrictEqual(resolver.resolveCoverageEntries([]), [])
+      assert.deepStrictEqual(resolver.getStaticEntryFiles(''), [])
     })
 
     it('excludes node_modules, .rstest-temp, .rstest-virtual, and explicitly excluded paths', () => {
@@ -156,6 +252,18 @@ describe('datadog-plugin-rstest utilities', () => {
       const escapedBracket = globPatternToRegExp(String.raw`routes/\[id\].test.ts`)
       assert.strictEqual(escapedBracket.test('routes/[id].test.ts'), true)
       assert.strictEqual(escapedBracket.test('routes/i.test.ts'), false)
+    })
+
+    it('supports extglobs, negated classes, wildcards, and unclosed brackets/braces', () => {
+      const extglob = globPatternToRegExp('./src/+([!0-9])*(@(test|spec)).?')
+      assert.strictEqual(extglob.test('src/abtest.t'), true)
+      assert.strictEqual(extglob.test('src/1test.t'), false)
+
+      const trailingGlobstar = globPatternToRegExp('packages/**')
+      assert.strictEqual(trailingGlobstar.test('packages/a/b/c.ts'), true)
+
+      const unclosed = globPatternToRegExp('dir/[a/{b.test.ts')
+      assert.strictEqual(unclosed.test('dir/[a/{b.test.ts'), true)
     })
   })
 

@@ -2157,5 +2157,254 @@ test('slow new test cancels surplus EFD repeat hooks', async () => {
       assert.strictEqual(runs[0].meta[TEST_STATUS], 'pass', testOutput)
       assert.strictEqual(runs[0].meta[TEST_EARLY_FLAKE_ABORT_REASON], 'slow', testOutput)
     })
+
+    it('stops surplus dynamic ATR bodies when beforeEach consumes the initial attempt', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        flaky_test_retries_enabled: true,
+        early_flake_detection: {
+          enabled: false,
+          // Fast tests (<5s) get 1 dynamic ATR retry; schedulingRetryCount=3 schedules 3 runner retries.
+          slow_test_retries: { '5s': 1, '10s': 3, '30s': 1, '5m': 1 },
+          faulty_session_threshold: 100,
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/dynamic-atr-before-each.test.mjs'],
+}\n`,
+        'dynamic-atr-before-each.test.mjs': `import { beforeEach, expect, test } from '@rstest/core'
+
+let hookCalls = 0
+let bodyCalls = 0
+
+beforeEach(() => {
+  hookCalls++
+  if (hookCalls === 1) {
+    throw new Error('initial beforeEach failure')
+  }
+})
+
+test('dynamic ATR stops surplus body after beforeEach failure consumes attempt 0', () => {
+  bodyCalls++
+  if (bodyCalls === 1) {
+    // Runs at runner retryCount=1 (attemptIdx=0), exhausting the 1-retry dynamic budget.
+    throw new Error('first body failure at budget')
+  }
+  // Must never run; if it ran, it would convert the exhausted failure into a pass.
+  expect(true).toBe(true)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest(
+        'run --config rstest-fixtures/rstest.config.mjs',
+        {
+          DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+          DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,3,1,1,1',
+          DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '3',
+        }
+      )
+      assert.notStrictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const runs = tests.filter(
+        t => t.meta[TEST_NAME] === 'dynamic ATR stops surplus body after beforeEach failure consumes attempt 0'
+      )
+      assert.strictEqual(runs.length, 1, testOutput)
+      assert.strictEqual(runs[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(runs[0].meta[TEST_FINAL_STATUS], 'fail', testOutput)
+    })
+
+    it('skips test-scoped fixture setup on surplus quarantined repeats', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        test_management: {
+          enabled: true,
+          attempt_to_fix_retries: 0,
+        },
+      })
+      receiver.setTestManagementTests({
+        rstest: {
+          'rstest-fixtures/quarantine-fixture-repeats.test.mjs': {
+            'quarantined repeat skips use-fixture setup': {
+              properties: { quarantined: true },
+            },
+            'quarantined repeat skips named-fixture setup': {
+              properties: { quarantined: true },
+            },
+          },
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/quarantine-fixture-repeats.test.mjs'],
+}\n`,
+        'quarantine-fixture-repeats.test.mjs': `import { test } from '@rstest/core'
+
+let useFixtureInits = 0
+const useFixtureTest = test.extend({
+  oneShot: async ({}, use) => {
+    useFixtureInits++
+    if (useFixtureInits > 1) {
+      throw new Error('use fixture initialized more than once')
+    }
+    await use('ready')
+  },
+})
+
+useFixtureTest('quarantined repeat skips use-fixture setup', { repeats: 2 }, ({ oneShot }) => {
+  throw new Error(\`quarantined failure with \${oneShot}\`)
+})
+
+let namedFixtureInits = 0
+const namedFixtureTest = test.extend('namedOneShot', async () => {
+  namedFixtureInits++
+  if (namedFixtureInits > 1) {
+    throw new Error('named fixture initialized more than once')
+  }
+  return 'named-ready'
+})
+
+namedFixtureTest('quarantined repeat skips named-fixture setup', { repeats: 2 }, ({ namedOneShot }) => {
+  throw new Error(\`quarantined failure with \${namedOneShot}\`)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      for (const name of [
+        'quarantined repeat skips use-fixture setup',
+        'quarantined repeat skips named-fixture setup',
+      ]) {
+        const runs = tests.filter(t => t.meta[TEST_NAME] === name)
+        assert.strictEqual(runs.length, 1, testOutput)
+        assert.strictEqual(runs[0].meta[TEST_STATUS], 'fail', testOutput)
+        assert.strictEqual(runs[0].meta[TEST_FINAL_STATUS], 'skip', testOutput)
+      }
+    })
+
+    it('excludes TIA-skipped suites from the EFD faulty-session threshold', async () => {
+      receiver.setSettings({
+        itr_enabled: true,
+        code_coverage: false,
+        tests_skipping: true,
+        require_git: false,
+        known_tests_enabled: true,
+        early_flake_detection: {
+          enabled: true,
+          slow_test_retries: { '5s': 2, '10s': 1, '30s': 0, '5m': 0 },
+          // 2 new suites out of 200 total = 1% (not faulty when all 200 are counted),
+          // but after TIA skips the 198 known suites: 2/2 = 100% (>1%) and 2 > 1 -> faulty.
+          faulty_session_threshold: 1,
+        },
+      })
+      const knownSuites = {}
+      const suitesToSkip = []
+      const files = {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/tia-efd-*.test.mjs'],
+}\n`,
+        'tia-efd-new-1.test.mjs': `import { expect, test } from '@rstest/core'
+test('new suite 1 under faulty EFD', () => { expect(1).toBe(1) })
+`,
+        'tia-efd-new-2.test.mjs': `import { expect, test } from '@rstest/core'
+test('new suite 2 under faulty EFD', () => { expect(2).toBe(2) })
+`,
+      }
+      for (let i = 1; i <= 198; i++) {
+        const fileName = `tia-efd-known-${i}.test.mjs`
+        const suiteRelPath = `rstest-fixtures/${fileName}`
+        knownSuites[suiteRelPath] = [`known suite ${i}`]
+        suitesToSkip.push({
+          type: 'suite',
+          attributes: { suite: suiteRelPath },
+        })
+        files[fileName] = `import { expect, test } from '@rstest/core'
+test('known suite ${i}', () => { expect(${i}).toBe(${i}) })
+`
+      }
+      receiver.setItrCorrelationId('corr-tia-efd')
+      receiver.setKnownTests({ rstest: knownSuites })
+      receiver.setSuitesToSkip(suitesToSkip)
+      writeFixtureFiles(fixtureDir, files)
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { testSession, tests } = assertCompleteSession(events, testOutput)
+      assert.strictEqual(testSession.meta[TEST_EARLY_FLAKE_ABORT_REASON], 'faulty', testOutput)
+      const newRuns = tests.filter(t => t.meta[TEST_NAME] === 'new suite 1 under faulty EFD')
+      assert.strictEqual(newRuns.length, 1, testOutput)
+    })
+
+    it('preserves filename case in --onlyFailures cache lookups for EFD admission', async () => {
+      const cacheDir = path.join(cwd, 'node_modules', '.cache', '.rstest-results')
+      fs.rmSync(cacheDir, { recursive: true, force: true })
+
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/*.test.mjs'],
+}\n`,
+        'Login.test.mjs': `import { expect, test } from '@rstest/core'
+test('known login test', () => {
+  expect(process.env.LOGIN_SHOULD_PASS).toBe('1')
+})
+test('new test in Login', () => {
+  expect(1).toBe(1)
+})
+`,
+        'NewSuite1.test.mjs': `import { expect, test } from '@rstest/core'
+test('new suite 1', () => { expect(1).toBe(1) })
+`,
+        'NewSuite2.test.mjs': `import { expect, test } from '@rstest/core'
+test('new suite 2', () => { expect(2).toBe(2) })
+`,
+        'NewSuite3.test.mjs': `import { expect, test } from '@rstest/core'
+test('new suite 3', () => { expect(3).toBe(3) })
+`,
+      })
+
+      receiver.setSettings({ itr_enabled: false })
+      const firstRun = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.notStrictEqual(firstRun.exitCode, 0, testOutput)
+
+      receiver.setSettings({
+        itr_enabled: false,
+        known_tests_enabled: true,
+        early_flake_detection: {
+          enabled: true,
+          slow_test_retries: { '5s': 2, '10s': 1, '30s': 0, '5m': 0 },
+          // 3 new suites out of 4 total = 75% (>2%) and 3 > 2 -> faulty if cache lookup misses Login.test.mjs,
+          // 0 new suites out of 1 selected -> not faulty when --onlyFailures matches Login.test.mjs.
+          faulty_session_threshold: 2,
+        },
+      })
+      receiver.setKnownTests({
+        rstest: {
+          'rstest-fixtures/Login.test.mjs': ['known login test'],
+        },
+      })
+
+      const secondRun = await runRstest(
+        'run --onlyFailures --config rstest-fixtures/rstest.config.mjs',
+        { LOGIN_SHOULD_PASS: '1' }
+      )
+      assert.strictEqual(secondRun.exitCode, 0, testOutput)
+
+      const events = secondRun.payloads.flatMap(({ payload }) => payload.events)
+      const { testSession, tests } = assertCompleteSession(events, testOutput)
+      assert.strictEqual(testSession.meta[TEST_EARLY_FLAKE_ABORT_REASON], undefined, testOutput)
+      const newRuns = tests.filter(t => t.meta[TEST_NAME] === 'new test in Login')
+      assert.strictEqual(newRuns.length, 3, testOutput)
+      assert.strictEqual(newRuns[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.efd, testOutput)
+      fs.rmSync(cacheDir, { recursive: true, force: true })
+    })
   })
 })
