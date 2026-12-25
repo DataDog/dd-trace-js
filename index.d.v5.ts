@@ -371,6 +371,7 @@ interface Plugins {
   "restify": tracer.plugins.restify;
   "rhea": tracer.plugins.rhea;
   "router": tracer.plugins.router;
+  "rstest": tracer.plugins.rstest;
   "selenium": tracer.plugins.selenium;
   "sharedb": tracer.plugins.sharedb;
   "supabase": tracer.plugins.supabase;
@@ -3679,6 +3680,12 @@ declare namespace tracer {
        */
       middleware?: boolean;
     }
+
+    /**
+     * This plugin automatically instruments the
+     * [@rstest/core](https://github.com/web-infra-dev/rstest) module.
+     */
+    interface rstest extends Integration {}
 
     /**
     * This plugin automatically instruments the

@@ -54,6 +54,7 @@ module.exports = {
   '@prisma/client': { esmFirst: true, fn: () => require('../prisma') },
   './runtime/library.js': () => require('../prisma'),
   '@redis/client': () => require('../redis'),
+  '@rstest/core': { esmFirst: true, fn: () => require('../rstest') },
   '@smithy/core': () => require('../aws-sdk'),
   '@smithy/smithy-client': () => require('../aws-sdk'),
   '@vitest/runner': { esmFirst: true, fn: () => require('../vitest') },

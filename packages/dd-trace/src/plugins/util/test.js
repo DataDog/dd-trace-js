@@ -273,6 +273,7 @@ const NOT_SUPPORTED_GRANULARITY_IMPACTED_TESTS_FRAMEWORKS = new Set([
   'mocha',
   'playwright',
   'vitest',
+  'rstest',
   'cypress',
   'webdriverio',
 ])
@@ -2820,6 +2821,7 @@ function isAttemptToFixSupported (testFramework, frameworkVersion) {
 }
 
 function isFailedTestReplaySupported (testFramework, frameworkVersion) {
+  if (testFramework === 'rstest') return false
   return testFramework === 'playwright'
     ? satisfies(frameworkVersion, MINIMUM_FRAMEWORK_VERSION_FOR_FAILED_TEST_REPLAY[testFramework])
     : true

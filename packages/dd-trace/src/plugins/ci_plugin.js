@@ -131,6 +131,7 @@ const DI_SNAPSHOT_DEPENDENCY_FOLDERS = [
 
 const FRAMEWORK_TO_TRIMMED_COMMAND = {
   vitest: 'vitest run',
+  rstest: 'rstest run',
   mocha: 'mocha',
   cucumber: 'cucumber-js',
   playwright: 'playwright test',
@@ -308,7 +309,7 @@ module.exports = class CiPlugin extends Plugin {
         {
           ...this.testConfiguration,
           isCoverageReportUploadEnabled: this.libraryConfig?.isCoverageReportUploadEnabled,
-          isLineCoverageSupported: this.constructor.id !== 'vitest',
+          isLineCoverageSupported: this.constructor.id !== 'vitest' && this.constructor.id !== 'rstest',
         },
         (err, skippableSuites, itrCorrelationId, skippableSuitesCoverage) => {
           if (err) {

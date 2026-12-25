@@ -64,6 +64,7 @@ const PRODUCTS = [
     'cucumber',
     'cypress',
     'playwright',
+    'rstest',
     'vitest',
     'selenium',
   ], ['test-optimization']],

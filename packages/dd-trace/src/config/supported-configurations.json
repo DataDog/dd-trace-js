@@ -2035,6 +2035,13 @@
         "default": "5.0"
       }
     ],
+    "DD_RSTEST_WORKER": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
     "DD_RUNTIME_METRICS_ENABLED": [
       {
         "implementation": "A",
@@ -4265,6 +4272,13 @@
       }
     ],
     "DD_TRACE_ROUTER_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true"
+      }
+    ],
+    "DD_TRACE_RSTEST_ENABLED": [
       {
         "implementation": "A",
         "type": "boolean",
