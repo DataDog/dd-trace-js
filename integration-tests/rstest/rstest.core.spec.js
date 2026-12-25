@@ -3657,5 +3657,211 @@ if (!closeRejected) {
         `Expected global teardown error on session span, got meta: ${JSON.stringify(testSession.meta)}`
       )
     })
+
+    it('preserves afterEach and teardown fixtures after a quarantined fixture setup fails', async () => {
+      const suiteRelPath = 'rstest-fixtures/quarantined-fixture-teardown.test.mjs'
+      receiver.setSettings({
+        itr_enabled: false,
+        test_management: { enabled: true },
+      })
+      receiver.setTestManagementTests({
+        rstest: {
+          suites: {
+            [suiteRelPath]: {
+              tests: {
+                'quarantined fixture setup failure still runs afterEach teardown': {
+                  properties: { quarantined: true },
+                },
+              },
+            },
+          },
+        },
+      })
+      const teardownMarkerPath = path.join(fixtureDir, 'quarantined-teardown.log')
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/*.test.mjs'],
+}\n`,
+        'quarantined-fixture-teardown.test.mjs': `import fs from 'node:fs'
+import { afterEach, test } from '@rstest/core'
+
+const fxTest = test.extend({
+  badSetup: async ({}, use) => {
+    throw new Error('quarantined fixture setup boom')
+  },
+  teardownHelper: async ({}, use) => {
+    fs.appendFileSync(${JSON.stringify(teardownMarkerPath)}, 'fixture-setup\\n')
+    await use('cleanup-token')
+    fs.appendFileSync(${JSON.stringify(teardownMarkerPath)}, 'fixture-cleanup\\n')
+  },
+})
+
+afterEach(({ teardownHelper }) => {
+  fs.appendFileSync(${JSON.stringify(teardownMarkerPath)}, 'afterEach:' + teardownHelper + '\\n')
+})
+
+fxTest('quarantined fixture setup failure still runs afterEach teardown', ({ badSetup }) => {
+  void badSetup
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const qRuns = tests.filter(
+        t => t.meta[TEST_NAME] === 'quarantined fixture setup failure still runs afterEach teardown'
+      )
+      assert.strictEqual(qRuns.length, 1, testOutput)
+      assert.strictEqual(qRuns[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(qRuns[0].meta[TEST_FINAL_STATUS], 'skip', testOutput)
+
+      const teardownLines = fs.readFileSync(teardownMarkerPath, 'utf8').trim().split('\n')
+      assert.deepStrictEqual(
+        teardownLines,
+        ['fixture-setup', 'afterEach:cleanup-token', 'fixture-cleanup'],
+        `Expected afterEach and its fixture to run on the failed attempt, got ${JSON.stringify(teardownLines)}`
+      )
+    })
+
+    it('keeps late timed-out fixture cleanup rejections bound to their original attempt on native retry', async () => {
+      receiver.setSettings({ itr_enabled: false })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/*.test.mjs'],
+  testTimeout: 1000,
+  hookTimeout: 80,
+}\n`,
+        'late-fixture-cleanup.test.mjs': `import { afterEach, expect, test } from '@rstest/core'
+
+let calls = 0
+let releaseAttempt1Cleanup
+const attempt2BodyPassed = new Promise((resolve) => {
+  releaseAttempt1Cleanup = resolve
+})
+
+const slowCleanupTest = test.extend({
+  resource: async ({}, use) => {
+    const attempt = ++calls
+    await use('res-' + attempt)
+    if (attempt === 1) {
+      await attempt2BodyPassed
+      throw new Error('late attempt-1 cleanup boom')
+    }
+    if (attempt === 2) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+  },
+})
+
+afterEach(() => {
+  if (calls === 2) {
+    releaseAttempt1Cleanup()
+  }
+})
+
+slowCleanupTest(
+  'late cleanup rejection does not flip passing retry to fail',
+  { retry: 1 },
+  ({ resource }) => {
+    expect(resource).toMatch(/^res-/)
+  }
+)
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const runs = tests.filter(
+        t => t.meta[TEST_NAME] === 'late cleanup rejection does not flip passing retry to fail'
+      )
+      assert.strictEqual(runs.length, 2, `Expected 2 attempt spans, got ${runs.length}:\n${testOutput}`)
+      assert.strictEqual(runs[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(runs[1].meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(runs[1].meta[TEST_FINAL_STATUS], 'pass', testOutput)
+    })
+
+    it('keeps earlier and later duplicate fixture errors bound across three recovering repeats', async () => {
+      receiver.setSettings({ itr_enabled: false })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/*.test.mjs'],
+}\n`,
+        'three-repeats-dups.test.mjs': `import { expect, test } from '@rstest/core'
+
+let earlySetupCalls = 0
+let earlyCleanupCalls = 0
+const earlyDupTest = test.extend({
+  res: async ({}, use) => {
+    const call = ++earlyCleanupCalls
+    await use('ok')
+    if (call === 1) {
+      throw new Error('A-cleanup')
+    }
+  },
+  dep: async ({ res }, use) => {
+    const call = ++earlySetupCalls
+    if (call === 1) throw new Error('A-primary')
+    if (call === 3) throw new Error('B')
+    if (call === 5) throw new Error('C')
+    await use(res)
+  },
+})
+
+earlyDupTest('three repeats with extra cleanup error on first repeat', { repeats: 2, retry: 1 }, ({ dep }) => {
+  expect(dep).toBe('ok')
+})
+
+let lateSetupCalls = 0
+let lateCleanupCalls = 0
+const lateDupTest = test.extend({
+  res: async ({}, use) => {
+    const call = ++lateCleanupCalls
+    await use('ok')
+    if (call === 5) {
+      throw new Error('C-cleanup')
+    }
+  },
+  dep: async ({ res }, use) => {
+    const call = ++lateSetupCalls
+    if (call === 1) throw new Error('A')
+    if (call === 3) throw new Error('B')
+    if (call === 5) throw new Error('C-primary')
+    await use(res)
+  },
+})
+
+lateDupTest('three repeats with extra cleanup error on final repeat', { repeats: 2, retry: 1 }, ({ dep }) => {
+  expect(dep).toBe('ok')
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+
+      const earlyRuns = tests.filter(
+        t => t.meta[TEST_NAME] === 'three repeats with extra cleanup error on first repeat'
+      )
+      assert.strictEqual(earlyRuns.length, 6, testOutput)
+      assert.deepStrictEqual(
+        earlyRuns.filter(t => t.meta[TEST_STATUS] === 'fail').map(t => t.meta['error.message']),
+        ['A-primary', 'B', 'C']
+      )
+
+      const lateRuns = tests.filter(
+        t => t.meta[TEST_NAME] === 'three repeats with extra cleanup error on final repeat'
+      )
+      assert.strictEqual(lateRuns.length, 6, testOutput)
+      assert.deepStrictEqual(
+        lateRuns.filter(t => t.meta[TEST_STATUS] === 'fail').map(t => t.meta['error.message']),
+        ['A', 'B', 'C-primary']
+      )
+    })
   })
 })

@@ -1334,7 +1334,58 @@ describe('datadog-plugin-rstest utilities', () => {
               duration: 20,
               results: [
                 {
-                  name: 'three repeats recovering from retry 0 with 2 errors on final repeat',
+                  name: 'anchored first repeat with errorCount 2 keeps earlier duplicate out of later repeats',
+                  testPath: '/repo/repeat-dups.test.ts',
+                  status: 'passed',
+                  retryCount: 3,
+                  retryErrors: [
+                    { message: 'A-primary', retryCount: 0 },
+                    { message: 'A-cleanup', retryCount: 0 },
+                    { message: 'B', retryCount: 0 },
+                    { message: 'C', retryCount: 0 },
+                  ],
+                  meta: {
+                    __ddTestOptMeta: { mode: 'normal' },
+                    __ddTestOptAttempts: [
+                      {
+                        startTime: 8,
+                        finishTime: 9,
+                        status: 'fail',
+                        error: { name: 'Error', message: 'A-primary' },
+                        errorCount: 2,
+                        retryIndex: 0,
+                        runnerRetryCount: 0,
+                        repeatIndex: 0,
+                      },
+                      {
+                        startTime: 10,
+                        finishTime: 11,
+                        status: 'pass',
+                        retryIndex: 1,
+                        runnerRetryCount: 1,
+                        repeatIndex: 0,
+                      },
+                      {
+                        startTime: 20,
+                        finishTime: 21,
+                        status: 'pass',
+                        retryIndex: 2,
+                        runnerRetryCount: 1,
+                        repeatIndex: 1,
+                      },
+                      {
+                        startTime: 30,
+                        finishTime: 31,
+                        status: 'pass',
+                        retryIndex: 3,
+                        runnerRetryCount: 1,
+                        repeatIndex: 2,
+                      },
+                    ],
+                  },
+                },
+                {
+                  name: 'anchored earlier repeats keep final repeat primary error when final repeat has two errors',
                   testPath: '/repo/repeat-dups.test.ts',
                   status: 'passed',
                   retryCount: 3,
@@ -1343,6 +1394,67 @@ describe('datadog-plugin-rstest utilities', () => {
                     { message: 'repeat-1 setup boom', retryCount: 0 },
                     { message: 'repeat-2 primary boom', retryCount: 0 },
                     { message: 'repeat-2 teardown boom', retryCount: 0 },
+                  ],
+                  meta: {
+                    __ddTestOptMeta: { mode: 'normal' },
+                    __ddTestOptAttempts: [
+                      {
+                        startTime: 8,
+                        finishTime: 9,
+                        status: 'fail',
+                        error: { name: 'Error', message: 'repeat-0 setup boom' },
+                        errorCount: 1,
+                        retryIndex: 0,
+                        runnerRetryCount: 0,
+                        repeatIndex: 0,
+                      },
+                      {
+                        startTime: 10,
+                        finishTime: 11,
+                        status: 'pass',
+                        retryIndex: 1,
+                        runnerRetryCount: 1,
+                        repeatIndex: 0,
+                      },
+                      {
+                        startTime: 18,
+                        finishTime: 19,
+                        status: 'fail',
+                        error: { name: 'Error', message: 'repeat-1 setup boom' },
+                        errorCount: 1,
+                        retryIndex: 2,
+                        runnerRetryCount: 0,
+                        repeatIndex: 1,
+                      },
+                      {
+                        startTime: 20,
+                        finishTime: 21,
+                        status: 'pass',
+                        retryIndex: 3,
+                        runnerRetryCount: 1,
+                        repeatIndex: 1,
+                      },
+                      {
+                        startTime: 30,
+                        finishTime: 31,
+                        status: 'pass',
+                        retryIndex: 4,
+                        runnerRetryCount: 1,
+                        repeatIndex: 2,
+                      },
+                    ],
+                  },
+                },
+                {
+                  name: 'unanchored ambiguous flat retryErrors avoids shifting earlier cleanup onto later repeats',
+                  testPath: '/repo/repeat-dups.test.ts',
+                  status: 'passed',
+                  retryCount: 3,
+                  retryErrors: [
+                    { message: 'A-primary', retryCount: 0 },
+                    { message: 'A-cleanup', retryCount: 0 },
+                    { message: 'B', retryCount: 0 },
+                    { message: 'C', retryCount: 0 },
                   ],
                   meta: {
                     __ddTestOptMeta: { mode: 'normal' },
@@ -1389,15 +1501,32 @@ describe('datadog-plugin-rstest utilities', () => {
           projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
         })
 
-        const failedMessages = harness.recorded.tests
-          .filter(t => t.outcome === 'fail')
-          .map(t => t.error.message)
-        assert.deepStrictEqual(failedMessages, [
-          'repeat-0 setup boom',
-          'repeat-1 setup boom',
-          'repeat-2 primary boom',
-        ])
-        assert.strictEqual(harness.recorded.tests.length, 6)
+        const firstDup = harness.recorded.tests.filter(
+          t => t.ctx.testName === 'anchored first repeat with errorCount 2 keeps earlier duplicate out of later repeats'
+        )
+        assert.strictEqual(firstDup.length, 6)
+        assert.deepStrictEqual(
+          firstDup.filter(t => t.outcome === 'fail').map(t => t.error.message),
+          ['A-primary', 'B', 'C']
+        )
+
+        const lastDup = harness.recorded.tests.filter(
+          t => t.ctx.testName ===
+            'anchored earlier repeats keep final repeat primary error when final repeat has two errors'
+        )
+        assert.strictEqual(lastDup.length, 6)
+        assert.deepStrictEqual(
+          lastDup.filter(t => t.outcome === 'fail').map(t => t.error.message),
+          ['repeat-0 setup boom', 'repeat-1 setup boom', 'repeat-2 primary boom']
+        )
+
+        const ambiguous = harness.recorded.tests.filter(
+          t => t.ctx.testName ===
+            'unanchored ambiguous flat retryErrors avoids shifting earlier cleanup onto later repeats'
+        )
+        assert.strictEqual(ambiguous.length, 6)
+        const ambiguousFailMsgs = ambiguous.filter(t => t.outcome === 'fail').map(t => t.error?.message)
+        assert.deepStrictEqual(ambiguousFailMsgs, ['A-primary', undefined, undefined])
       } finally {
         harness.cleanup()
       }

@@ -1218,8 +1218,8 @@ function runnerErrorsMatch (recordedErr, runnerErr) {
   return !recName || !runName || recName === runName
 }
 
-function applyMatchedRetryError (group, retryIdx, matchedErr, mode, firstRecordedStart) {
-  if (!matchedErr) return false
+function applyMatchedRetryError (group, retryIdx, matchedErr, mode, firstRecordedStart, synthesizeWhenMissing = false) {
+  if (!matchedErr && !synthesizeWhenMissing) return false
   const existing = group.byRetry.get(retryIdx)
   if (!existing) {
     const synthesized = {
@@ -1237,7 +1237,9 @@ function applyMatchedRetryError (group, retryIdx, matchedErr, mode, firstRecorde
   }
   if (existing.status !== 'fail') {
     existing.status = 'fail'
-    existing.error = matchedErr
+    if (matchedErr) {
+      existing.error = matchedErr
+    }
     return true
   }
   return false
@@ -1426,8 +1428,10 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
       const mCount = zeros.length
 
       // Anchor any repeat whose worker-recorded retry-0 failure matches an error in `zeros`,
-      // leaving at least one error slot for every remaining repeat in the slice.
+      // using recorded `errorCount` when available so extra cleanup errors emitted by that
+      // repeat do not shift into subsequent repeats.
       const anchors = new Array(kCount).fill(-1)
+      const anchorConsumed = new Array(kCount).fill(1)
       let minPos = 0
       for (let j = 0; j < kCount; j++) {
         const maxPos = mCount - (kCount - j)
@@ -1442,7 +1446,12 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
           }
           if (found !== -1) {
             anchors[j] = found
-            minPos = found + 1
+            const recordedSpan = Number.isInteger(existing.errorCount) && existing.errorCount > 0
+              ? existing.errorCount
+              : 1
+            const remainingRepeats = kCount - 1 - j
+            anchorConsumed[j] = Math.min(recordedSpan, Math.max(1, mCount - found - remainingRepeats))
+            minPos = found + anchorConsumed[j]
             continue
           }
         }
@@ -1450,8 +1459,9 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
       }
 
       const matchedZeroErrors = new Array(kCount).fill(null)
+      const synthesizeAmbiguousZero = new Array(kCount).fill(false)
       let prevAnchorIdx = -1
-      let prevAnchorPos = -1
+      let prevAnchorEnd = 0
       for (let j = 0; j <= kCount; j++) {
         const isEnd = j === kCount
         if (!isEnd && anchors[j] === -1) continue
@@ -1461,19 +1471,38 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
         }
         const unanchoredStart = prevAnchorIdx + 1
         const unanchoredCount = j - unanchoredStart
-        const availStart = prevAnchorPos + 1
-        for (let u = 0; u < unanchoredCount; u++) {
-          const pos = availStart + u
-          if (pos < nextAnchorPos) {
-            matchedZeroErrors[unanchoredStart + u] = zeros[pos]
+        const availStart = prevAnchorEnd
+        const availCount = Math.max(0, nextAnchorPos - availStart)
+        if (unanchoredCount === 1 && availCount >= 1) {
+          matchedZeroErrors[unanchoredStart] = zeros[availStart]
+        } else if (availCount <= unanchoredCount) {
+          for (let u = 0; u < availCount; u++) {
+            matchedZeroErrors[unanchoredStart + u] = zeros[availStart + u]
+          }
+        } else if (unanchoredCount > 1) {
+          // Rstest flattens `retryErrors` across repeats without a repeat index. When multiple
+          // consecutive repeats lacked worker-recorded retry-0 failures and extra errors exist
+          // (e.g. a primary + cleanup error on one of those repeats), only the first repeat's
+          // primary error (`zeros[availStart]`) is unambiguous. Synthesize the remaining retry-0
+          // failure spans without guessing which repeat emitted the extra error.
+          matchedZeroErrors[unanchoredStart] = zeros[availStart]
+          for (let u = 1; u < unanchoredCount; u++) {
+            synthesizeAmbiguousZero[unanchoredStart + u] = true
           }
         }
         prevAnchorIdx = j
-        prevAnchorPos = nextAnchorPos
+        prevAnchorEnd = isEnd ? mCount : nextAnchorPos + anchorConsumed[j]
       }
 
       for (let j = 0; j < kCount; j++) {
-        if (applyMatchedRetryError(slice[j], 0, matchedZeroErrors[j], mode, firstRecordedStart)) {
+        if (applyMatchedRetryError(
+          slice[j],
+          0,
+          matchedZeroErrors[j],
+          mode,
+          firstRecordedStart,
+          synthesizeAmbiguousZero[j]
+        )) {
           mutated = true
         }
       }
