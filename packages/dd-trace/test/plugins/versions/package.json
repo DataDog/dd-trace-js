@@ -256,7 +256,7 @@
     "tinypool": "2.2.0",
     "typescript": "7.1.2",
     "undici": "8.14.1",
-    "vite": "8.4.4",
+    "vite": "8.4.5",
     "vitest": "5.1.2",
     "webdriverio": "10.2.0",
     "when": "3.7.8",
