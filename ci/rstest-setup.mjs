@@ -1,6 +1,9 @@
 // Setup file injected into Rstest projects by Datadog Test Optimization.
 // Runs in the test worker before each test file is evaluated.
 
+import fs from 'node:fs'
+import { format as nodeUtilFormat } from 'node:util'
+
 const TEST_ANNOTATIONS_SYMBOL = Symbol.for('dd-trace:test-annotations')
 const WRAPPED_SYMBOL = Symbol.for('dd-trace:rstest-wrapped')
 const PROJECT_INDEX_SYMBOL = Symbol.for('dd-trace:rstest-project-index')
@@ -36,10 +39,12 @@ function getMonotonicMs () {
 }
 
 let cachedConfig
+let cachedConfigPath
 let inspectorSessionPromise
-let nodeUtilFormat = null
 let usesLegacyFormatName = false
 let compiledOutputRoots = []
+let nextPlanId = 0
+const planStatesById = new Map()
 
 function isRstestPreV1 (frameworkVersion) {
   if (typeof frameworkVersion !== 'string' || !frameworkVersion) return false
@@ -88,20 +93,24 @@ function isCompiledOutputUrl (url) {
   return false
 }
 
-async function loadConfig () {
-  if (cachedConfig !== undefined) return cachedConfig
+function loadConfigSync () {
   if (!IS_NODE_ENV) {
     cachedConfig = null
+    cachedConfigPath = undefined
     return cachedConfig
   }
   // eslint-disable-next-line eslint-rules/eslint-process-env
   const configFilePath = process.env.DD_RSTEST_CONFIG_FILE
   if (!configFilePath) {
     cachedConfig = null
+    cachedConfigPath = undefined
     return cachedConfig
   }
+  if (cachedConfig !== undefined && cachedConfigPath === configFilePath) {
+    return cachedConfig
+  }
+  cachedConfigPath = configFilePath
   try {
-    const fs = await import('node:fs')
     cachedConfig = JSON.parse(fs.readFileSync(configFilePath, 'utf8'))
   } catch {
     cachedConfig = null
@@ -417,24 +426,136 @@ function getActiveTask (args, contextArgIndex = 0) {
   return null
 }
 
-function getActiveTaskMeta (args, contextArgIndex = 0) {
-  const task = getActiveTask(args, contextArgIndex)
+function getActiveTaskMeta (args) {
+  const task = getActiveTask(args, 0)
   return task && task.meta && typeof task.meta === 'object' ? task.meta : null
 }
 
-function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
-  const {
-    contextArgIndex = 0,
-    signatureSourceFn = originalFn,
-  } = wrapperOptions
+function getContextArg (args, contextArgIndex = 0) {
+  if (typeof contextArgIndex === 'number' && contextArgIndex >= 0 && extractTaskFromContext(args[contextArgIndex])) {
+    return args[contextArgIndex]
+  }
+  if (extractTaskFromContext(args[0])) return args[0]
+  if (args.length > 1 && extractTaskFromContext(args.at(-1))) return args.at(-1)
+  return null
+}
+
+function createPlanState (plan) {
+  const planId = ++nextPlanId
+  const state = {
+    planId,
+    plan,
+    callIndex: 0,
+    repeatFailIndex: 0,
+    quarantinedTerminallyFailed: false,
+    efdStopped: false,
+    dynamicAtrStopped: false,
+    determinedEfdRetries: undefined,
+    efdAbortReason: undefined,
+    determinedDynamicAtrRetries: undefined,
+    savedDynamicAtrError: undefined,
+    attempts: [],
+    currentContext: null,
+    currentAttemptStartMono: undefined,
+    currentAttemptStartTime: undefined,
+    currentAttemptRecord: null,
+    skipBodyForCurrentAttempt: false,
+    skipHooksForCurrentAttempt: false,
+  }
+  planStatesById.set(planId, state)
+  return state
+}
+
+function getPlanState (taskMeta) {
+  const planId = taskMeta?.__ddTestOptPlanId
+  if (typeof planId !== 'number') return null
+  return planStatesById.get(planId) || null
+}
+
+function ensurePlanMeta (planState, taskMeta) {
+  if (!taskMeta) return null
+  const { plan } = planState
+  taskMeta.__ddTestOptAttempts = planState.attempts
+  taskMeta.__ddTestOptMeta = {
+    mode: plan.mode,
+    isNew: plan.isNew,
+    hasDynamicName: plan.hasDynamicName,
+    isModified: plan.isModified,
+    isQuarantined: plan.isQuarantined,
+    isAttemptToFix: plan.isAttemptToFix,
+    annotations: plan.annotations,
+    efdAbortReason: planState.efdAbortReason,
+  }
+  return taskMeta
+}
+
+function beginAttemptIfNeeded (planState, contextArg, taskMeta) {
+  if (contextArg && planState.currentContext === contextArg) {
+    return
+  }
+  planState.currentContext = contextArg || {}
+  const mono = getMonotonicMs()
+  planState.currentAttemptStartMono = mono
+  planState.currentAttemptStartTime = Math.round(INIT_WALL_MS + mono)
+  planState.currentAttemptRecord = null
+  planState.skipBodyForCurrentAttempt = false
+  planState.skipHooksForCurrentAttempt = false
+  if (taskMeta) {
+    taskMeta.__ddTestOptSkipCurrentAttemptHooks = false
+  }
+}
+
+function getRetryReasonForMode (mode, attemptIdx) {
+  if (attemptIdx <= 0) return
+  if (mode === 'atf') return 'attempt_to_fix'
+  if (mode === 'efd') return 'early_flake_detection'
+  if (mode === 'atr') return 'auto_test_retry'
+  return 'external'
+}
+
+function shouldShortCircuitAttempt (planState, taskMeta) {
+  const { plan } = planState
+  if (plan.mode === 'normal' && planState.quarantinedTerminallyFailed) {
+    return 'suppress'
+  }
+  if (
+    plan.mode === 'efd' &&
+    planState.determinedEfdRetries !== undefined &&
+    (
+      planState.callIndex > planState.determinedEfdRetries ||
+      planState.efdStopped ||
+      taskMeta?.__ddTestOptStopAfterCurrentAttempt
+    )
+  ) {
+    return 'suppress'
+  }
+  if (
+    plan.mode === 'atr' &&
+    plan.isDynamicAtrEnabled &&
+    planState.determinedDynamicAtrRetries !== undefined &&
+    (
+      planState.callIndex > planState.determinedDynamicAtrRetries ||
+      planState.dynamicAtrStopped ||
+      taskMeta?.__ddTestOptStopAfterCurrentAttempt
+    )
+  ) {
+    if (plan.isQuarantined && !plan.annotations?.mustFail) {
+      return 'suppress-quarantined'
+    }
+    return 'rethrow-dynamic-atr'
+  }
+  return null
+}
+
+function evaluateAttemptOutcome (
+  planState,
+  task,
+  taskMeta,
+  { attemptIdx, durationMs, effectiveFailed, effectiveError, isFromAfterEach = false }
+) {
   const {
     mode,
-    isFails,
     isQuarantined,
-    isAttemptToFix,
-    isNew,
-    hasDynamicName,
-    isModified,
     annotations,
     efdPolicy,
     dynamicAtrBuckets,
@@ -442,91 +563,171 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
     effectiveMaxRetries,
     attemptToFixRetries,
     nativeRetryCount,
-  } = plan
+  } = planState.plan
 
-  let callIndex = 0
-  let repeatFailIndex = 0
-  let quarantinedTerminallyFailed = false
-  let efdStopped = false
-  let dynamicAtrStopped = false
-  let determinedEfdRetries
-  let efdAbortReason
-  let determinedDynamicAtrRetries
-  let savedDynamicAtrError
-  const attempts = []
+  if (mode === 'efd') {
+    if (attemptIdx === 0 && planState.determinedEfdRetries === undefined) {
+      planState.determinedEfdRetries = getEfdRetryCount(durationMs, efdPolicy)
+      if (planState.determinedEfdRetries === 0) {
+        planState.efdAbortReason = 'slow'
+      }
+    }
+    if (planState.determinedEfdRetries !== undefined && attemptIdx >= planState.determinedEfdRetries) {
+      planState.efdStopped = true
+      if (taskMeta) {
+        taskMeta.__ddTestOptStopAfterCurrentAttempt = true
+      }
+    }
+    ensurePlanMeta(planState, taskMeta)
+
+    const shouldPassToRunner = isFromAfterEach
+      ? Boolean(isQuarantined && !annotations?.mustFail)
+      : (
+          attemptIdx < planState.determinedEfdRetries ||
+          planState.attempts.some(a => a.status === 'pass') ||
+          Boolean(isQuarantined && !annotations?.mustFail)
+        )
+
+    if (shouldPassToRunner) {
+      if (
+        attemptIdx >= planState.determinedEfdRetries &&
+        (!planState.attempts.some(a => a.status === 'pass') || isFromAfterEach) &&
+        isQuarantined &&
+        !annotations?.mustFail &&
+        taskMeta
+      ) {
+        taskMeta.__ddTestOptQuarantinedFailed = true
+      }
+      return { suppress: true }
+    }
+    return { suppress: false }
+  }
+
+  if (mode === 'atf') {
+    const totalPlanned = 1 + (attemptToFixRetries || 0)
+    const isLastAtf = effectiveFailed || attemptIdx + 1 >= totalPlanned
+    if (isLastAtf && taskMeta) {
+      taskMeta.__ddTestOptAtfPassed = !effectiveFailed && planState.attempts.every(a => a.status === 'pass')
+    }
+    ensurePlanMeta(planState, taskMeta)
+    return { suppress: false }
+  }
+
+  if (mode === 'atr') {
+    if (planState.determinedDynamicAtrRetries === undefined && effectiveFailed && isDynamicAtrEnabled) {
+      planState.determinedDynamicAtrRetries = getDynamicAtrRetryCount(durationMs, efdPolicy, dynamicAtrBuckets)
+    }
+    const budget = isDynamicAtrEnabled && planState.determinedDynamicAtrRetries !== undefined
+      ? planState.determinedDynamicAtrRetries
+      : effectiveMaxRetries
+    ensurePlanMeta(planState, taskMeta)
+
+    if (effectiveFailed) {
+      planState.savedDynamicAtrError = effectiveError
+      const runnerRetryIndex = task?.retryCount
+      const effectiveRetryIdx = Number.isInteger(runnerRetryIndex)
+        ? Math.max(attemptIdx, runnerRetryIndex)
+        : attemptIdx
+      if (
+        isDynamicAtrEnabled &&
+        planState.determinedDynamicAtrRetries !== undefined &&
+        effectiveRetryIdx >= budget
+      ) {
+        planState.dynamicAtrStopped = true
+        if (taskMeta) {
+          taskMeta.__ddTestOptStopAfterCurrentAttempt = true
+        }
+      }
+      if (effectiveRetryIdx >= budget && isQuarantined && !annotations?.mustFail) {
+        planState.quarantinedTerminallyFailed = true
+        if (taskMeta) {
+          taskMeta.__ddTestOptQuarantinedFailed = true
+          taskMeta.__ddTestOptStopAfterCurrentAttempt = true
+        }
+        return { suppress: true }
+      }
+    }
+    return { suppress: false }
+  }
+
+  // Normal or native retries (with optional quarantine suppression).
+  // Prefer Rstest's per-repeat `task.retryCount` (which advances even when a hook such as
+  // `afterEach` fails after a passing body) and fall back to our per-repeat body failure count.
+  ensurePlanMeta(planState, taskMeta)
+  if (effectiveFailed) {
+    const runnerRetryIndex = task?.retryCount
+    const callbackFailIndex = planState.repeatFailIndex++
+    const failIdx = Number.isInteger(runnerRetryIndex) ? runnerRetryIndex : callbackFailIndex
+    if (isQuarantined && !annotations?.mustFail) {
+      const nativeBudget = typeof nativeRetryCount === 'number' && nativeRetryCount > 0 ? nativeRetryCount : 0
+      if (failIdx >= nativeBudget) {
+        planState.quarantinedTerminallyFailed = true
+        if (taskMeta) {
+          taskMeta.__ddTestOptQuarantinedFailed = true
+          taskMeta.__ddTestOptStopAfterCurrentAttempt = true
+        }
+        return { suppress: true }
+      }
+    }
+  } else {
+    planState.repeatFailIndex = 0
+  }
+  return { suppress: false }
+}
+
+function createWrappedTestFn (originalFn, planState, wrapperOptions = {}) {
+  const {
+    contextArgIndex = 0,
+    signatureSourceFn = originalFn,
+  } = wrapperOptions
+  const { mode, isFails } = planState.plan
 
   const wrapped = async function (...args) {
-    const attemptIdx = callIndex
-    callIndex++
+    const task = getActiveTask(args, contextArgIndex)
+    const taskMeta = task && task.meta && typeof task.meta === 'object' ? task.meta : null
+    const contextArg = getContextArg(args, contextArgIndex)
+    beginAttemptIfNeeded(planState, contextArg, taskMeta)
 
-    const taskMeta = getActiveTaskMeta(args, contextArgIndex)
-    const ensureMeta = () => {
-      if (!taskMeta) return null
-      taskMeta.__ddTestOptAttempts = attempts
-      taskMeta.__ddTestOptMeta = {
-        mode,
-        isNew,
-        hasDynamicName,
-        isModified,
-        isQuarantined,
-        isAttemptToFix,
-        annotations,
-        efdAbortReason,
-      }
-      return taskMeta
-    }
-
-    // Once a quarantined normal/native-retry repeat exhausts its retry budget and is
-    // suppressed to keep the process green, short-circuit any remaining scheduled repeats
-    // (along with their fixtures and beforeEach/afterEach hooks via
-    // `__ddTestOptStopAfterCurrentAttempt` / `__ddTestOptSkipCurrentAttemptHooks`).
-    if (mode === 'normal' && quarantinedTerminallyFailed) {
-      if (taskMeta) taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
-      ensureMeta()
+    // If a per-test `beforeEach` already failed and suppressed this attempt (e.g. quarantine
+    // or EFD continuation), skip the test body without recording a duplicate attempt.
+    if (planState.skipBodyForCurrentAttempt) {
+      ensurePlanMeta(planState, taskMeta)
       if (isFails) {
         throw new Error('__dd_rstest_fails_pass__')
       }
       return
     }
 
-    // EFD short-circuit for extra scheduled repeats beyond duration-determined count.
-    if (
-      mode === 'efd' &&
-      determinedEfdRetries !== undefined &&
-      (attemptIdx > determinedEfdRetries || efdStopped || taskMeta?.__ddTestOptStopAfterCurrentAttempt)
-    ) {
+    const shortCircuit = shouldShortCircuitAttempt(planState, taskMeta)
+    if (shortCircuit) {
+      planState.skipHooksForCurrentAttempt = true
       if (taskMeta) taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
-      ensureMeta()
-      if (isFails) {
-        throw new Error('__dd_rstest_fails_pass__')
-      }
-      return
-    }
-
-    // Dynamic ATR short-circuit for extra scheduled retries beyond duration-determined budget.
-    if (
-      mode === 'atr' &&
-      isDynamicAtrEnabled &&
-      determinedDynamicAtrRetries !== undefined &&
-      (attemptIdx > determinedDynamicAtrRetries || dynamicAtrStopped || taskMeta?.__ddTestOptStopAfterCurrentAttempt)
-    ) {
-      if (taskMeta) taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
-      ensureMeta()
-      if (isQuarantined && !annotations?.mustFail) {
+      ensurePlanMeta(planState, taskMeta)
+      if (shortCircuit === 'suppress-quarantined') {
         if (taskMeta) taskMeta.__ddTestOptQuarantinedFailed = true
         if (isFails) {
           throw new Error('__dd_rstest_fails_pass__')
         }
         return
       }
-      if (isFails) {
-        return
+      if (shortCircuit === 'rethrow-dynamic-atr') {
+        if (isFails) {
+          return
+        }
+        throw planState.savedDynamicAtrError
       }
-      throw savedDynamicAtrError
+      if (isFails) {
+        throw new Error('__dd_rstest_fails_pass__')
+      }
+      return
     }
 
-    const startMono = getMonotonicMs()
-    const startTime = Math.round(INIT_WALL_MS + startMono)
+    const attemptIdx = planState.callIndex
+    planState.callIndex++
+
+    const bodyStartMono = getMonotonicMs()
+    const attemptStartMono = planState.currentAttemptStartMono ?? bodyStartMono
+    const startTime = Math.round(INIT_WALL_MS + bodyStartMono)
     let thrownError
     let didThrow = false
     let didSkip = false
@@ -544,17 +745,21 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
 
     const finishMono = getMonotonicMs()
     const finishTime = Math.round(INIT_WALL_MS + finishMono)
-    const durationMs = Math.max(0, Math.round(finishMono - startMono))
+    const durationMs = Math.max(0, Math.round(finishMono - attemptStartMono))
+    const runnerRetryCount = Number.isInteger(task?.retryCount) ? task.retryCount : undefined
 
     if (didSkip) {
-      repeatFailIndex = 0
-      attempts.push({
+      planState.repeatFailIndex = 0
+      const skipRecord = {
         startTime,
         finishTime,
         status: 'skip',
         retryIndex: attemptIdx,
-      })
-      ensureMeta()
+        runnerRetryCount,
+      }
+      planState.attempts.push(skipRecord)
+      planState.currentAttemptRecord = skipRecord
+      ensurePlanMeta(planState, taskMeta)
       throw thrownError
     }
 
@@ -563,139 +768,32 @@ function createWrappedTestFn (originalFn, plan, wrapperOptions = {}) {
     const effectiveError = effectiveFailed
       ? (didThrow ? thrownError : new Error('Expected test to fail, but it passed'))
       : undefined
+    const retryReason = getRetryReasonForMode(mode, attemptIdx)
 
-    let retryReason
-    if (attemptIdx > 0) {
-      if (mode === 'atf') {
-        retryReason = 'attempt_to_fix'
-      } else if (mode === 'efd') {
-        retryReason = 'early_flake_detection'
-      } else if (mode === 'atr') {
-        retryReason = 'auto_test_retry'
-      } else {
-        retryReason = 'external'
-      }
-    }
-
-    attempts.push({
+    const record = {
       startTime,
       finishTime,
       status: effectiveFailed ? 'fail' : 'pass',
       error: effectiveError ? serializeError(effectiveError) : undefined,
       retryIndex: attemptIdx,
+      runnerRetryCount,
       retryReason,
+    }
+    planState.attempts.push(record)
+    planState.currentAttemptRecord = record
+
+    const { suppress } = evaluateAttemptOutcome(planState, task, taskMeta, {
+      attemptIdx,
+      durationMs,
+      effectiveFailed,
+      effectiveError,
     })
 
-    if (mode === 'efd') {
-      if (attemptIdx === 0) {
-        determinedEfdRetries = getEfdRetryCount(durationMs, efdPolicy)
-        if (determinedEfdRetries === 0) {
-          efdAbortReason = 'slow'
-        }
+    if (suppress) {
+      if (isFails) {
+        throw new Error('__dd_rstest_fails_pass__')
       }
-      if (determinedEfdRetries !== undefined && attemptIdx >= determinedEfdRetries) {
-        efdStopped = true
-        if (taskMeta) {
-          taskMeta.__ddTestOptStopAfterCurrentAttempt = true
-        }
-      }
-      ensureMeta()
-
-      const shouldPassToRunner = attemptIdx < determinedEfdRetries ||
-        attempts.some(a => a.status === 'pass') ||
-        (isQuarantined && !annotations?.mustFail)
-
-      if (shouldPassToRunner) {
-        if (
-          attemptIdx >= determinedEfdRetries &&
-          !attempts.some(a => a.status === 'pass') &&
-          isQuarantined &&
-          !annotations?.mustFail &&
-          taskMeta
-        ) {
-          taskMeta.__ddTestOptQuarantinedFailed = true
-        }
-        if (isFails) {
-          throw new Error('__dd_rstest_fails_pass__')
-        }
-        return
-      }
-      if (didThrow) throw thrownError
       return
-    }
-
-    if (mode === 'atf') {
-      const totalPlanned = 1 + (attemptToFixRetries || 0)
-      const isLastAtf = effectiveFailed || attemptIdx + 1 >= totalPlanned
-      if (isLastAtf && taskMeta) {
-        taskMeta.__ddTestOptAtfPassed = !effectiveFailed && attempts.every(a => a.status === 'pass')
-      }
-      ensureMeta()
-      if (didThrow) throw thrownError
-      return
-    }
-
-    if (mode === 'atr') {
-      if (determinedDynamicAtrRetries === undefined && effectiveFailed && isDynamicAtrEnabled) {
-        determinedDynamicAtrRetries = getDynamicAtrRetryCount(durationMs, efdPolicy, dynamicAtrBuckets)
-      }
-      const budget = isDynamicAtrEnabled && determinedDynamicAtrRetries !== undefined
-        ? determinedDynamicAtrRetries
-        : effectiveMaxRetries
-      ensureMeta()
-
-      if (effectiveFailed) {
-        savedDynamicAtrError = effectiveError
-        const runnerRetryIndex = getActiveTask(args, contextArgIndex)?.retryCount
-        const effectiveRetryIdx = Number.isInteger(runnerRetryIndex)
-          ? Math.max(attemptIdx, runnerRetryIndex)
-          : attemptIdx
-        if (
-          isDynamicAtrEnabled &&
-          determinedDynamicAtrRetries !== undefined &&
-          effectiveRetryIdx >= budget
-        ) {
-          dynamicAtrStopped = true
-          if (taskMeta) {
-            taskMeta.__ddTestOptStopAfterCurrentAttempt = true
-          }
-        }
-        if (effectiveRetryIdx >= budget && isQuarantined && !annotations?.mustFail) {
-          if (taskMeta) taskMeta.__ddTestOptQuarantinedFailed = true
-          if (isFails) {
-            throw new Error('__dd_rstest_fails_pass__')
-          }
-          return
-        }
-      }
-      if (didThrow) throw thrownError
-      return
-    }
-
-    // Normal or native retries (with optional quarantine suppression).
-    // Prefer Rstest's per-repeat `task.retryCount` (which advances even when a hook such as
-    // `afterEach` fails after a passing body) and fall back to our per-repeat body failure count.
-    ensureMeta()
-    if (effectiveFailed) {
-      const runnerRetryIndex = getActiveTask(args, contextArgIndex)?.retryCount
-      const callbackFailIndex = repeatFailIndex++
-      const failIdx = Number.isInteger(runnerRetryIndex) ? runnerRetryIndex : callbackFailIndex
-      if (isQuarantined && !annotations?.mustFail) {
-        const nativeBudget = typeof nativeRetryCount === 'number' && nativeRetryCount > 0 ? nativeRetryCount : 0
-        if (failIdx >= nativeBudget) {
-          quarantinedTerminallyFailed = true
-          if (taskMeta) {
-            taskMeta.__ddTestOptQuarantinedFailed = true
-            taskMeta.__ddTestOptStopAfterCurrentAttempt = true
-          }
-          if (isFails) {
-            throw new Error('__dd_rstest_fails_pass__')
-          }
-          return
-        }
-      }
-    } else {
-      repeatFailIndex = 0
     }
 
     if (didThrow) throw thrownError
@@ -970,13 +1068,21 @@ function formatParameterizedValue (spec, val, legacy = usesLegacyFormatName) {
     return String(val)
   }
   if (spec === 'i') {
+    if (typeof val === 'symbol') return 'NaN'
     return typeof val === 'bigint' ? `${val}n` : String(Number.parseInt(String(val), 10))
   }
   if (spec === 'f') {
+    if (typeof val === 'symbol') return 'NaN'
     return String(Number.parseFloat(String(val)))
   }
   if (spec === 'd') {
-    return typeof val === 'bigint' ? `${val}n` : String(Number(val))
+    if (typeof val === 'symbol') return 'NaN'
+    if (typeof val === 'bigint') return `${val}n`
+    try {
+      return String(Number(val))
+    } catch {
+      return 'NaN'
+    }
   }
   return String(val)
 }
@@ -1057,13 +1163,16 @@ function captureDeclarationLine (testPath) {
   }
 }
 
-function attachStartLineMeta (options, startLine) {
-  if (!startLine || startLine <= 0) return options
+function attachStartLineMeta (options, startLine, planId) {
+  const hasLine = Boolean(startLine && startLine > 0)
+  const hasPlanId = typeof planId === 'number'
+  if (!hasLine && !hasPlanId) return options
   return {
     ...options,
     meta: {
       ...options?.meta,
-      __ddTestOptStartLine: startLine,
+      ...(hasLine ? { __ddTestOptStartLine: startLine } : undefined),
+      ...(hasPlanId ? { __ddTestOptPlanId: planId } : undefined),
     },
   }
 }
@@ -1089,8 +1198,8 @@ function createDisabledOptions (options, plan, startLine) {
   }
 }
 
-function buildPlanOptions (options, plan, startLine) {
-  const withLine = attachStartLineMeta(options, startLine)
+function buildPlanOptions (options, plan, startLine, planId) {
+  const withLine = attachStartLineMeta(options, startLine, planId)
   if (plan.overrideRetry === undefined && plan.overrideRepeats === undefined) {
     return withLine
   }
@@ -1189,11 +1298,12 @@ function createParameterizedRegistrar ({
         continue
       }
 
-      const newOptions = buildPlanOptions(parsed.options, plan, startLine)
+      const planState = createPlanState(plan)
+      const newOptions = buildPlanOptions(parsed.options, plan, startLine, planState.planId)
 
       if (isFor && typeof origMethod === 'function') {
         const nameWithIndex = replaceIndexSpecifiers(parsed.name, i)
-        const wrappedFn = createWrappedTestFn(parsed.fn, plan, {
+        const wrappedFn = createWrappedTestFn(parsed.fn, planState, {
           contextArgIndex: 1,
           signatureSourceFn: parsed.fn,
         })
@@ -1210,7 +1320,7 @@ function createParameterizedRegistrar ({
             ? parsed.fn.apply(this, [...rowParams, _context])
             : parsed.fn.apply(this, rowParams)
         }
-        const wrappedFn = createWrappedTestFn(rowFn, plan, {
+        const wrappedFn = createWrappedTestFn(rowFn, planState, {
           contextArgIndex: 0,
           signatureSourceFn: rowFn,
         })
@@ -1330,7 +1440,7 @@ function wrapParameterizedMethod (origMethod, origFn, api, config, suiteStack, f
 function wrapUseFixtureFn (fn) {
   if (typeof fn !== 'function' || fn[WRAPPED_SYMBOL]) return fn
   const wrapped = function (...args) {
-    const taskMeta = getActiveTaskMeta(args, 0)
+    const taskMeta = getActiveTaskMeta(args)
     if (taskMeta?.__ddTestOptStopAfterCurrentAttempt) {
       taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
       const use = args[1]
@@ -1348,7 +1458,7 @@ function wrapUseFixtureFn (fn) {
 function wrapNamedFixtureFn (fn) {
   if (typeof fn !== 'function' || fn[WRAPPED_SYMBOL]) return fn
   const wrapped = function (...args) {
-    const taskMeta = getActiveTaskMeta(args, 0)
+    const taskMeta = getActiveTaskMeta(args)
     if (taskMeta?.__ddTestOptStopAfterCurrentAttempt) {
       taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
       return
@@ -1427,8 +1537,9 @@ function wrapTestCallable (origFn, api, config, suiteStack, flags = {}, callRece
       return origFn.apply(thisArg, args)
     }
 
-    const wrappedFn = createWrappedTestFn(parsed.fn, plan)
-    const newOptions = buildPlanOptions(parsed.options, plan, startLine)
+    const planState = createPlanState(plan)
+    const wrappedFn = createWrappedTestFn(parsed.fn, planState)
+    const newOptions = buildPlanOptions(parsed.options, plan, startLine, planState.planId)
 
     return origFn.apply(thisArg, buildTestArgs(args, parsed, newOptions, wrappedFn))
   }
@@ -1704,23 +1815,176 @@ function wrapDescribeCallable (origDescribe, api, config, suiteStack, flags = {}
   })
 }
 
+function handleBeforeEachError (planState, task, taskMeta, err) {
+  if (isSkipError(err) || !planState) {
+    throw err
+  }
+  const finishMono = getMonotonicMs()
+  const attemptStartMono = planState.currentAttemptStartMono ?? finishMono
+  const startTime = planState.currentAttemptStartTime ?? Math.round(INIT_WALL_MS + attemptStartMono)
+  const finishTime = Math.round(INIT_WALL_MS + finishMono)
+  const durationMs = Math.max(0, Math.round(finishMono - attemptStartMono))
+  const attemptIdx = planState.callIndex
+  planState.callIndex++
+  const runnerRetryCount = Number.isInteger(task?.retryCount) ? task.retryCount : undefined
+  const record = {
+    startTime,
+    finishTime,
+    status: 'fail',
+    error: serializeError(err),
+    retryIndex: attemptIdx,
+    runnerRetryCount,
+    retryReason: getRetryReasonForMode(planState.plan.mode, attemptIdx),
+  }
+  planState.attempts.push(record)
+  planState.currentAttemptRecord = record
+
+  const { suppress } = evaluateAttemptOutcome(planState, task, taskMeta, {
+    attemptIdx,
+    durationMs,
+    effectiveFailed: true,
+    effectiveError: err,
+  })
+  if (suppress) {
+    planState.skipBodyForCurrentAttempt = true
+    return
+  }
+  throw err
+}
+
+function handleAfterEachError (planState, task, taskMeta, err) {
+  if (isSkipError(err) || !planState) {
+    throw err
+  }
+  // If a prior hook or body already terminally failed & suppressed this quarantined attempt,
+  // suppress subsequent teardown throws too without overwriting the original failure.
+  if (planState.quarantinedTerminallyFailed) {
+    ensurePlanMeta(planState, taskMeta)
+    return
+  }
+
+  const finishMono = getMonotonicMs()
+  const attemptStartMono = planState.currentAttemptStartMono ?? finishMono
+  const finishTime = Math.round(INIT_WALL_MS + finishMono)
+  const durationMs = Math.max(0, Math.round(finishMono - attemptStartMono))
+
+  // If this attempt already failed earlier (e.g. failing body or earlier afterEach hook),
+  // preserve that recorded failure and do not double-count retry indices.
+  if (planState.currentAttemptRecord && planState.currentAttemptRecord.status === 'fail') {
+    ensurePlanMeta(planState, taskMeta)
+    throw err
+  }
+
+  let attemptIdx
+  if (planState.currentAttemptRecord) {
+    planState.currentAttemptRecord.status = 'fail'
+    planState.currentAttemptRecord.error = serializeError(err)
+    planState.currentAttemptRecord.finishTime = finishTime
+    attemptIdx = planState.currentAttemptRecord.retryIndex
+  } else {
+    attemptIdx = planState.callIndex
+    planState.callIndex++
+    const runnerRetryCount = Number.isInteger(task?.retryCount) ? task.retryCount : undefined
+    const record = {
+      startTime: planState.currentAttemptStartTime ?? finishTime,
+      finishTime,
+      status: 'fail',
+      error: serializeError(err),
+      retryIndex: attemptIdx,
+      runnerRetryCount,
+      retryReason: getRetryReasonForMode(planState.plan.mode, attemptIdx),
+    }
+    planState.attempts.push(record)
+    planState.currentAttemptRecord = record
+  }
+
+  const { suppress } = evaluateAttemptOutcome(planState, task, taskMeta, {
+    attemptIdx,
+    durationMs,
+    effectiveFailed: true,
+    effectiveError: err,
+    isFromAfterEach: true,
+  })
+  if (suppress) {
+    return
+  }
+  throw err
+}
+
+function wrapAfterEachCallback (fn) {
+  const wrappedCallback = function (...args) {
+    const task = getActiveTask(args, 0)
+    const taskMeta = task && task.meta && typeof task.meta === 'object' ? task.meta : null
+    const planState = getPlanState(taskMeta)
+    if (planState?.skipHooksForCurrentAttempt || taskMeta?.__ddTestOptSkipCurrentAttemptHooks) {
+      return
+    }
+    let result
+    try {
+      result = fn.apply(this, args)
+    } catch (err) {
+      return handleAfterEachError(planState, task, taskMeta, err)
+    }
+    if (result && typeof result.then === 'function') {
+      return result.then(undefined, err => handleAfterEachError(planState, task, taskMeta, err))
+    }
+    return result
+  }
+  return preserveFnSignature(wrappedCallback, fn)
+}
+
 function wrapLifecycleHook (origHook, isBeforeEach) {
   if (typeof origHook !== 'function' || origHook[WRAPPED_SYMBOL]) return origHook
   const wrappedHookRegistrar = function (fn, ...rest) {
     if (typeof fn !== 'function') {
       return origHook.call(this, fn, ...rest)
     }
+    if (!isBeforeEach) {
+      return origHook.call(this, wrapAfterEachCallback(fn), ...rest)
+    }
     const wrappedCallback = function (...args) {
-      const taskMeta = getActiveTaskMeta(args, 0)
-      if (isBeforeEach) {
-        if (taskMeta?.__ddTestOptStopAfterCurrentAttempt) {
-          taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
+      const task = getActiveTask(args, 0)
+      const taskMeta = task && task.meta && typeof task.meta === 'object' ? task.meta : null
+      const planState = getPlanState(taskMeta)
+      const contextArg = getContextArg(args, 0)
+      if (planState) {
+        beginAttemptIfNeeded(planState, contextArg, taskMeta)
+        if (planState.skipBodyForCurrentAttempt) {
           return
         }
-      } else if (taskMeta?.__ddTestOptSkipCurrentAttemptHooks) {
+        const shortCircuit = shouldShortCircuitAttempt(planState, taskMeta)
+        if (shortCircuit) {
+          planState.skipHooksForCurrentAttempt = true
+          planState.skipBodyForCurrentAttempt = true
+          if (taskMeta) taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
+          ensurePlanMeta(planState, taskMeta)
+          if (shortCircuit === 'suppress-quarantined') {
+            if (taskMeta) taskMeta.__ddTestOptQuarantinedFailed = true
+            return
+          }
+          if (shortCircuit === 'rethrow-dynamic-atr') {
+            throw planState.savedDynamicAtrError
+          }
+          return
+        }
+      } else if (taskMeta?.__ddTestOptStopAfterCurrentAttempt) {
+        taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
         return
       }
-      return fn.apply(this, args)
+
+      let result
+      try {
+        result = fn.apply(this, args)
+      } catch (err) {
+        return handleBeforeEachError(planState, task, taskMeta, err)
+      }
+      if (result && typeof result.then === 'function') {
+        return result.then(
+          resolved => (typeof resolved === 'function' ? wrapAfterEachCallback(resolved) : resolved),
+          err => handleBeforeEachError(planState, task, taskMeta, err)
+        )
+      }
+      return typeof result === 'function' ? wrapAfterEachCallback(result) : result
     }
     return origHook.call(this, preserveFnSignature(wrappedCallback, fn), ...rest)
   }
@@ -1742,7 +2006,7 @@ function getApiContainers () {
 }
 
 async function installSetup () {
-  const config = await loadConfig()
+  const config = loadConfigSync()
   const containers = getApiContainers()
   const api = containers[0]
   if (!config || !api) return
@@ -1752,38 +2016,8 @@ async function installSetup () {
     ? config.compiledOutputRoots.map(normalizeComparablePath).filter(Boolean)
     : []
 
-  if (IS_NODE_ENV && !nodeUtilFormat) {
-    try {
-      const util = await import('node:util')
-      if (typeof util.format === 'function') {
-        nodeUtilFormat = util.format
-      }
-    } catch {}
-  }
-
-  // Per-suite V8 code coverage collection for Test Impact Analysis (Node workers only).
-  // Start and drain the inspector here (before the test file module is evaluated) so top-level
-  // imports and module initialization are included in the suite's coverage snapshot.
-  // Skip when @rstest/coverage-v8 is enabled so we do not reset its inspector counters;
-  // the main process falls back to entrypoint source-map coverage in that case.
-  if (
-    config.isCodeCoverageEnabled &&
-    !config.isUserV8CoverageEnabled &&
-    IS_NODE_ENV &&
-    typeof api.beforeAll === 'function'
-  ) {
-    await drainV8Coverage()
-    api.beforeAll((suiteContext) => {
-      return async () => {
-        const entries = await takeV8Coverage()
-        if (suiteContext && typeof suiteContext === 'object') {
-          suiteContext.meta.__ddTestOptV8Coverage = entries
-        }
-      }
-    })
-  }
-
-  // Wrap test / it / describe / suite on every active Rstest API container (and globals if `globals: true`).
+  // Install test / describe / hook wrappers synchronously BEFORE any `await` so even
+  // under `sequence.setupFiles: 'parallel'` user setup files see wrapped APIs immediately.
   const suiteStack = []
   for (const container of containers) {
     for (const key of ['test', 'it']) {
@@ -1816,6 +2050,28 @@ async function installSetup () {
         }
       }
     }
+  }
+
+  // Per-suite V8 code coverage collection for Test Impact Analysis (Node workers only).
+  // Start and drain the inspector here (before the test file module is evaluated) so top-level
+  // imports and module initialization are included in the suite's coverage snapshot.
+  // Skip when @rstest/coverage-v8 is enabled so we do not reset its inspector counters;
+  // the main process falls back to entrypoint source-map coverage in that case.
+  if (
+    config.isCodeCoverageEnabled &&
+    !config.isUserV8CoverageEnabled &&
+    IS_NODE_ENV &&
+    typeof api.beforeAll === 'function'
+  ) {
+    await drainV8Coverage()
+    api.beforeAll((suiteContext) => {
+      return async () => {
+        const entries = await takeV8Coverage()
+        if (suiteContext && typeof suiteContext === 'object') {
+          suiteContext.meta.__ddTestOptV8Coverage = entries
+        }
+      }
+    })
   }
 }
 

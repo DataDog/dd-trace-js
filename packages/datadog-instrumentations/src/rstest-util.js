@@ -162,15 +162,31 @@ function normalizeRstestError (rawError) {
 }
 
 /**
- * Maps an Rstest `TestResult.status` value to a Datadog test status.
+ * Maps an Rstest `TestResult.status` or `TestFileResult.status` value (supporting both
+ * Rstest 0.x `'pass'|'fail'|'skip'|'todo'` and Rstest 1.x `'passed'|'failed'|'skipped'|'todo'`)
+ * to a Datadog test status.
  *
  * @param {string|undefined} status
  * @returns {'pass'|'fail'|'skip'}
  */
 function mapRstestStatus (status) {
-  if (status === 'pass') return 'pass'
-  if (status === 'fail') return 'fail'
+  if (status === 'pass' || status === 'passed') return 'pass'
+  if (status === 'fail' || status === 'failed') return 'fail'
   return 'skip'
+}
+
+/**
+ * Checks whether a spawned module path targets Rstest's test worker entrypoint
+ * (`@rstest/core/dist/worker.*`), distinct from `globalSetupWorker` or user services.
+ *
+ * @param {unknown} filePath
+ */
+function isRstestWorkerEntry (filePath) {
+  if (typeof filePath !== 'string' || !filePath) return false
+  const fsPath = toFilesystemPath(filePath)
+  if (!fsPath) return false
+  const normalized = normalizeFilePath(fsPath)
+  return /\/@rstest\/core\/dist\/worker\.[cm]?js$/i.test(normalized)
 }
 
 /**
@@ -307,6 +323,51 @@ function stripDatadogBootstrapFromNodeOptions (nodeOptions) {
 }
 
 /**
+ * Removes `dd-trace` preload/import flags from a Node `execArgv` array.
+ *
+ * @param {string[]|undefined} execArgv
+ * @returns {string[]|undefined}
+ */
+function stripDatadogBootstrapFromExecArgv (execArgv) {
+  if (!Array.isArray(execArgv) || execArgv.length === 0) {
+    return execArgv
+  }
+
+  const kept = []
+  let modified = false
+
+  for (let i = 0; i < execArgv.length; i++) {
+    const token = execArgv[i]
+    if (typeof token !== 'string') {
+      kept.push(token)
+      continue
+    }
+    if (NODE_OPTION_FLAGS.has(token) && i + 1 < execArgv.length) {
+      if (isDatadogBootstrapTarget(execArgv[i + 1])) {
+        modified = true
+        i++
+        continue
+      }
+      kept.push(token, execArgv[i + 1])
+      i++
+      continue
+    }
+    const eqIndex = token.indexOf('=')
+    if (eqIndex !== -1) {
+      const flag = token.slice(0, eqIndex)
+      const value = token.slice(eqIndex + 1)
+      if (NODE_OPTION_FLAGS.has(flag) && isDatadogBootstrapTarget(value)) {
+        modified = true
+        continue
+      }
+    }
+    kept.push(token)
+  }
+
+  return modified ? kept : execArgv
+}
+
+/**
  * Builds an array of character offsets marking the start of each 0-indexed line in `code`.
  *
  * @param {string} code
@@ -389,27 +450,53 @@ function isRepositorySourceFile (filePath, repositoryRoot, excludedPaths) {
 }
 
 /**
- * Resolves a source-map `originalSource` entry to an absolute path on disk.
+ * Strips known bundler/file URL schemes and query strings from a source-map path segment.
  *
- * @param {string} originalSource
- * @param {string} mapDir
- * @param {string} repositoryRoot
+ * @param {string} rawPath
+ * @returns {{ value: string, hasScheme: boolean }}
  */
-function resolveSourceMapOriginalPath (originalSource, mapDir, repositoryRoot) {
-  if (!originalSource) return ''
-  let cleaned = originalSource
+function stripSourceMapScheme (rawPath) {
+  let cleaned = rawPath
+  let hasScheme = false
   if (cleaned.startsWith('file://')) {
     cleaned = toFilesystemPath(cleaned)
+    hasScheme = true
   } else if (cleaned.startsWith('webpack:///') || cleaned.startsWith('rspack:///')) {
     cleaned = cleaned.slice(cleaned.indexOf(':///') + 4)
+    hasScheme = true
   }
   const queryIndex = cleaned.indexOf('?')
   if (queryIndex !== -1) {
     cleaned = cleaned.slice(0, queryIndex)
   }
+  return { value: cleaned, hasScheme }
+}
+
+/**
+ * Resolves a source-map `originalSource` entry (honoring optional `sourceRoot`) to an
+ * absolute path on disk.
+ *
+ * @param {string} originalSource
+ * @param {string} mapDir
+ * @param {string} repositoryRoot
+ * @param {string} [sourceRoot]
+ */
+function resolveSourceMapOriginalPath (originalSource, mapDir, repositoryRoot, sourceRoot) {
+  if (!originalSource) return ''
+  const { value: cleaned, hasScheme } = stripSourceMapScheme(originalSource)
   if (!cleaned) return ''
   if (path.isAbsolute(cleaned)) return path.normalize(cleaned)
-  return path.resolve(mapDir || repositoryRoot, cleaned)
+
+  const baseDir = mapDir || repositoryRoot
+  if (!hasScheme && typeof sourceRoot === 'string' && sourceRoot) {
+    const { value: cleanedRoot } = stripSourceMapScheme(sourceRoot)
+    if (cleanedRoot) {
+      return path.isAbsolute(cleanedRoot)
+        ? path.resolve(cleanedRoot, cleaned)
+        : path.resolve(baseDir, cleanedRoot, cleaned)
+    }
+  }
+  return path.resolve(baseDir, cleaned)
 }
 
 /**
@@ -417,6 +504,7 @@ function resolveSourceMapOriginalPath (originalSource, mapDir, repositoryRoot) {
  *   code: string,
  *   rawMap: string,
  *   mapDir: string,
+ *   sourceRoot?: string,
  *   lineOffsets?: number[],
  *   sourceMap?: SourceMap | null,
  * }} BundleAssetEntry
@@ -474,9 +562,10 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
       if (!asset) continue
       try {
         const parsed = JSON.parse(asset.rawMap)
+        const sourceRoot = typeof parsed.sourceRoot === 'string' ? parsed.sourceRoot : ''
         if (Array.isArray(parsed.sources)) {
           for (const originalSource of parsed.sources) {
-            const resolved = resolveSourceMapOriginalPath(originalSource, asset.mapDir, repositoryRoot)
+            const resolved = resolveSourceMapOriginalPath(originalSource, asset.mapDir, repositoryRoot, sourceRoot)
             if (isRepositorySourceFile(resolved, repositoryRoot, excludedPaths)) {
               sources.add(resolved)
             }
@@ -530,6 +619,7 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
       if (asset.sourceMap === undefined) {
         try {
           const parsed = JSON.parse(asset.rawMap)
+          asset.sourceRoot = typeof parsed.sourceRoot === 'string' ? parsed.sourceRoot : ''
           asset.sourceMap = new SourceMap(parsed)
           asset.lineOffsets = buildLineStartOffsets(asset.code)
         } catch {
@@ -546,7 +636,12 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
         const mapping = asset.sourceMap.findEntry(line, column)
         const originalSource = mapping?.originalSource
         if (!originalSource) continue
-        const resolved = resolveSourceMapOriginalPath(originalSource, asset.mapDir, repositoryRoot)
+        const resolved = resolveSourceMapOriginalPath(
+          originalSource,
+          asset.mapDir,
+          repositoryRoot,
+          asset.sourceRoot
+        )
         if (isRepositorySourceFile(resolved, repositoryRoot, excludedPaths)) {
           coveredFiles.add(resolved)
         }
@@ -756,6 +851,7 @@ module.exports = {
   globPatternToRegExp,
   isDebugEnabled,
   isRepositorySourceFile,
+  isRstestWorkerEntry,
   itrSkippedSuitesCh,
   knownTestsCh,
   libraryConfigCh,
@@ -768,6 +864,7 @@ module.exports = {
   sessionFinishCh,
   sessionStartCh,
   skippableSuitesCh,
+  stripDatadogBootstrapFromExecArgv,
   stripDatadogBootstrapFromNodeOptions,
   testErrorCh,
   testFinishTimeCh,

@@ -1,6 +1,8 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
@@ -16,17 +18,35 @@ const {
   DD_CAPABILITIES_TEST_MANAGEMENT_QUARANTINE,
 } = require('../../dd-trace/src/plugins/util/test')
 const {
+  instrumentGenerateCoverage,
+  instrumentRunTests,
+} = require('../../datadog-instrumentations/src/rstest-main')
+const {
+  coverageReportCh,
   createSourceMapCoverageResolver,
   getRstestCommand,
   getRstestTestName,
   globPatternToRegExp,
   isDebugEnabled,
   isRepositorySourceFile,
+  isRstestWorkerEntry,
+  libraryConfigCh,
   mapRstestStatus,
   normalizeFilePath,
   normalizeRstestError,
   realpath,
+  sessionConfigCh,
+  sessionFinishCh,
+  sessionStartCh,
+  stripDatadogBootstrapFromExecArgv,
   stripDatadogBootstrapFromNodeOptions,
+  testErrorCh,
+  testManagementTestsCh,
+  testPassCh,
+  testSkipCh,
+  testStartCh,
+  testSuiteFinishCh,
+  testSuiteStartCh,
   toFilesystemPath,
 } = require('../../datadog-instrumentations/src/rstest-util')
 
@@ -46,12 +66,45 @@ describe('datadog-plugin-rstest utilities', () => {
   })
 
   describe('mapRstestStatus', () => {
-    it('maps Rstest statuses to Datadog statuses', () => {
+    it('maps Rstest 0.x and 1.x statuses to Datadog statuses', () => {
       assert.strictEqual(mapRstestStatus('pass'), 'pass')
+      assert.strictEqual(mapRstestStatus('passed'), 'pass')
       assert.strictEqual(mapRstestStatus('fail'), 'fail')
+      assert.strictEqual(mapRstestStatus('failed'), 'fail')
       assert.strictEqual(mapRstestStatus('skip'), 'skip')
+      assert.strictEqual(mapRstestStatus('skipped'), 'skip')
       assert.strictEqual(mapRstestStatus('todo'), 'skip')
       assert.strictEqual(mapRstestStatus(undefined), 'skip')
+    })
+  })
+
+  describe('worker entrypoint and execArgv helpers', () => {
+    it('matches only Rstest test worker entrypoints', () => {
+      assert.strictEqual(isRstestWorkerEntry('/repo/node_modules/@rstest/core/dist/worker.js'), true)
+      const workerUrl = pathToFileURL('/repo/node_modules/@rstest/core/dist/worker.mjs').href
+      assert.strictEqual(isRstestWorkerEntry(workerUrl), true)
+      assert.strictEqual(isRstestWorkerEntry('/repo/node_modules/@rstest/core/dist/globalSetupWorker.js'), false)
+      assert.strictEqual(isRstestWorkerEntry('/repo/scripts/service.js'), false)
+      assert.strictEqual(isRstestWorkerEntry(''), false)
+      assert.strictEqual(isRstestWorkerEntry(undefined), false)
+    })
+
+    it('strips dd-trace preload flags from execArgv while preserving user flags', () => {
+      const result = stripDatadogBootstrapFromExecArgv([
+        '--experimental-vm-modules',
+        '--import',
+        'dd-trace/register.js',
+        '-r',
+        'dd-trace/ci/init',
+        '--require=dd-trace/init',
+        '--require=/other/preload.js',
+      ])
+      assert.deepStrictEqual(result, [
+        '--experimental-vm-modules',
+        '--require=/other/preload.js',
+      ])
+      const untouched = ['--experimental-vm-modules']
+      assert.strictEqual(stripDatadogBootstrapFromExecArgv(untouched), untouched)
     })
   })
 
@@ -220,6 +273,35 @@ describe('datadog-plugin-rstest utilities', () => {
       assert.deepStrictEqual(resolver.getStaticEntryFiles(''), [])
     })
 
+    it('applies sourceRoot in both static and V8 coverage resolution', () => {
+      const repoRoot = '/repo'
+      const distPath = '/repo/dist/test.js'
+      const resolver = createSourceMapCoverageResolver(repoRoot)
+      const code = 'export const a = 1;\nexport const b = 2;\n'
+      const sourceMap = JSON.stringify({
+        version: 3,
+        sourceRoot: '../src',
+        sources: ['math.ts', pathToFileURL('/repo/lib/abs.ts').href],
+        names: [],
+        mappings: 'AAAA;ACAA',
+      })
+
+      resolver.registerAsset(distPath, code, sourceMap)
+      const resolved = resolver.resolveCoverageEntries([
+        { url: pathToFileURL(distPath).href, offsets: [0, 20] },
+      ])
+      assert.deepStrictEqual(
+        resolved.sort(),
+        [path.resolve(repoRoot, 'lib/abs.ts'), path.resolve(repoRoot, 'src/math.ts')].sort()
+      )
+
+      resolver.registerEntryAssets('/repo/test/math.test.ts', [distPath])
+      assert.deepStrictEqual(
+        resolver.getStaticEntryFiles('/repo/test/math.test.ts').sort(),
+        [path.resolve(repoRoot, 'lib/abs.ts'), path.resolve(repoRoot, 'src/math.ts')].sort()
+      )
+    })
+
     it('excludes node_modules, .rstest-temp, .rstest-virtual, and explicitly excluded paths', () => {
       const repoRoot = '/repo'
       const excluded = new Set(['/repo/ci/rstest-setup.mjs'])
@@ -294,6 +376,493 @@ describe('datadog-plugin-rstest utilities', () => {
       assert.strictEqual(caps[DD_CAPABILITIES_TEST_MANAGEMENT_ATTEMPT_TO_FIX], undefined)
       assert.strictEqual(caps[DD_CAPABILITIES_FAILED_TEST_REPLAY], undefined)
       assert.strictEqual(caps[DD_CAPABILITIES_IMPACTED_TESTS], '1')
+    })
+  })
+
+  describe('instrumentRunTests reporter and lifecycle behavior', () => {
+    function setupMockChannels (opts = {}) {
+      const recorded = {
+        suites: [],
+        tests: [],
+        sessions: [],
+        coverageUploads: [],
+      }
+      const unsubs = []
+      const sub = (ch, fn) => {
+        ch.subscribe(fn)
+        unsubs.push(() => ch.unsubscribe(fn))
+      }
+
+      sub(sessionStartCh, () => {})
+      sub(libraryConfigCh, ({ onDone }) => onDone({
+        libraryConfig: {
+          isTestManagementEnabled: Boolean(opts.isTestManagementEnabled),
+          isCoverageReportUploadEnabled: Boolean(opts.isCoverageReportUploadEnabled),
+        },
+        repositoryRoot: opts.repositoryRoot || '/repo',
+      }))
+      sub(sessionConfigCh, ({ onDone }) => onDone({
+        testSessionId: '1',
+        testModuleId: '2',
+        repositoryRoot: opts.repositoryRoot || '/repo',
+      }))
+      sub(testManagementTestsCh, ({ onDone }) => onDone({
+        testManagementTests: opts.testManagementTests || {},
+      }))
+      sub(testSuiteStartCh, (ctx) => {
+        const entry = { ctx: { ...ctx }, status: null }
+        recorded.suites.push(entry)
+        ctx.currentStore = { testSuiteSpan: entry }
+      })
+      sub(testSuiteFinishCh, ({ testSuiteSpan, status }) => {
+        if (testSuiteSpan) testSuiteSpan.status = status
+      })
+      sub(testStartCh, (ctx) => {
+        const entry = { ctx: { ...ctx }, outcome: null, finalStatus: null, error: null }
+        recorded.tests.push(entry)
+        ctx.currentStore = { span: entry }
+      })
+      sub(testPassCh, ({ span, finalStatus }) => {
+        if (span) {
+          span.outcome = 'pass'
+          span.finalStatus = finalStatus
+        }
+      })
+      sub(testSkipCh, ({ span, finalStatus }) => {
+        if (span) {
+          span.outcome = 'skip'
+          span.finalStatus = finalStatus
+        }
+      })
+      sub(testErrorCh, ({ span, error, finalStatus, hasFailedAllRetries }) => {
+        if (span) {
+          span.outcome = 'fail'
+          span.error = error
+          span.finalStatus = finalStatus
+          span.hasFailedAllRetries = hasFailedAllRetries
+        }
+      })
+      sub(coverageReportCh, ({ rootDir, generatedFiles, onDone }) => {
+        recorded.coverageUploads.push({ rootDir, generatedFiles })
+        onDone()
+      })
+      sub(sessionFinishCh, (payload) => {
+        recorded.sessions.push(payload)
+        payload.onDone()
+      })
+
+      return {
+        recorded,
+        cleanup () {
+          for (const unsub of unsubs) unsub()
+        },
+      }
+    }
+
+    it('normalizes Rstest 1.0 statuses and resolves multi-browser project labels in mixed runs', async () => {
+      const harness = setupMockChannels({
+        isTestManagementEnabled: true,
+        testManagementTests: {
+          rstest: {
+            'web/app.test.ts': {
+              'browser failure': { properties: { quarantined: true } },
+            },
+          },
+        },
+      })
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters.at(-1)
+            reporter.onTestFileResult({
+              project: 'web (firefox)',
+              testPath: '/repo/web/app.test.ts',
+              status: 'failed',
+              duration: 25,
+              results: [
+                {
+                  name: 'browser pass',
+                  testPath: '/repo/web/app.test.ts',
+                  status: 'passed',
+                  duration: 10,
+                },
+                {
+                  name: 'browser failure',
+                  testPath: '/repo/web/app.test.ts',
+                  status: 'failed',
+                  duration: 15,
+                  errors: [{ message: 'real browser fail' }],
+                },
+                {
+                  name: 'browser skip',
+                  testPath: '/repo/web/app.test.ts',
+                  status: 'skipped',
+                  duration: 0,
+                },
+              ],
+            })
+            reporter.onTestFileResult({
+              project: 'web (mobile)',
+              testPath: '/repo/web/mobile.test.ts',
+              status: 'passed',
+              duration: 12,
+              results: [
+                {
+                  name: 'mobile pass',
+                  testPath: '/repo/web/mobile.test.ts',
+                  status: 'passed',
+                  duration: 12,
+                },
+              ],
+            })
+            await reporter.onTestRunEnd({ results: [], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(exportsObj)
+
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: {},
+          projects: [
+            { name: 'node-unit', rootPath: '/repo', normalizedConfig: {} },
+            {
+              name: 'web',
+              rootPath: '/repo',
+              normalizedConfig: {
+                browser: {
+                  enabled: true,
+                  provider: 'playwright',
+                  instances: [
+                    { browserName: 'chromium' },
+                    { browserName: 'firefox' },
+                    { name: 'mobile', browserName: 'webkit' },
+                  ],
+                },
+              },
+            },
+          ],
+        })
+
+        assert.strictEqual(harness.recorded.suites.length, 2)
+        assert.strictEqual(harness.recorded.suites[0].ctx.isBrowserMode, true)
+        assert.strictEqual(harness.recorded.suites[0].ctx.browserName, 'firefox')
+        assert.strictEqual(harness.recorded.suites[0].ctx.browserProjectName, 'web (firefox)')
+        assert.strictEqual(harness.recorded.suites[0].status, 'fail')
+
+        assert.strictEqual(harness.recorded.suites[1].ctx.isBrowserMode, true)
+        assert.strictEqual(harness.recorded.suites[1].ctx.browserName, 'webkit')
+        assert.strictEqual(harness.recorded.suites[1].ctx.browserProjectName, 'web (mobile)')
+        assert.strictEqual(harness.recorded.suites[1].status, 'pass')
+
+        const byName = new Map(harness.recorded.tests.map(t => [t.ctx.testName, t]))
+        assert.strictEqual(byName.get('browser pass').outcome, 'pass')
+        assert.strictEqual(byName.get('browser pass').finalStatus, 'pass')
+        // Browser project must not apply Node-only Test Management quarantine.
+        assert.strictEqual(byName.get('browser failure').outcome, 'fail')
+        assert.strictEqual(byName.get('browser failure').finalStatus, 'fail')
+        assert.strictEqual(byName.get('browser failure').ctx.isQuarantined, false)
+        assert.strictEqual(byName.get('browser skip').outcome, 'skip')
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('keeps reporting active across watch cycles and defers session finalization until close', async () => {
+      const harness = setupMockChannels()
+      try {
+        let reporterRef
+        const exportsObj = {
+          async runTests (context) {
+            reporterRef = context.reporters.at(-1)
+            await reporterRef.onTestRunStart?.()
+            reporterRef.onTestFileStart({ project: 'rstest', testPath: '/repo/a.test.ts' })
+            reporterRef.onTestFileResult({
+              project: 'rstest',
+              testPath: '/repo/a.test.ts',
+              status: 'failed',
+              duration: 5,
+              results: [{ name: 't1', testPath: '/repo/a.test.ts', status: 'failed', errors: [{ message: 'fail 1' }] }],
+            })
+            await reporterRef.onTestRunEnd({ results: [], unhandledErrors: [] })
+
+            context.closeWatchSession = async () => {
+              await reporterRef.onExit()
+            }
+          },
+        }
+        instrumentRunTests(exportsObj)
+
+        const context = {
+          command: 'watch',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        }
+        await exportsObj.runTests(context)
+
+        // Session must remain open after watch startup returns, with worker config still on disk.
+        assert.strictEqual(harness.recorded.sessions.length, 0)
+        assert.ok(fs.existsSync(context.workerEnv.DD_RSTEST_CONFIG_FILE))
+
+        // Cycle 2 reruns the exact same project + testPath and must NOT be discarded.
+        await reporterRef.onTestRunStart?.()
+        const configFileDuringCycle2 = fs.existsSync(context.workerEnv.DD_RSTEST_CONFIG_FILE)
+        reporterRef.onTestFileStart({ project: 'rstest', testPath: '/repo/a.test.ts' })
+        reporterRef.onTestFileResult({
+          project: 'rstest',
+          testPath: '/repo/a.test.ts',
+          status: 'passed',
+          duration: 4,
+          results: [{ name: 't1', testPath: '/repo/a.test.ts', status: 'passed' }],
+        })
+        await reporterRef.onTestRunEnd({ results: [], unhandledErrors: [] })
+
+        assert.strictEqual(configFileDuringCycle2, true)
+        assert.strictEqual(harness.recorded.suites.length, 2)
+        assert.strictEqual(harness.recorded.suites[0].status, 'fail')
+        assert.strictEqual(harness.recorded.suites[1].status, 'pass')
+        assert.strictEqual(harness.recorded.tests.length, 2)
+        assert.strictEqual(harness.recorded.sessions.length, 0)
+
+        await context.closeWatchSession()
+        assert.strictEqual(harness.recorded.sessions.length, 1)
+        assert.strictEqual(harness.recorded.sessions[0].status, 'pass')
+        assert.strictEqual(fs.existsSync(context.workerEnv.DD_RSTEST_CONFIG_FILE), false)
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('reconciles coverage upload only for reports written during the active run', async () => {
+      const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-rstest-cov-unit-'))
+      const covDir = path.join(tempRoot, 'coverage')
+      fs.mkdirSync(covDir, { recursive: true })
+      const staleFile = path.join(covDir, 'cobertura-coverage.xml')
+      const freshFile = path.join(covDir, 'lcov.info')
+      fs.writeFileSync(staleFile, '<coverage/>')
+
+      const harness = setupMockChannels({
+        isCoverageReportUploadEnabled: true,
+        repositoryRoot: tempRoot,
+      })
+      try {
+        const genExports = {
+          async generateCoverage (_context, _map, provider) {
+            await provider.generateReports()
+          },
+        }
+        instrumentGenerateCoverage(genExports)
+
+        const runExports = {
+          async runTests (context) {
+            if (context._writeFreshCoverage) {
+              await genExports.generateCoverage(
+                context,
+                { getCoverageSummary: () => ({ lines: { pct: 88.5 } }) },
+                {
+                  async generateReports () {
+                    fs.writeFileSync(freshFile, 'TN:\nSF:src/a.js\nend_of_record\n')
+                  },
+                }
+              )
+            }
+          },
+        }
+        instrumentRunTests(runExports)
+
+        // Run 1: generateCoverage NOT called (e.g. reportOnFailure: false on failed run) -> 0 uploads.
+        await runExports.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: tempRoot,
+          reporters: [],
+          normalizedConfig: { coverage: { enabled: true, clean: false, reportOnFailure: false } },
+          projects: [{ name: 'rstest', rootPath: tempRoot, normalizedConfig: {} }],
+          _writeFreshCoverage: false,
+        })
+        assert.strictEqual(harness.recorded.coverageUploads.length, 0)
+
+        // Run 2: generateCoverage writes fresh lcov.info -> only fresh lcov.info uploaded, not stale XML.
+        await runExports.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: tempRoot,
+          reporters: [],
+          normalizedConfig: { coverage: { enabled: true, clean: false } },
+          projects: [{ name: 'rstest', rootPath: tempRoot, normalizedConfig: {} }],
+          _writeFreshCoverage: true,
+        })
+        assert.strictEqual(harness.recorded.coverageUploads.length, 1)
+        assert.deepStrictEqual(harness.recorded.coverageUploads[0].generatedFiles, [freshFile])
+      } finally {
+        harness.cleanup()
+        fs.rmSync(tempRoot, { recursive: true, force: true })
+      }
+    })
+
+    it('reconciles native retryErrors with and without worker records without duplicates', async () => {
+      const harness = setupMockChannels()
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters.at(-1)
+            const now = Date.now()
+            reporter.onTestFileResult({
+              project: 'rstest',
+              testPath: '/repo/retry.test.ts',
+              status: 'passed',
+              duration: 20,
+              results: [
+                {
+                  name: 'setup failed then body passed (worker has only body)',
+                  testPath: '/repo/retry.test.ts',
+                  status: 'passed',
+                  retryCount: 1,
+                  retryErrors: [{ message: 'beforeEach setup failed', retryCount: 0 }],
+                  meta: {
+                    __ddTestOptMeta: { mode: 'normal' },
+                    __ddTestOptAttempts: [
+                      {
+                        startTime: now,
+                        finishTime: now + 5,
+                        status: 'pass',
+                        retryIndex: 0,
+                        runnerRetryCount: 1,
+                      },
+                    ],
+                  },
+                },
+                {
+                  name: 'fallback retryErrors without worker records',
+                  testPath: '/repo/retry.test.ts',
+                  status: 'passed',
+                  duration: 15,
+                  retryCount: 1,
+                  retryErrors: [{ message: 'fallback setup failed', retryCount: 0 }],
+                },
+              ],
+            })
+            await reporter.onTestRunEnd({ results: [], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+
+        const withWorker = harness.recorded.tests.filter(
+          t => t.ctx.testName === 'setup failed then body passed (worker has only body)'
+        )
+        assert.strictEqual(withWorker.length, 2)
+        assert.strictEqual(withWorker[0].outcome, 'fail')
+        assert.strictEqual(withWorker[0].ctx.isRetry, false)
+        assert.strictEqual(withWorker[0].error.message, 'beforeEach setup failed')
+        assert.strictEqual(withWorker[1].outcome, 'pass')
+        assert.strictEqual(withWorker[1].ctx.isRetry, true)
+        assert.strictEqual(withWorker[1].finalStatus, 'pass')
+
+        const fallback = harness.recorded.tests.filter(
+          t => t.ctx.testName === 'fallback retryErrors without worker records'
+        )
+        assert.strictEqual(fallback.length, 2)
+        assert.strictEqual(fallback[0].outcome, 'fail')
+        assert.strictEqual(fallback[0].ctx.isRetry, false)
+        assert.strictEqual(fallback[1].outcome, 'pass')
+        assert.strictEqual(fallback[1].ctx.isRetry, true)
+        assert.strictEqual(fallback[1].finalStatus, 'pass')
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('resets exitCode only when every failure is quarantined and preserves unrelated runner errors', async () => {
+      const harness = setupMockChannels({
+        isTestManagementEnabled: true,
+        testManagementTests: {
+          rstest: {
+            'q.test.ts': {
+              'quarantined hook fail': { properties: { quarantined: true } },
+            },
+          },
+        },
+      })
+      try {
+        const makeExitCode = () => {
+          let current = 0
+          return {
+            get current () { return current },
+            raise (code) { if (code > current) current = code },
+            reset () { current = 0 },
+          }
+        }
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters.at(-1)
+            const fileResult = {
+              project: 'rstest',
+              testPath: '/repo/q.test.ts',
+              status: 'failed',
+              duration: 5,
+              results: [
+                {
+                  name: 'quarantined hook fail',
+                  testPath: '/repo/q.test.ts',
+                  status: 'failed',
+                  errors: [{ message: 'hook threw' }],
+                },
+              ],
+            }
+            reporter.onTestFileResult(fileResult)
+            context.exitCode.raise(1)
+            await reporter.onTestRunEnd({
+              results: [fileResult],
+              unhandledErrors: context._unhandledErrors || [],
+            })
+          },
+        }
+        instrumentRunTests(exportsObj)
+
+        // Only quarantined test failed -> exitCode reset to 0 and session status is pass.
+        const exitCode1 = makeExitCode()
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          exitCode: exitCode1,
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+        assert.strictEqual(exitCode1.current, 0)
+        assert.strictEqual(harness.recorded.sessions.at(-1).status, 'skip')
+
+        // Unhandled runner error present -> exitCode stays 1 and session status is fail.
+        const exitCode2 = makeExitCode()
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          exitCode: exitCode2,
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+          _unhandledErrors: [{ message: 'worker crashed' }],
+        })
+        assert.strictEqual(exitCode2.current, 1)
+        assert.strictEqual(harness.recorded.sessions.at(-1).status, 'fail')
+      } finally {
+        harness.cleanup()
+      }
     })
   })
 })
