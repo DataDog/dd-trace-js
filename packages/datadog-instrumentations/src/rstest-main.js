@@ -35,6 +35,7 @@ const {
   modifiedFilesCh,
   normalizeFilePath,
   normalizeRstestError,
+  parseWorkerInvalidExecArgvError,
   realpath,
   sessionConfigCh,
   sessionFinishCh,
@@ -42,6 +43,8 @@ const {
   skippableSuitesCh,
   stripDatadogBootstrapFromExecArgv,
   stripDatadogBootstrapFromNodeOptions,
+  stripFlagsFromExecArgv,
+  stripFlagsFromNodeOptions,
   testErrorCh,
   testManagementTestsCh,
   testPassCh,
@@ -57,6 +60,8 @@ const RSTEST_WORKER_ENV = 'DD_RSTEST_WORKER'
 const RSTEST_CONFIG_FILE_ENV = 'DD_RSTEST_CONFIG_FILE'
 const RSTEST_SOURCEMAP_PLUGIN_NAME = 'datadog:rstest-tia-coverage-sourcemaps'
 const KNOWN_BROWSER_NAMES = new Set(['chromium', 'firefox', 'webkit'])
+const FATAL_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGTSTP']
+const MAX_WORKER_FLAG_STRIP_RETRIES = 32
 
 const childProcessStartCh = channel('tracing:datadog:child_process:execution:start')
 
@@ -81,7 +86,7 @@ function getProcessEnv () {
  * without mutating the host `process.env`.
  *
  * @param {Record<string, unknown>} existingOptions
- * @returns {Record<string, unknown>}
+ * @returns {{ options: Record<string, unknown>, rewroteNodeOptions: boolean, rewroteExecArgv: boolean }}
  */
 function sanitizeRstestWorkerOptions (existingOptions) {
   const baseEnv = existingOptions.env && typeof existingOptions.env === 'object'
@@ -89,7 +94,9 @@ function sanitizeRstestWorkerOptions (existingOptions) {
     : getProcessEnv()
 
   const nextEnv = { ...baseEnv }
-  const strippedNodeOptions = stripDatadogBootstrapFromNodeOptions(nextEnv.NODE_OPTIONS)
+  const originalNodeOptions = nextEnv.NODE_OPTIONS
+  const strippedNodeOptions = stripDatadogBootstrapFromNodeOptions(originalNodeOptions)
+  const rewroteNodeOptions = strippedNodeOptions !== originalNodeOptions
   if (strippedNodeOptions !== undefined) {
     nextEnv.NODE_OPTIONS = strippedNodeOptions
   }
@@ -99,15 +106,23 @@ function sanitizeRstestWorkerOptions (existingOptions) {
     ...existingOptions,
     env: nextEnv,
   }
+  let rewroteExecArgv = false
   if (Array.isArray(existingOptions.execArgv)) {
-    nextOptions.execArgv = stripDatadogBootstrapFromExecArgv(existingOptions.execArgv)
+    const strippedExecArgv = stripDatadogBootstrapFromExecArgv(existingOptions.execArgv)
+    nextOptions.execArgv = strippedExecArgv
+    rewroteExecArgv = strippedExecArgv !== existingOptions.execArgv
   } else if (Array.isArray(process.execArgv)) {
     const strippedHostExecArgv = stripDatadogBootstrapFromExecArgv(process.execArgv)
     if (strippedHostExecArgv.length !== process.execArgv.length) {
       nextOptions.execArgv = strippedHostExecArgv
+      rewroteExecArgv = true
     }
   }
-  return nextOptions
+  return {
+    options: nextOptions,
+    rewroteNodeOptions,
+    rewroteExecArgv,
+  }
 }
 
 /**
@@ -126,7 +141,7 @@ function onChildProcessStart (ctx) {
   const existingOptions = ctx.callArgs[optionsIndex] && typeof ctx.callArgs[optionsIndex] === 'object'
     ? /** @type {Record<string, unknown>} */ (ctx.callArgs[optionsIndex])
     : {}
-  const nextOptions = sanitizeRstestWorkerOptions(existingOptions)
+  const { options: nextOptions } = sanitizeRstestWorkerOptions(existingOptions)
 
   ctx.callArgs[optionsIndex] = nextOptions
   ctx.options = nextOptions
@@ -143,9 +158,48 @@ function installWorkerThreadsIsolation () {
         const existingOptions = args[1] && typeof args[1] === 'object'
           ? /** @type {Record<string, unknown>} */ (args[1])
           : {}
-        const nextOptions = sanitizeRstestWorkerOptions(existingOptions)
-        const nextArgs = [args[0], nextOptions, ...args.slice(2)]
-        return Reflect.construct(Target, nextArgs, ctorTarget)
+        const sanitized = sanitizeRstestWorkerOptions(existingOptions)
+        let currentOptions = sanitized.options
+        for (let attempt = 0; attempt <= MAX_WORKER_FLAG_STRIP_RETRIES; attempt++) {
+          try {
+            const nextArgs = [args[0], currentOptions, ...args.slice(2)]
+            return Reflect.construct(Target, nextArgs, ctorTarget)
+          } catch (err) {
+            const rejected = parseWorkerInvalidExecArgvError(err)
+            if (!rejected || attempt === MAX_WORKER_FLAG_STRIP_RETRIES) {
+              throw err
+            }
+            if (
+              rejected.target === 'nodeOptions' &&
+              sanitized.rewroteNodeOptions &&
+              currentOptions.env &&
+              typeof currentOptions.env === 'object'
+            ) {
+              const currentEnv = /** @type {Record<string, string|undefined>} */ (currentOptions.env)
+              const stripped = stripFlagsFromNodeOptions(currentEnv.NODE_OPTIONS, rejected.flags)
+              if (!stripped.removed) throw err
+              currentOptions = {
+                ...currentOptions,
+                env: { ...currentEnv, NODE_OPTIONS: stripped.value },
+              }
+              continue
+            }
+            if (
+              rejected.target === 'execArgv' &&
+              sanitized.rewroteExecArgv &&
+              Array.isArray(currentOptions.execArgv)
+            ) {
+              const stripped = stripFlagsFromExecArgv(currentOptions.execArgv, rejected.flags)
+              if (!stripped.removed) throw err
+              currentOptions = {
+                ...currentOptions,
+                execArgv: stripped.value,
+              }
+              continue
+            }
+            throw err
+          }
+        }
       }
       return Reflect.construct(Target, args, ctorTarget)
     },
@@ -639,7 +693,7 @@ function collectCompiledOutputRoots (context, projects) {
  *   runState: object,
  *   coverageResolver: ReturnType<typeof createSourceMapCoverageResolver>,
  *   nonTestPaths: Set<string>,
- *   parallelWrappedSetupPaths?: Set<string>,
+ *   parallelWrappedSetupByProject?: Map<object, Set<string>>,
  *   tempConfig: { tempDir: string, configPath: string } | null,
  *   workerConfigPayload: object,
  *   earlyFlakeDetectionFaultyThreshold?: number,
@@ -651,7 +705,7 @@ function createTestOptimizationPlugin ({
   runState,
   coverageResolver,
   nonTestPaths,
-  parallelWrappedSetupPaths,
+  parallelWrappedSetupByProject,
   tempConfig,
   workerConfigPayload,
   earlyFlakeDetectionFaultyThreshold,
@@ -659,21 +713,36 @@ function createTestOptimizationPlugin ({
   return {
     name: RSTEST_SOURCEMAP_PLUGIN_NAME,
     setup (api) {
-      if (parallelWrappedSetupPaths && parallelWrappedSetupPaths.size > 0 && typeof api.transform === 'function') {
-        api.transform({
-          test: (resourcePath) => {
-            if (typeof resourcePath !== 'string' || !resourcePath) return false
-            if (parallelWrappedSetupPaths.has(normalizeFilePath(resourcePath))) return true
-            return parallelWrappedSetupPaths.has(normalizeFilePath(realpath(resourcePath)))
-          },
-        }, ({ code }) => ({
-          code: `${code}\n` +
-            'if (typeof __webpack_require__ !== \'undefined\' && ' +
-            'typeof __webpack_require__.rstest_register_setup_id === \'function\' && ' +
-            'typeof __webpack_module__ !== \'undefined\' && __webpack_module__.id != null) {\n' +
-            '  __webpack_require__.rstest_register_setup_id(__webpack_module__.id);\n' +
-            '}\n',
-        }))
+      if (
+        parallelWrappedSetupByProject &&
+        parallelWrappedSetupByProject.size > 0 &&
+        typeof api.transform === 'function'
+      ) {
+        for (const [ownerProject, pathSet] of parallelWrappedSetupByProject.entries()) {
+          if (!pathSet || pathSet.size === 0) continue
+          const ownerEnvName = ownerProject?.environmentName || ownerProject?.name || ''
+          api.transform({
+            ...(ownerEnvName ? { environments: [ownerEnvName] } : undefined),
+            test: (resourcePath) => {
+              if (typeof resourcePath !== 'string' || !resourcePath) return false
+              if (pathSet.has(normalizeFilePath(resourcePath))) return true
+              return pathSet.has(normalizeFilePath(realpath(resourcePath)))
+            },
+          }, ({ code, environment }) => {
+            const liveOwnerEnv = ownerProject?.environmentName || ownerProject?.name || ownerEnvName
+            if (liveOwnerEnv && environment?.name && environment.name !== liveOwnerEnv) {
+              return { code }
+            }
+            return {
+              code: `${code}\n` +
+                'if (typeof __webpack_require__ !== \'undefined\' && ' +
+                'typeof __webpack_require__.rstest_register_setup_id === \'function\' && ' +
+                'typeof __webpack_module__ !== \'undefined\' && __webpack_module__.id != null) {\n' +
+                '  __webpack_require__.rstest_register_setup_id(__webpack_module__.id);\n' +
+                '}\n',
+            }
+          })
+        }
       }
       if (runState.isSuitesSkippingEnabled || runState.isEarlyFlakeDetectionEnabled) {
         api.modifyRspackConfig({
@@ -1100,6 +1169,48 @@ function getRetryReasonForAttempt (mode, attemptIdx) {
   return 'external'
 }
 
+function normalizedErrorMessage (err) {
+  if (!err) return ''
+  if (typeof err === 'string') return err
+  if (typeof err.message === 'string') return err.message
+  return ''
+}
+
+function runnerErrorsMatch (recordedErr, runnerErr) {
+  if (!recordedErr || !runnerErr) return false
+  const recMsg = normalizedErrorMessage(recordedErr)
+  const runMsg = normalizedErrorMessage(runnerErr)
+  if (!recMsg || !runMsg || recMsg !== runMsg) return false
+  const recName = typeof recordedErr.name === 'string' ? recordedErr.name : ''
+  const runName = typeof runnerErr.name === 'string' ? runnerErr.name : ''
+  return !recName || !runName || recName === runName
+}
+
+function applyMatchedRetryError (group, retryIdx, matchedErr, mode, firstRecordedStart) {
+  if (!matchedErr) return false
+  const existing = group.byRetry.get(retryIdx)
+  if (!existing) {
+    const synthesized = {
+      startTime: group.attempts[0]?.startTime ?? firstRecordedStart,
+      finishTime: group.attempts[0]?.startTime ?? firstRecordedStart,
+      status: 'fail',
+      error: matchedErr,
+      retryIndex: retryIdx,
+      runnerRetryCount: retryIdx,
+      retryReason: getRetryReasonForAttempt(mode, retryIdx),
+    }
+    group.attempts.push(synthesized)
+    group.byRetry.set(retryIdx, synthesized)
+    return true
+  }
+  if (existing.status !== 'fail') {
+    existing.status = 'fail'
+    existing.error = matchedErr
+    return true
+  }
+  return false
+}
+
 function getAttemptRetryKey (attempt, fallbackIdx) {
   if (Number.isInteger(attempt.runnerRetryCount)) return attempt.runnerRetryCount
   return Number.isInteger(attempt.retryIndex) ? attempt.retryIndex : fallbackIdx
@@ -1231,67 +1342,118 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
   } else {
     // Runner passed: every repeat `g` ended with a pass at `g.maxRetry`, so every prior retry
     // index `0 .. g.maxRetry - 1` within repeat `g` necessarily failed at the runner level.
-    /** @type {Array<{ group: object, retryIdx: number }>} */
-    const requiredFailedSlots = []
-    for (const group of groups) {
-      for (let r = 0; r < group.maxRetry; r++) {
-        requiredFailedSlots.push({ group, retryIdx: r })
-      }
-    }
-
-    const remainingNeedsByRetry = new Map()
-    for (const slot of requiredFailedSlots) {
-      remainingNeedsByRetry.set(slot.retryIdx, (remainingNeedsByRetry.get(slot.retryIdx) || 0) + 1)
-    }
-    const remainingErrorsByRetry = new Map()
+    // Partition `indexedErrors` into monotonic chunks (starting a new chunk whenever `retryCount`
+    // returns to 0 after seeing a `retryCount > 0`) and align them against failing repeat groups
+    // so duplicate errors emitted by one repeat never consume another repeat's error.
+    /** @type {Array<{ zeros: Array<object>, byRetry: Map<number, Array<object>> }>} */
+    const errorChunks = []
     for (const err of indexedErrors) {
-      remainingErrorsByRetry.set(err.retryCount, (remainingErrorsByRetry.get(err.retryCount) || 0) + 1)
+      const retryIdx = err.retryCount
+      if (retryIdx === 0) {
+        const lastChunk = errorChunks.at(-1)
+        if (!lastChunk || lastChunk.byRetry.size > 0) {
+          errorChunks.push({ zeros: [err], byRetry: new Map() })
+        } else {
+          lastChunk.zeros.push(err)
+        }
+      } else {
+        let lastChunk = errorChunks.at(-1)
+        if (!lastChunk) {
+          lastChunk = { zeros: [], byRetry: new Map() }
+          errorChunks.push(lastChunk)
+        }
+        let bucket = lastChunk.byRetry.get(retryIdx)
+        if (!bucket) {
+          bucket = []
+          lastChunk.byRetry.set(retryIdx, bucket)
+        }
+        bucket.push(err)
+      }
     }
 
-    let errCursor = 0
-    for (const { group, retryIdx } of requiredFailedSlots) {
-      remainingNeedsByRetry.set(retryIdx, (remainingNeedsByRetry.get(retryIdx) || 1) - 1)
-      let matchedErr = null
-      for (let k = errCursor; k < indexedErrors.length; k++) {
-        if (indexedErrors[k].retryCount === retryIdx) {
-          matchedErr = indexedErrors[k]
-          for (let j = errCursor; j <= k; j++) {
-            const rc = indexedErrors[j].retryCount
-            remainingErrorsByRetry.set(rc, Math.max(0, (remainingErrorsByRetry.get(rc) || 0) - 1))
+    /** @type {Array<Array<object>>} */
+    const groupSlices = []
+    let currentSlice = []
+    for (const group of groups) {
+      if (group.maxRetry <= 0) continue
+      currentSlice.push(group)
+      if (group.maxRetry > 1) {
+        groupSlices.push(currentSlice)
+        currentSlice = []
+      }
+    }
+    if (currentSlice.length > 0) {
+      groupSlices.push(currentSlice)
+    }
+
+    for (let s = 0; s < groupSlices.length && s < errorChunks.length; s++) {
+      const slice = groupSlices[s]
+      const chunk = errorChunks[s]
+      const zeros = chunk.zeros
+      const kCount = slice.length
+      const mCount = zeros.length
+
+      // Anchor any repeat whose worker-recorded retry-0 failure matches an error in `zeros`,
+      // leaving at least one error slot for every remaining repeat in the slice.
+      const anchors = new Array(kCount).fill(-1)
+      let minPos = 0
+      for (let j = 0; j < kCount; j++) {
+        const maxPos = mCount - (kCount - j)
+        const existing = slice[j].byRetry.get(0)
+        if (existing?.status === 'fail' && existing.error && minPos <= maxPos) {
+          let found = -1
+          for (let pos = minPos; pos <= maxPos; pos++) {
+            if (runnerErrorsMatch(existing.error, zeros[pos])) {
+              found = pos
+              break
+            }
           }
-          errCursor = k + 1
-          // Skip additional errors emitted by the same failed attempt when no later group
-          // needs another error at this retry index.
-          while (
-            errCursor < indexedErrors.length &&
-            indexedErrors[errCursor].retryCount === retryIdx &&
-            (remainingErrorsByRetry.get(retryIdx) || 0) > (remainingNeedsByRetry.get(retryIdx) || 0)
-          ) {
-            remainingErrorsByRetry.set(retryIdx, Math.max(0, (remainingErrorsByRetry.get(retryIdx) || 0) - 1))
-            errCursor++
+          if (found !== -1) {
+            anchors[j] = found
+            minPos = found + 1
+            continue
           }
-          break
+        }
+        minPos = Math.min(minPos + 1, mCount)
+      }
+
+      const matchedZeroErrors = new Array(kCount).fill(null)
+      let prevAnchorIdx = -1
+      let prevAnchorPos = -1
+      for (let j = 0; j <= kCount; j++) {
+        const isEnd = j === kCount
+        if (!isEnd && anchors[j] === -1) continue
+        const nextAnchorPos = isEnd ? mCount : anchors[j]
+        if (!isEnd) {
+          matchedZeroErrors[j] = zeros[nextAnchorPos]
+        }
+        const unanchoredStart = prevAnchorIdx + 1
+        const unanchoredCount = j - unanchoredStart
+        const availStart = prevAnchorPos + 1
+        for (let u = 0; u < unanchoredCount; u++) {
+          const pos = availStart + u
+          if (pos < nextAnchorPos) {
+            matchedZeroErrors[unanchoredStart + u] = zeros[pos]
+          }
+        }
+        prevAnchorIdx = j
+        prevAnchorPos = nextAnchorPos
+      }
+
+      for (let j = 0; j < kCount; j++) {
+        if (applyMatchedRetryError(slice[j], 0, matchedZeroErrors[j], mode, firstRecordedStart)) {
+          mutated = true
         }
       }
 
-      const existing = group.byRetry.get(retryIdx)
-      if (!existing && matchedErr) {
-        const synthesized = {
-          startTime: group.attempts[0]?.startTime ?? firstRecordedStart,
-          finishTime: group.attempts[0]?.startTime ?? firstRecordedStart,
-          status: 'fail',
-          error: matchedErr,
-          retryIndex: retryIdx,
-          runnerRetryCount: retryIdx,
-          retryReason: getRetryReasonForAttempt(mode, retryIdx),
+      const finalGroup = slice.at(-1)
+      if (finalGroup && finalGroup.maxRetry > 1) {
+        for (let r = 1; r < finalGroup.maxRetry; r++) {
+          const matchedErr = chunk.byRetry.get(r)?.[0]
+          if (applyMatchedRetryError(finalGroup, r, matchedErr, mode, firstRecordedStart)) {
+            mutated = true
+          }
         }
-        group.attempts.push(synthesized)
-        group.byRetry.set(retryIdx, synthesized)
-        mutated = true
-      } else if (existing && existing.status !== 'fail' && matchedErr) {
-        existing.status = 'fail'
-        existing.error = matchedErr
-        mutated = true
       }
     }
 
@@ -1760,6 +1922,125 @@ function countRunnerFailedTests (context, payload) {
   return failed
 }
 
+function resolveProjectForReportedName (reportedProjectName, context, projectsByName) {
+  const liveProjects = Array.isArray(context?.projects) ? context.projects : []
+  for (const project of liveProjects) {
+    if (project?.name && !projectsByName.has(project.name)) {
+      projectsByName.set(project.name, project)
+    }
+  }
+  if (reportedProjectName) {
+    const exact = projectsByName.get(reportedProjectName) ||
+      liveProjects.find(p => p && (p.name === reportedProjectName || p.environmentName === reportedProjectName))
+    if (exact) return exact
+  }
+  if (liveProjects.length === 1) {
+    return liveProjects[0]
+  }
+  return null
+}
+
+function getProjectSetupEntryPaths (project, context, runState) {
+  const paths = new Set()
+  const baseRoot = project?.rootPath || project?.normalizedConfig?.root || context?.rootPath || process.cwd()
+  const addRaw = (rawList) => {
+    const list = Array.isArray(rawList) ? rawList : (typeof rawList === 'string' ? [rawList] : [])
+    for (const entry of list) {
+      if (typeof entry !== 'string' || !entry || entry.startsWith('data:')) continue
+      paths.add(path.isAbsolute(entry) ? entry : path.resolve(baseRoot, entry))
+    }
+  }
+  if (project) {
+    addRaw(project.normalizedConfig?.setupFiles)
+    addRaw(runState?.originalProjectSetupFiles?.get(project))
+  } else {
+    addRaw(context?.normalizedConfig?.setupFiles)
+  }
+  return [...paths]
+}
+
+function collectRunnableTestIds (nodes, out) {
+  if (!Array.isArray(nodes)) return
+  for (const node of nodes) {
+    if (!node || typeof node !== 'object' || node.runMode === 'skip' || node.runMode === 'todo') continue
+    if (node.type === 'suite') {
+      collectRunnableTestIds(node.tests, out)
+    } else if (node.type === 'case') {
+      out.push(node.testId ?? node.name)
+    }
+  }
+}
+
+function hasUnrunTestsFromBail (context, runState, payload) {
+  const results = Array.isArray(payload?.results) ? payload.results : []
+  const reportedFileKeys = new Set()
+  const reportedTestPaths = new Set()
+
+  for (const fileResult of results) {
+    if (!fileResult?.testPath) continue
+    const fileKey = getFileKey(fileResult.project, fileResult.testPath)
+    reportedFileKeys.add(fileKey)
+    reportedTestPaths.add(normalizeFilePath(fileResult.testPath))
+    reportedTestPaths.add(normalizeFilePath(realpath(fileResult.testPath)))
+
+    const cases = Array.isArray(fileResult.results) ? fileResult.results : []
+    // Pool-level bail returns `{ status: 'skip', results: [] }` before loading or calling onTestFileReady.
+    if (mapRstestStatus(fileResult.status) === 'skip' && cases.length === 0 && !runState.readyFiles.has(fileKey)) {
+      return true
+    }
+
+    const expectedIds = runState.expectedRunnableTestIdsByFile.get(fileKey)
+    if (Array.isArray(expectedIds) && expectedIds.length > 0) {
+      if (cases.length < expectedIds.length) {
+        return true
+      }
+      const reportedIds = new Set()
+      let hasIds = false
+      for (const tc of cases) {
+        if (tc?.testId !== undefined) {
+          hasIds = true
+          reportedIds.add(tc.testId)
+        } else if (typeof tc?.name === 'string') {
+          reportedIds.add(tc.name)
+        }
+      }
+      if (hasIds) {
+        for (const expectedId of expectedIds) {
+          if (!reportedIds.has(expectedId)) {
+            return true
+          }
+        }
+      }
+    }
+  }
+
+  for (const fileKey of runState.readyFiles) {
+    const expectedIds = runState.expectedRunnableTestIdsByFile.get(fileKey)
+    if (Array.isArray(expectedIds) && expectedIds.length > 0 && !reportedFileKeys.has(fileKey)) {
+      return true
+    }
+  }
+
+  if (!runState.isWatchMode && !isOnlyFailuresActive(context)) {
+    const selectedFiles = context?.stateManager?.testFiles
+    if (Array.isArray(selectedFiles) && selectedFiles.length > 0) {
+      const skippedByTia = new Set(runState.skippedSuitesList)
+      for (const entryPath of selectedFiles) {
+        if (typeof entryPath !== 'string' || !entryPath) continue
+        const norm = normalizeFilePath(entryPath)
+        const realNorm = normalizeFilePath(realpath(entryPath))
+        if (reportedTestPaths.has(norm) || reportedTestPaths.has(realNorm)) continue
+        const suitePath = getTestSuitePath(entryPath, runState.repositoryRoot)
+        if (!skippedByTia.has(suitePath)) {
+          return true
+        }
+      }
+    }
+  }
+
+  return false
+}
+
 /**
  * Resets Rstest's exit code when every failure in the run cycle was suppressed by Datadog
  * quarantine and no unrelated runner, bail, file, or coverage errors occurred.
@@ -1783,10 +2064,15 @@ function reconcileQuarantineExitCode (context, runState, payload) {
     return
   }
 
-  // If Rstest's `bail` threshold was reached, execution stopped early leaving later tests
-  // unrun; preserve the failure exit code so CI never reports green on an aborted run.
+  // If Rstest's `bail` threshold was reached AND actually prevented selected tests from
+  // running, preserve the failure exit code so CI never reports green on an aborted run.
   const bail = context?.normalizedConfig?.bail
-  if (typeof bail === 'number' && bail > 0 && countRunnerFailedTests(context, payload) >= bail) {
+  if (
+    typeof bail === 'number' &&
+    bail > 0 &&
+    countRunnerFailedTests(context, payload) >= bail &&
+    hasUnrunTestsFromBail(context, runState, payload)
+  ) {
     return
   }
 
@@ -1849,6 +2135,19 @@ function createDatadogRstestReporter (context, runState, options = {}) {
         fileStartTimes.set(fileKey, Date.now())
         // Allow watch-mode reruns of the same file to be reported in the new cycle.
         runState.reportedFiles.delete(fileKey)
+        runState.readyFiles.delete(fileKey)
+        runState.expectedRunnableTestIdsByFile.delete(fileKey)
+      }
+    },
+
+    onTestFileReady (test) {
+      if (!test?.testPath) return
+      const fileKey = getFileKey(test.project, test.testPath)
+      runState.readyFiles.add(fileKey)
+      if (Array.isArray(test.tests)) {
+        const runnableIds = []
+        collectRunnableTestIds(test.tests, runnableIds)
+        runState.expectedRunnableTestIdsByFile.set(fileKey, runnableIds)
       }
     },
 
@@ -1944,6 +2243,12 @@ function createDatadogRstestReporter (context, runState, options = {}) {
         if (runState.isCodeCoverageEnabled && !browserCtx.isBrowserMode) {
           const rawV8 = fileResult.meta?.__ddTestOptV8Coverage
           const mergedFiles = new Set(runState.coverageResolver.getStaticEntryFiles(testSuiteAbsolutePath))
+          const activeProject = resolveProjectForReportedName(fileResult.project, context, projectsByName)
+          for (const setupPath of getProjectSetupEntryPaths(activeProject, context, runState)) {
+            for (const file of runState.coverageResolver.getStaticEntryFiles(setupPath)) {
+              mergedFiles.add(file)
+            }
+          }
           if (Array.isArray(rawV8)) {
             for (const file of runState.coverageResolver.resolveCoverageEntries(rawV8)) {
               mergedFiles.add(file)
@@ -2000,6 +2305,8 @@ function createDatadogRstestReporter (context, runState, options = {}) {
     reporter.onTestRunStart = function onTestRunStart (payload) {
       if (runState.isWatchMode) {
         runState.reportedFiles.clear()
+        runState.readyFiles.clear()
+        runState.expectedRunnableTestIdsByFile.clear()
         runState.hasAnyFailedSuite = false
         runState.hasAnyPassedSuite = false
         runState.hasAnyQuarantinedSuppressedFailure = false
@@ -2242,6 +2549,8 @@ function instrumentRunTests (exports) {
       coverageGeneratedInRun: false,
       generatedCoverageFiles: [],
       originalProjectSetupFiles: new Map(),
+      readyFiles: new Set(),
+      expectedRunnableTestIdsByFile: new Map(),
       initialProcessExitCode: process.exitCode,
       totalTestCount: 0,
       newTestCount: 0,
@@ -2347,11 +2656,17 @@ function instrumentRunTests (exports) {
     }
 
     const parallelUserSetupPaths = new Set()
-    const parallelWrappedSetupPaths = new Set()
-    const addParallelWrappedSetupPath = (filePath) => {
-      if (typeof filePath !== 'string' || !filePath) return
-      parallelWrappedSetupPaths.add(normalizeFilePath(filePath))
-      parallelWrappedSetupPaths.add(normalizeFilePath(realpath(filePath)))
+    /** @type {Map<object, Set<string>>} */
+    const parallelWrappedSetupByProject = new Map()
+    const addParallelWrappedSetupPath = (ownerProject, filePath) => {
+      if (!ownerProject || typeof filePath !== 'string' || !filePath) return
+      let set = parallelWrappedSetupByProject.get(ownerProject)
+      if (!set) {
+        set = new Set()
+        parallelWrappedSetupByProject.set(ownerProject, set)
+      }
+      set.add(normalizeFilePath(filePath))
+      set.add(normalizeFilePath(realpath(filePath)))
     }
 
     const injectSetupFiles = (cfg, filesToPrepend, parallelOpts) => {
@@ -2384,10 +2699,10 @@ function instrumentRunTests (exports) {
         )
         if (orchestratorPath) {
           excludedCoveragePaths.add(normalizeFilePath(orchestratorPath))
-          addParallelWrappedSetupPath(RSTEST_SETUP_FILE)
+          addParallelWrappedSetupPath(parallelOpts.project, RSTEST_SETUP_FILE)
           for (const userPath of resolvedUserSetupFiles) {
             parallelUserSetupPaths.add(normalizeFilePath(userPath))
-            addParallelWrappedSetupPath(userPath)
+            addParallelWrappedSetupPath(parallelOpts.project, userPath)
           }
           if (parallelOpts.project) {
             runState.originalProjectSetupFiles.set(parallelOpts.project, [...setupFiles])
@@ -2439,37 +2754,57 @@ function instrumentRunTests (exports) {
       activeProjects,
       new Set([...excludedCoveragePaths, ...parallelUserSetupPaths])
     )
-    const needsTestOptPlugin = isCodeCoverageEnabled ||
+    const needsGlobalTestOptPlugin = isCodeCoverageEnabled ||
       isSuitesSkippingEnabled ||
-      isEarlyFlakeDetectionEnabled ||
-      parallelWrappedSetupPaths.size > 0
-    const testOptPlugin = needsTestOptPlugin
-      ? createTestOptimizationPlugin({
-        context,
-        projects: activeProjects,
-        runState,
-        coverageResolver,
-        nonTestPaths,
-        parallelWrappedSetupPaths,
-        tempConfig,
-        workerConfigPayload,
-        earlyFlakeDetectionFaultyThreshold: libraryConfig.earlyFlakeDetectionFaultyThreshold,
-      })
-      : null
+      isEarlyFlakeDetectionEnabled
+    for (const project of activeProjects) {
+      if (project.normalizedConfig?.browser?.enabled || !project.normalizedConfig) continue
+      const projectParallelPaths = parallelWrappedSetupByProject.get(project)
+      if (!needsGlobalTestOptPlugin && (!projectParallelPaths || projectParallelPaths.size === 0)) {
+        continue
+      }
+      if (!Array.isArray(project.normalizedConfig.plugins)) {
+        project.normalizedConfig.plugins = []
+      }
+      const alreadyAdded = project.normalizedConfig.plugins.some(
+        p => p && p.name === RSTEST_SOURCEMAP_PLUGIN_NAME
+      )
+      if (!alreadyAdded) {
+        const scopedParallelMap = projectParallelPaths && projectParallelPaths.size > 0
+          ? new Map([[project, projectParallelPaths]])
+          : undefined
+        project.normalizedConfig.plugins.push(createTestOptimizationPlugin({
+          context,
+          projects: activeProjects,
+          runState,
+          coverageResolver,
+          nonTestPaths,
+          parallelWrappedSetupByProject: scopedParallelMap,
+          tempConfig,
+          workerConfigPayload,
+          earlyFlakeDetectionFaultyThreshold: libraryConfig.earlyFlakeDetectionFaultyThreshold,
+        }))
+      }
+    }
 
-    if (testOptPlugin) {
-      for (const project of activeProjects) {
-        if (!project.normalizedConfig?.browser?.enabled && project.normalizedConfig) {
-          if (!Array.isArray(project.normalizedConfig.plugins)) {
-            project.normalizedConfig.plugins = []
-          }
-          const alreadyAdded = project.normalizedConfig.plugins.some(
-            p => p && p.name === RSTEST_SOURCEMAP_PLUGIN_NAME
-          )
-          if (!alreadyAdded) {
-            project.normalizedConfig.plugins.push(testOptPlugin)
-          }
-        }
+    let interruptedSignal = null
+    let signalObserversInstalled = false
+    const removeSignalObservers = () => {
+      if (!signalObserversInstalled) return
+      signalObserversInstalled = false
+      for (const sig of FATAL_SIGNALS) {
+        process.off(sig, onFatalSignalObserved)
+      }
+    }
+    const onFatalSignalObserved = (sig) => {
+      interruptedSignal = sig
+      // If Rstest has not installed its own signal handler (e.g. early startup), restore
+      // default signal termination instead of swallowing the signal.
+      if (process.listenerCount(sig) <= 1) {
+        removeSignalObservers()
+        try {
+          process.kill(process.pid, sig)
+        } catch {}
       }
     }
 
@@ -2477,6 +2812,7 @@ function instrumentRunTests (exports) {
     const finalizeRun = (runError) => {
       if (finalizePromise) return finalizePromise
       finalizePromise = (async () => {
+        removeSignalObservers()
         exitWorkerEnvIsolation()
         if (tempConfig) {
           cleanupTempDir(tempConfig.tempDir)
@@ -2514,7 +2850,7 @@ function instrumentRunTests (exports) {
         }
 
         const exitCodeValue = getContextExitCode(context)
-        const hasErrors = Boolean(runError || runState.hasAnyFailedSuite || exitCodeValue !== 0)
+        const hasErrors = Boolean(runError || interruptedSignal || runState.hasAnyFailedSuite || exitCodeValue !== 0)
         const emptyReason = resolveEmptySessionReason(context, runState, hasErrors)
         let sessionStatus = 'pass'
         if (hasErrors) {
@@ -2553,7 +2889,10 @@ function instrumentRunTests (exports) {
       workerConfigPayload,
       earlyFlakeDetectionFaultyThreshold: libraryConfig.earlyFlakeDetectionFaultyThreshold,
       onExitSession: async () => {
-        if (keepAliveForWatch) {
+        // Finalize on watch teardown OR on signal-interrupted one-shot CLI shutdown (where Rstest
+        // calls `process.exit()` right after `onExit()`), while leaving normal/startup-error paths
+        // to `finally` so thrown errors are captured on the session span.
+        if (keepAliveForWatch || interruptedSignal || getContextExitCode(context) >= 128) {
           await finalizeRun()
         }
       },
@@ -2565,6 +2904,12 @@ function instrumentRunTests (exports) {
 
     let runError
     enterWorkerEnvIsolation()
+    if (!isWatchMode && !context.embedded) {
+      signalObserversInstalled = true
+      for (const sig of FATAL_SIGNALS) {
+        process.on(sig, onFatalSignalObserved)
+      }
+    }
     try {
       const result = await originalRunTests.apply(this, arguments)
       if (isWatchMode && typeof context.closeWatchSession === 'function') {

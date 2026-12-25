@@ -369,6 +369,130 @@ function stripDatadogBootstrapFromExecArgv (execArgv) {
 }
 
 /**
+ * Normalizes a Node CLI flag token to its canonical hyphenated flag name without value.
+ *
+ * @param {string} token
+ */
+function normalizeNodeFlagName (token) {
+  return token.split('=', 1)[0].replaceAll('_', '-')
+}
+
+/**
+ * Extracts rejected worker-thread flags from a Node `ERR_WORKER_INVALID_EXEC_ARGV` error.
+ *
+ * @param {unknown} err
+ * @returns {{ target: 'nodeOptions' | 'execArgv', flags: string[] } | null}
+ */
+function parseWorkerInvalidExecArgvError (err) {
+  if (
+    !err ||
+    typeof err !== 'object' ||
+    /** @type {{ code?: unknown }} */ (err).code !== 'ERR_WORKER_INVALID_EXEC_ARGV'
+  ) {
+    return null
+  }
+  const message = /** @type {{ message?: unknown }} */ (err).message
+  if (typeof message !== 'string' || !message) return null
+
+  if (message.includes('NODE_OPTIONS')) {
+    const match = /:\s*(-\S+)\s+is not allowed in NODE_OPTIONS/.exec(message)
+    if (match) {
+      return {
+        target: 'nodeOptions',
+        flags: [match[1].replace(/=$/, '')],
+      }
+    }
+    return null
+  }
+
+  const marker = 'invalid execArgv flags:'
+  const markerIdx = message.indexOf(marker)
+  if (markerIdx !== -1) {
+    const rawFlags = message.slice(markerIdx + marker.length).trim()
+    const flags = rawFlags.split(/,\s+(?=-)/).map(s => s.trim()).filter(Boolean)
+    if (flags.length > 0) {
+      return {
+        target: 'execArgv',
+        flags,
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Strips specified flags (and any separate non-flag value token) from a token list.
+ *
+ * @param {string[]} tokens
+ * @param {string[]} rejectedFlags
+ * @returns {{ tokens: string[], removed: boolean }}
+ */
+function stripFlagsFromTokens (tokens, rejectedFlags) {
+  if (!Array.isArray(tokens) || tokens.length === 0 || !Array.isArray(rejectedFlags) || rejectedFlags.length === 0) {
+    return { tokens, removed: false }
+  }
+  const badNames = new Set(rejectedFlags.map(normalizeNodeFlagName))
+  const kept = []
+  let removed = false
+
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+    if (typeof token === 'string' && badNames.has(normalizeNodeFlagName(token))) {
+      removed = true
+      if (
+        !token.includes('=') &&
+        i + 1 < tokens.length &&
+        typeof tokens[i + 1] === 'string' &&
+        !tokens[i + 1].startsWith('-')
+      ) {
+        i++
+      }
+      continue
+    }
+    kept.push(token)
+  }
+  return { tokens: kept, removed }
+}
+
+/**
+ * Removes rejected process-wide flags from a rewritten `NODE_OPTIONS` string for worker threads.
+ *
+ * @param {string|undefined} nodeOptions
+ * @param {string[]} rejectedFlags
+ * @returns {{ value: string|undefined, removed: boolean }}
+ */
+function stripFlagsFromNodeOptions (nodeOptions, rejectedFlags) {
+  if (typeof nodeOptions !== 'string' || !nodeOptions.trim()) {
+    return { value: nodeOptions, removed: false }
+  }
+  const { tokens, removed } = stripFlagsFromTokens(tokenizeNodeOptions(nodeOptions), rejectedFlags)
+  if (!removed) {
+    return { value: nodeOptions, removed: false }
+  }
+  let formatted = ''
+  for (let i = 0; i < tokens.length; i++) {
+    if (i > 0) formatted += ' '
+    formatted += formatNodeOptionToken(tokens[i])
+  }
+  return { value: formatted, removed: true }
+}
+
+/**
+ * Removes rejected process-wide flags from a rewritten `execArgv` array for worker threads.
+ *
+ * @param {string[]|undefined} execArgv
+ * @param {string[]} rejectedFlags
+ * @returns {{ value: string[]|undefined, removed: boolean }}
+ */
+function stripFlagsFromExecArgv (execArgv, rejectedFlags) {
+  if (!Array.isArray(execArgv) || execArgv.length === 0) {
+    return { value: execArgv, removed: false }
+  }
+  const { tokens, removed } = stripFlagsFromTokens(execArgv, rejectedFlags)
+  return { value: removed ? tokens : execArgv, removed }
+}
+
+/**
  * Builds an array of character offsets marking the start of each 0-indexed line in `code`.
  *
  * @param {string} code
@@ -552,10 +676,14 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
   function registerEntryAssets (testFilePath, assetDistPaths) {
     if (!testFilePath || !Array.isArray(assetDistPaths)) return
     const key = normalizeFilePath(testFilePath)
+    const realKey = normalizeFilePath(realpath(testFilePath))
     let sources = staticSourcesByTestFile.get(key)
     if (!sources) {
       sources = new Set()
       staticSourcesByTestFile.set(key, sources)
+    }
+    if (realKey !== key && !staticSourcesByTestFile.has(realKey)) {
+      staticSourcesByTestFile.set(realKey, sources)
     }
 
     for (const distPath of assetDistPaths) {
@@ -584,7 +712,8 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
    */
   function getStaticEntryFiles (testFilePath) {
     if (!testFilePath) return []
-    const sources = staticSourcesByTestFile.get(normalizeFilePath(testFilePath))
+    const sources = staticSourcesByTestFile.get(normalizeFilePath(testFilePath)) ||
+      staticSourcesByTestFile.get(normalizeFilePath(realpath(testFilePath)))
     return sources ? [...sources] : []
   }
 
@@ -860,6 +989,7 @@ module.exports = {
   modifiedFilesCh,
   normalizeFilePath,
   normalizeRstestError,
+  parseWorkerInvalidExecArgvError,
   realpath,
   sessionConfigCh,
   sessionFinishCh,
@@ -867,6 +997,8 @@ module.exports = {
   skippableSuitesCh,
   stripDatadogBootstrapFromExecArgv,
   stripDatadogBootstrapFromNodeOptions,
+  stripFlagsFromExecArgv,
+  stripFlagsFromNodeOptions,
   testErrorCh,
   testFinishTimeCh,
   testManagementTestsCh,

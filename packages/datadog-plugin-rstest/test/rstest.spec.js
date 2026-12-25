@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const workerThreads = require('node:worker_threads')
 
 const RstestPlugin = require('../src')
 const {
@@ -34,12 +35,15 @@ const {
   mapRstestStatus,
   normalizeFilePath,
   normalizeRstestError,
+  parseWorkerInvalidExecArgvError,
   realpath,
   sessionConfigCh,
   sessionFinishCh,
   sessionStartCh,
   stripDatadogBootstrapFromExecArgv,
   stripDatadogBootstrapFromNodeOptions,
+  stripFlagsFromExecArgv,
+  stripFlagsFromNodeOptions,
   testErrorCh,
   testManagementTestsCh,
   testPassCh,
@@ -384,6 +388,7 @@ describe('datadog-plugin-rstest utilities', () => {
     function setupMockChannels (opts = {}) {
       const recorded = {
         suites: [],
+        suiteFinishes: [],
         tests: [],
         sessions: [],
         coverageUploads: [],
@@ -399,6 +404,8 @@ describe('datadog-plugin-rstest utilities', () => {
         libraryConfig: {
           isTestManagementEnabled: Boolean(opts.isTestManagementEnabled),
           isCoverageReportUploadEnabled: Boolean(opts.isCoverageReportUploadEnabled),
+          isItrEnabled: Boolean(opts.isCodeCoverageEnabled),
+          isCodeCoverageEnabled: Boolean(opts.isCodeCoverageEnabled),
         },
         repositoryRoot: opts.repositoryRoot || '/repo',
       }))
@@ -415,8 +422,9 @@ describe('datadog-plugin-rstest utilities', () => {
         recorded.suites.push(entry)
         ctx.currentStore = { testSuiteSpan: entry }
       })
-      sub(testSuiteFinishCh, ({ testSuiteSpan, status }) => {
+      sub(testSuiteFinishCh, ({ testSuiteSpan, status, coverageFiles }) => {
         if (testSuiteSpan) testSuiteSpan.status = status
+        recorded.suiteFinishes.push({ testSuiteSpan, status, coverageFiles })
       })
       sub(testStartCh, (ctx) => {
         const entry = { ctx: { ...ctx }, outcome: null, finalStatus: null, error: null }
@@ -1113,7 +1121,7 @@ describe('datadog-plugin-rstest utilities', () => {
       }
     })
 
-    it('preserves failure exit on quarantine bail and preserves host process.exitCode in embedded runs', async () => {
+    it('preserves failure exit on quarantine bail only with unrun tests and keeps host exitCode', async () => {
       const harness = setupMockChannels({
         isTestManagementEnabled: true,
         testManagementTests: {
@@ -1126,48 +1134,103 @@ describe('datadog-plugin-rstest utilities', () => {
       })
       const savedExitCode = process.exitCode
       try {
-        const exportsObj = {
-          async runTests (context) {
-            const reporter = context.reporters.at(-1)
-            const fileResult = {
-              project: 'rstest',
-              testPath: '/repo/q-bail.test.ts',
-              status: 'failed',
-              duration: 5,
-              results: [
-                {
-                  name: 'quarantined test',
+        const makeExports = ({ readyTests, extraResults = [] }) => {
+          const exportsObj = {
+            async runTests (context) {
+              const reporter = context.reporters.at(-1)
+              const fileResult = {
+                project: 'rstest',
+                testPath: '/repo/q-bail.test.ts',
+                status: 'failed',
+                duration: 5,
+                results: [
+                  {
+                    testId: 't1',
+                    name: 'quarantined test',
+                    testPath: '/repo/q-bail.test.ts',
+                    status: 'failed',
+                    errors: [{ message: 'hook threw' }],
+                  },
+                ],
+              }
+              if (readyTests) {
+                reporter.onTestFileReady({
+                  project: 'rstest',
                   testPath: '/repo/q-bail.test.ts',
-                  status: 'failed',
-                  errors: [{ message: 'hook threw' }],
-                },
-              ],
-            }
-            reporter.onTestFileResult(fileResult)
-            context.exitCode.raise(1)
-            await reporter.onTestRunEnd({ results: [fileResult], unhandledErrors: [] })
-          },
+                  tests: readyTests,
+                })
+              }
+              reporter.onTestFileResult(fileResult)
+              context.exitCode.raise(1)
+              await reporter.onTestRunEnd({ results: [fileResult, ...extraResults], unhandledErrors: [] })
+            },
+          }
+          instrumentRunTests(exportsObj)
+          return exportsObj
         }
-        instrumentRunTests(exportsObj)
 
-        // Bail triggered -> keep exitCode at 1.
-        const exitCodeBail = makeExitCode()
-        await exportsObj.runTests({
+        // Case 1: Bail reached AND a second runnable test case was left unrun -> keep exitCode at 1.
+        const exitCodeBailUnrunCase = makeExitCode()
+        await makeExports({
+          readyTests: [
+            { type: 'case', testId: 't1', name: 'quarantined test', runMode: 'run' },
+            { type: 'case', testId: 't2', name: 'unrun test', runMode: 'run' },
+          ],
+        }).runTests({
           command: 'run',
           version: '1.0.0',
           rootPath: '/repo',
           reporters: [],
-          exitCode: exitCodeBail,
-          stateManager: { getCountOfFailedTests: () => 1 },
+          exitCode: exitCodeBailUnrunCase,
+          stateManager: { getCountOfFailedTests: () => 1, testFiles: ['/repo/q-bail.test.ts'] },
           normalizedConfig: { bail: 1 },
           projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
         })
-        assert.strictEqual(exitCodeBail.current, 1)
+        assert.strictEqual(exitCodeBailUnrunCase.current, 1)
+
+        // Case 2: Bail reached AND a second file was bailed in the pool (skip with no results) -> keep exitCode at 1.
+        const exitCodeBailUnrunFile = makeExitCode()
+        await makeExports({
+          readyTests: [{ type: 'case', testId: 't1', name: 'quarantined test', runMode: 'run' }],
+          extraResults: [{ project: 'rstest', testPath: '/repo/q-other.test.ts', status: 'skip', results: [] }],
+        }).runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          exitCode: exitCodeBailUnrunFile,
+          stateManager: {
+            getCountOfFailedTests: () => 1,
+            testFiles: ['/repo/q-bail.test.ts', '/repo/q-other.test.ts'],
+          },
+          normalizedConfig: { bail: 1 },
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+        assert.strictEqual(exitCodeBailUnrunFile.current, 1)
+
+        // Case 3: Bail threshold reached on the ONLY selected test (0 tests left unrun) -> reset exitCode to 0.
+        const exitCodeBailAllRan = makeExitCode()
+        await makeExports({
+          readyTests: [
+            { type: 'case', testId: 't1', name: 'quarantined test', runMode: 'run' },
+            { type: 'case', testId: 't-skip', name: 'explicitly skipped', runMode: 'skip' },
+          ],
+        }).runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          exitCode: exitCodeBailAllRan,
+          stateManager: { getCountOfFailedTests: () => 1, testFiles: ['/repo/q-bail.test.ts'] },
+          normalizedConfig: { bail: 1 },
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+        assert.strictEqual(exitCodeBailAllRan.current, 0)
 
         // Embedded run with pre-set host process.exitCode = 1 -> do not clear host process.exitCode.
         process.exitCode = 1
         const exitCodeEmbedded = makeExitCode()
-        await exportsObj.runTests({
+        await makeExports({}).runTests({
           command: 'run',
           version: '1.0.0',
           embedded: true,
@@ -1253,6 +1316,359 @@ describe('datadog-plugin-rstest utilities', () => {
         assert.strictEqual(harness.recorded.tests.length, 1)
         assert.strictEqual(harness.recorded.tests[0].ctx.isBrowserMode, true)
         assert.strictEqual(harness.recorded.tests[0].ctx.browserName, 'firefox')
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('keeps duplicate retry errors within their own repeat across three recovering repeats', async () => {
+      const harness = setupMockChannels()
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters.at(-1)
+            reporter.onTestFileResult({
+              project: 'rstest',
+              testPath: '/repo/repeat-dups.test.ts',
+              status: 'passed',
+              duration: 20,
+              results: [
+                {
+                  name: 'three repeats recovering from retry 0 with 2 errors on final repeat',
+                  testPath: '/repo/repeat-dups.test.ts',
+                  status: 'passed',
+                  retryCount: 3,
+                  retryErrors: [
+                    { message: 'repeat-0 setup boom', retryCount: 0 },
+                    { message: 'repeat-1 setup boom', retryCount: 0 },
+                    { message: 'repeat-2 primary boom', retryCount: 0 },
+                    { message: 'repeat-2 teardown boom', retryCount: 0 },
+                  ],
+                  meta: {
+                    __ddTestOptMeta: { mode: 'normal' },
+                    __ddTestOptAttempts: [
+                      {
+                        startTime: 10,
+                        finishTime: 11,
+                        status: 'pass',
+                        retryIndex: 0,
+                        runnerRetryCount: 1,
+                        repeatIndex: 0,
+                      },
+                      {
+                        startTime: 20,
+                        finishTime: 21,
+                        status: 'pass',
+                        retryIndex: 1,
+                        runnerRetryCount: 1,
+                        repeatIndex: 1,
+                      },
+                      {
+                        startTime: 30,
+                        finishTime: 31,
+                        status: 'pass',
+                        retryIndex: 2,
+                        runnerRetryCount: 1,
+                        repeatIndex: 2,
+                      },
+                    ],
+                  },
+                },
+              ],
+            })
+            await reporter.onTestRunEnd({ results: [], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+
+        const failedMessages = harness.recorded.tests
+          .filter(t => t.outcome === 'fail')
+          .map(t => t.error.message)
+        assert.deepStrictEqual(failedMessages, [
+          'repeat-0 setup boom',
+          'repeat-1 setup boom',
+          'repeat-2 primary boom',
+        ])
+        assert.strictEqual(harness.recorded.tests.length, 6)
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('finalizes one-shot Rstest sessions on signal shutdown via reporter.onExit', async () => {
+      const harness = setupMockChannels()
+      try {
+        let tempConfigDuringRun = ''
+        const exportsObj = {
+          async runTests (context) {
+            tempConfigDuringRun = context.workerEnv?.DD_RSTEST_CONFIG_FILE || ''
+            const reporter = context.reporters.at(-1)
+            // Simulate Rstest fatal signal handler raising 128 + SIGINT (130) and calling onExit()
+            // before process.exit() (so runTests never returns normally).
+            context.exitCode.raise(130)
+            await reporter.onExit()
+            assert.strictEqual(harness.recorded.sessions.length, 1)
+            assert.strictEqual(harness.recorded.sessions[0].status, 'fail')
+            if (tempConfigDuringRun) {
+              assert.strictEqual(fs.existsSync(tempConfigDuringRun), false)
+            }
+          },
+        }
+        instrumentRunTests(exportsObj)
+        const exitCode = makeExitCode()
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          exitCode,
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+        // Finalization is idempotent: `finally` does not emit a duplicate sessionFinish.
+        assert.strictEqual(harness.recorded.sessions.length, 1)
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('strips process-wide flags from rewritten worker_threads options without failing worker startup', async () => {
+      const parsedNodeOpts = parseWorkerInvalidExecArgvError({
+        code: 'ERR_WORKER_INVALID_EXEC_ARGV',
+        message: 'Initiated Worker with invalid NODE_OPTIONS env variable: --title= is not allowed in NODE_OPTIONS',
+      })
+      assert.deepStrictEqual(parsedNodeOpts, { target: 'nodeOptions', flags: ['--title'] })
+
+      const parsedExecArgv = parseWorkerInvalidExecArgvError({
+        code: 'ERR_WORKER_INVALID_EXEC_ARGV',
+        message: 'Initiated Worker with invalid execArgv flags: --title=a, b, --use-openssl-ca',
+      })
+      assert.deepStrictEqual(parsedExecArgv, {
+        target: 'execArgv',
+        flags: ['--title=a, b', '--use-openssl-ca'],
+      })
+
+      assert.deepStrictEqual(
+        stripFlagsFromNodeOptions('--title "my app" --max-old-space-size=4096', ['--title']),
+        { value: '--max-old-space-size=4096', removed: true }
+      )
+      assert.deepStrictEqual(
+        stripFlagsFromExecArgv(['--title=foo', '--dns-result-order=ipv4first'], ['--title=foo']),
+        { value: ['--dns-result-order=ipv4first'], removed: true }
+      )
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-rstest-worker-flags-'))
+      const fakeWorkerDir = path.join(tmpDir, 'node_modules', '@rstest', 'core', 'dist')
+      fs.mkdirSync(fakeWorkerDir, { recursive: true })
+      const fakeWorkerPath = path.join(fakeWorkerDir, 'worker.js')
+      fs.writeFileSync(
+        fakeWorkerPath,
+        'const { parentPort } = require("node:worker_threads");' +
+        'parentPort.postMessage({ opts: process.env.NODE_OPTIONS || "", workerEnv: process.env.DD_RSTEST_WORKER });'
+      )
+
+      const harness = setupMockChannels()
+      try {
+        let workerMessage = null
+        const exportsObj = {
+          async runTests () {
+            const w = new workerThreads.Worker(fakeWorkerPath, {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: '--title=my-process --import dd-trace/register.js --max-old-space-size=4096',
+              },
+            })
+            workerMessage = await new Promise((resolve, reject) => {
+              w.once('message', resolve)
+              w.once('error', reject)
+            })
+            await w.terminate()
+          },
+        }
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: tmpDir,
+          reporters: [],
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: tmpDir, normalizedConfig: {} }],
+        })
+        assert.ok(workerMessage)
+        assert.strictEqual(workerMessage.workerEnv, '1')
+        assert.strictEqual(workerMessage.opts.includes('dd-trace'), false)
+        assert.strictEqual(workerMessage.opts.includes('--title'), false)
+        assert.strictEqual(workerMessage.opts.includes('--max-old-space-size=4096'), true)
+      } finally {
+        harness.cleanup()
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+      }
+    })
+
+    it('merges active project setup dependencies into user-V8 fallback TIA coverage', async () => {
+      const harness = setupMockChannels({ isCodeCoverageEnabled: true })
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const projA = context.projects[0]
+            const pluginA = projA.normalizedConfig.plugins.find(
+              p => p.name === 'datadog:rstest-tia-coverage-sourcemaps'
+            )
+            assert.ok(pluginA)
+
+            let afterCompileCb
+            pluginA.setup({
+              onAfterEnvironmentCompile (cb) { afterCompileCb = cb },
+            })
+
+            const makeMap = (sources) => JSON.stringify({
+              version: 3,
+              sources,
+              mappings: 'AAAA',
+            })
+            const testAssetCode = 'export const t = 1\n'
+            const setupAAssetCode = 'export const sa = 1\n'
+            const setupBAssetCode = 'export const sb = 1\n'
+            const entrypoints = new Map([
+              ['suite-a', { getFiles: () => ['suite-a.js'] }],
+              ['setup-a', { getFiles: () => ['setup-a.js'] }],
+              ['setup-b', { getFiles: () => ['setup-b.js'] }],
+            ])
+            afterCompileCb({
+              stats: {
+                compilation: {
+                  outputOptions: { path: '/repo/dist' },
+                  assets: {
+                    'suite-a.js': { source: () => testAssetCode },
+                    'suite-a.js.map': { source: () => makeMap(['../src/a.test.ts']) },
+                    'setup-a.js': { source: () => setupAAssetCode },
+                    'setup-a.js.map': { source: () => makeMap(['../src/setup-a.ts', '../src/fixture-dep.ts']) },
+                    'setup-b.js': { source: () => setupBAssetCode },
+                    'setup-b.js.map': { source: () => makeMap(['../src/setup-b.ts', '../src/other-dep.ts']) },
+                  },
+                  options: {
+                    entry: {
+                      'suite-a': { import: ['/repo/src/a.test.ts'] },
+                      'setup-a': { import: ['/repo/src/setup-a.ts'] },
+                      'setup-b': { import: ['/repo/src/setup-b.ts'] },
+                    },
+                  },
+                  entrypoints,
+                },
+              },
+            })
+
+            const reporter = context.reporters.at(-1)
+            reporter.onTestFileResult({
+              project: 'proj-a',
+              testPath: '/repo/src/a.test.ts',
+              status: 'passed',
+              duration: 5,
+              results: [{ name: 't1', testPath: '/repo/src/a.test.ts', status: 'passed', duration: 5 }],
+              meta: {},
+            })
+            await reporter.onTestRunEnd({ results: [], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: { coverage: { enabled: true, provider: 'v8' } },
+          projects: [
+            {
+              name: 'proj-a',
+              environmentName: 'proj-a',
+              rootPath: '/repo',
+              normalizedConfig: { setupFiles: ['/repo/src/setup-a.ts'] },
+            },
+            {
+              name: 'proj-b',
+              environmentName: 'proj-b',
+              rootPath: '/repo',
+              normalizedConfig: { setupFiles: ['/repo/src/setup-b.ts'] },
+            },
+          ],
+        })
+
+        assert.strictEqual(harness.recorded.suiteFinishes.length, 1)
+        const cov = harness.recorded.suiteFinishes[0].coverageFiles
+        assert.ok(cov.includes('/repo/src/a.test.ts'))
+        assert.ok(cov.includes('/repo/src/setup-a.ts'))
+        assert.ok(cov.includes('/repo/src/fixture-dep.ts'))
+        assert.strictEqual(cov.includes('/repo/src/other-dep.ts'), false)
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('limits parallel setup cache-control transforms to the project that owns the setup file', async () => {
+      const harness = setupMockChannels()
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const projA = context.projects[0]
+            const projB = context.projects[1]
+            const pluginA = projA.normalizedConfig.plugins?.find(
+              p => p.name === 'datadog:rstest-tia-coverage-sourcemaps'
+            )
+            const pluginB = projB.normalizedConfig.plugins?.find(
+              p => p.name === 'datadog:rstest-tia-coverage-sourcemaps'
+            )
+            assert.ok(pluginA)
+            assert.strictEqual(pluginB, undefined)
+
+            const transforms = []
+            pluginA.setup({
+              transform (desc, handler) { transforms.push({ desc, handler }) },
+            })
+            assert.strictEqual(transforms.length, 1)
+            assert.deepStrictEqual(transforms[0].desc.environments, ['proj-a'])
+            assert.strictEqual(transforms[0].desc.test('/repo/shared-init.mjs'), true)
+
+            const inA = transforms[0].handler({ code: 'export const x = 1', environment: { name: 'proj-a' } })
+            const inB = transforms[0].handler({ code: 'export const x = 1', environment: { name: 'proj-b' } })
+            assert.ok(inA.code.includes('rstest_register_setup_id'))
+            assert.strictEqual(inB.code.includes('rstest_register_setup_id'), false)
+          },
+        }
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: { isolate: false },
+          projects: [
+            {
+              name: 'proj-a',
+              environmentName: 'proj-a',
+              rootPath: '/repo',
+              normalizedConfig: {
+                sequence: { setupFiles: 'parallel' },
+                setupFiles: ['/repo/shared-init.mjs'],
+              },
+            },
+            {
+              name: 'proj-b',
+              environmentName: 'proj-b',
+              rootPath: '/repo',
+              normalizedConfig: {
+                setupFiles: [],
+              },
+            },
+          ],
+        })
       } finally {
         harness.cleanup()
       }

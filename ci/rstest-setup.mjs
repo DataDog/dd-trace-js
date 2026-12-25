@@ -477,11 +477,8 @@ function getPlanState (taskMeta) {
   return planStatesById.get(planId) || null
 }
 
-function ensurePlanMeta (planState, taskMeta) {
-  if (!taskMeta) return null
-  const { plan } = planState
-  taskMeta.__ddTestOptAttempts = planState.attempts
-  taskMeta.__ddTestOptMeta = {
+function buildPlanMeta (plan, efdAbortReason) {
+  return {
     mode: plan.mode,
     isNew: plan.isNew,
     hasDynamicName: plan.hasDynamicName,
@@ -489,9 +486,63 @@ function ensurePlanMeta (planState, taskMeta) {
     isQuarantined: plan.isQuarantined,
     isAttemptToFix: plan.isAttemptToFix,
     annotations: plan.annotations,
-    efdAbortReason: planState.efdAbortReason,
+    ...(efdAbortReason === undefined ? undefined : { efdAbortReason }),
   }
+}
+
+function ensurePlanMeta (planState, taskMeta) {
+  if (!taskMeta) return null
+  taskMeta.__ddTestOptAttempts = planState.attempts
+  taskMeta.__ddTestOptMeta = buildPlanMeta(planState.plan, planState.efdAbortReason)
   return taskMeta
+}
+
+const wrappedContextProxies = new WeakMap()
+const wrappedContextProxySet = new WeakSet()
+
+function wrapContextArg (ctx) {
+  if (!ctx || (typeof ctx !== 'object' && typeof ctx !== 'function') || wrappedContextProxySet.has(ctx)) {
+    return ctx
+  }
+  const existing = wrappedContextProxies.get(ctx)
+  if (existing) return existing
+  if (typeof ctx.onTestFinished !== 'function') {
+    return ctx
+  }
+  const proxy = new Proxy(ctx, {
+    get (target, prop) {
+      const value = Reflect.get(target, prop, target)
+      if (prop === 'onTestFinished' && typeof value === 'function') {
+        const desc = Object.getOwnPropertyDescriptor(target, prop)
+        if (desc && !desc.configurable && 'value' in desc && !desc.writable) {
+          return value
+        }
+        return wrapLifecycleHook(value, false)
+      }
+      return value
+    },
+  })
+  wrappedContextProxies.set(ctx, proxy)
+  wrappedContextProxySet.add(proxy)
+  return proxy
+}
+
+function wrapContextArgs (args, contextArgIndex = 0) {
+  if (!Array.isArray(args) || args.length === 0) return args
+  let targetIdx = -1
+  if (typeof contextArgIndex === 'number' && contextArgIndex >= 0 && extractTaskFromContext(args[contextArgIndex])) {
+    targetIdx = contextArgIndex
+  } else if (extractTaskFromContext(args[0])) {
+    targetIdx = 0
+  } else if (args.length > 1 && extractTaskFromContext(args.at(-1))) {
+    targetIdx = args.length - 1
+  }
+  if (targetIdx === -1) return args
+  const wrapped = wrapContextArg(args[targetIdx])
+  if (wrapped === args[targetIdx]) return args
+  const nextArgs = [...args]
+  nextArgs[targetIdx] = wrapped
+  return nextArgs
 }
 
 function beginAttemptIfNeeded (planState, contextArg, task, taskMeta) {
@@ -771,7 +822,7 @@ function createWrappedTestFn (originalFn, planState, wrapperOptions = {}) {
     let didSkip = false
 
     try {
-      await originalFn.apply(this, args)
+      await originalFn.apply(this, wrapContextArgs(args, contextArgIndex))
     } catch (err) {
       if (isSkipError(err)) {
         didSkip = true
@@ -1208,16 +1259,18 @@ function captureDeclarationLine (testPath) {
   }
 }
 
-function attachStartLineMeta (options, startLine, planId) {
+function attachStartLineMeta (options, startLine, planId, plan) {
   const hasLine = Boolean(startLine && startLine > 0)
   const hasPlanId = typeof planId === 'number'
-  if (!hasLine && !hasPlanId) return options
+  const hasPlan = Boolean(plan)
+  if (!hasLine && !hasPlanId && !hasPlan) return options
   return {
     ...options,
     meta: {
       ...options?.meta,
       ...(hasLine ? { __ddTestOptStartLine: startLine } : undefined),
       ...(hasPlanId ? { __ddTestOptPlanId: planId } : undefined),
+      ...(hasPlan ? { __ddTestOptMeta: buildPlanMeta(plan) } : undefined),
     },
   }
 }
@@ -1244,7 +1297,7 @@ function createDisabledOptions (options, plan, startLine) {
 }
 
 function buildPlanOptions (options, plan, startLine, planId) {
-  const withLine = attachStartLineMeta(options, startLine, planId)
+  const withLine = attachStartLineMeta(options, startLine, planId, plan)
   if (plan.overrideRetry === undefined && plan.overrideRepeats === undefined) {
     return withLine
   }
@@ -1494,7 +1547,7 @@ function wrapUseFixtureFn (fn) {
       }
       return
     }
-    return fn.apply(this, args)
+    return fn.apply(this, wrapContextArgs(args, 0))
   }
   Object.defineProperty(wrapped, WRAPPED_SYMBOL, { value: true })
   return preserveFnSignature(wrapped, fn)
@@ -1508,7 +1561,7 @@ function wrapNamedFixtureFn (fn) {
       taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
       return
     }
-    return fn.apply(this, args)
+    return fn.apply(this, wrapContextArgs(args, 0))
   }
   Object.defineProperty(wrapped, WRAPPED_SYMBOL, { value: true })
   return preserveFnSignature(wrapped, fn)
@@ -1986,7 +2039,7 @@ function wrapAfterEachCallback (fn) {
     }
     let result
     try {
-      result = fn.apply(this, args)
+      result = fn.apply(this, wrapContextArgs(args, 0))
     } catch (err) {
       return handleAfterEachError(planState, task, taskMeta, err)
     }
@@ -2039,7 +2092,7 @@ function wrapLifecycleHook (origHook, isBeforeEach) {
 
       let result
       try {
-        result = fn.apply(this, args)
+        result = fn.apply(this, wrapContextArgs(args, 0))
       } catch (err) {
         return handleBeforeEachError(planState, task, taskMeta, err)
       }
