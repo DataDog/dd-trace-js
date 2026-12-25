@@ -732,7 +732,7 @@ jobs:
         version: [maintenance, latest]
         spec:
           - rstest.core
-        rstest-version: [latest]
+        rstest-version: [oldest, latest]
     name: >-
       integration-rstest (node-${{ matrix.version }}, ${{ matrix.spec }},
       rstest-${{ matrix.rstest-version }})
