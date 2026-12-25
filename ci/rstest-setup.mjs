@@ -549,6 +549,16 @@ function getOrAssignAttemptIdx (planState, attempt) {
   return attempt.attemptIdx
 }
 
+function serializedErrorsMatch (a, b) {
+  if (!a || !b) return false
+  const msgA = typeof a.message === 'string' ? a.message : ''
+  const msgB = typeof b.message === 'string' ? b.message : ''
+  if (!msgA || !msgB || msgA !== msgB) return false
+  const nameA = typeof a.name === 'string' ? a.name : ''
+  const nameB = typeof b.name === 'string' ? b.name : ''
+  return !nameA || !nameB || nameA === nameB
+}
+
 function recordFailedAttemptFromRunner (planState, attempt, task, taskMeta, runnerErrors) {
   if (!planState || !attempt || attempt.shortCircuit) return
   const errors = Array.isArray(runnerErrors) ? runnerErrors : []
@@ -559,9 +569,25 @@ function recordFailedAttemptFromRunner (planState, attempt, task, taskMeta, runn
       attempt.record.status = 'fail'
       attempt.record.error = firstErr ? serializeError(firstErr) : serializeError(new Error('Test failed'))
       attempt.record.finishTime = Math.round(INIT_WALL_MS + getMonotonicMs())
-    }
-    if (errorCount !== undefined) {
-      attempt.record.errorCount = errorCount
+      if (errorCount !== undefined) {
+        attempt.record.errorCount = errorCount
+        attempt.record.errorOffset = 0
+      }
+    } else if (errorCount !== undefined) {
+      let matchedIdx = -1
+      for (let i = 0; i < errors.length; i++) {
+        if (serializedErrorsMatch(attempt.record.error, serializeError(errors[i]))) {
+          matchedIdx = i
+          break
+        }
+      }
+      if (matchedIdx === -1) {
+        delete attempt.record.errorCount
+        delete attempt.record.errorOffset
+      } else {
+        attempt.record.errorCount = errorCount
+        attempt.record.errorOffset = matchedIdx
+      }
     }
     if (!attempt.record.hasOnTestFailedHook && attempt.hasOnTestFailedHook) {
       attempt.record.hasOnTestFailedHook = true
@@ -581,6 +607,7 @@ function recordFailedAttemptFromRunner (planState, attempt, task, taskMeta, runn
     status: 'fail',
     error: serializeError(effectiveError),
     errorCount,
+    errorOffset: errorCount === undefined ? undefined : 0,
     retryIndex: attemptIdx,
     runnerRetryCount: attempt.runnerRetryCount,
     repeatIndex: attempt.repeatIndex,
@@ -908,9 +935,8 @@ function createWrappedTestFn (originalFn, planState, wrapperOptions = {}) {
       thrownError = err
     }
 
-    // If a newer attempt has already started (e.g. this test body timed out and Rstest moved
-    // on to a retry before the body settled), never mutate the active attempt's state.
-    if (planState.currentAttempt !== attempt) {
+    // A body can settle after the runner recorded its timeout or started the next attempt.
+    if (planState.currentAttempt !== attempt || attempt.record) {
       if (didThrow || didSkip) throw thrownError
       return
     }

@@ -3863,5 +3863,44 @@ lateDupTest('three repeats with extra cleanup error on final repeat', { repeats:
         ['A', 'B', 'C-primary']
       )
     })
+
+    it('records a timed-out test body only once under sequence.hooks list when afterEach unblocks it', async () => {
+      receiver.setSettings({ itr_enabled: false })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/*.test.mjs'],
+  sequence: { hooks: 'list' },
+}\n`,
+        'list-timeout-body.test.mjs': `import { afterEach, test } from '@rstest/core'
+
+let releaseBody = null
+afterEach(async () => {
+  if (releaseBody) {
+    const fn = releaseBody
+    releaseBody = null
+    fn()
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+})
+
+test('timed-out body unblocked in list afterEach emits one failure span', { timeout: 60 }, async () => {
+  await new Promise(resolve => {
+    releaseBody = resolve
+  })
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.notStrictEqual(exitCode, 0, testOutput)
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const runs = tests.filter(
+        t => t.meta[TEST_NAME] === 'timed-out body unblocked in list afterEach emits one failure span'
+      )
+      assert.strictEqual(runs.length, 1, `Expected 1 failed attempt span, got ${runs.length}:\n${testOutput}`)
+      assert.strictEqual(runs[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(runs[0].meta[TEST_FINAL_STATUS], 'fail', testOutput)
+    })
   })
 })

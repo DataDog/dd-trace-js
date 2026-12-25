@@ -387,18 +387,26 @@ function cleanupTempDir (tempDir) {
   } catch {}
 }
 
+let workerConfigUpdateSeq = 0
+
 /**
- * Rewrites the existing worker config file in place (used to refine EFD faulty-session
- * status from Rstest's authoritative shard entries before workers spawn).
+ * Atomically replaces the existing worker config file via a sibling temporary file and
+ * rename so concurrent workers calling `loadConfigSync()` never observe empty or truncated
+ * JSON while EFD admission is refined mid-run.
  *
  * @param {string} configPath
  * @param {object} payload
  */
 function updateWorkerConfigFile (configPath, payload) {
   if (!configPath) return
+  const tmpPath = `${configPath}.${process.pid}.${++workerConfigUpdateSeq}.tmp`
   try {
-    fs.writeFileSync(configPath, JSON.stringify(payload), { mode: 0o600 })
+    fs.writeFileSync(tmpPath, JSON.stringify(payload), { mode: 0o600 })
+    fs.renameSync(tmpPath, configPath)
   } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true })
+    } catch {}
     log.debug('Could not update Rstest setup config file: %s', err)
   }
 }
@@ -1428,30 +1436,63 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
       const mCount = zeros.length
 
       // Anchor any repeat whose worker-recorded retry-0 failure matches an error in `zeros`,
-      // using recorded `errorCount` when available so extra cleanup errors emitted by that
-      // repeat do not shift into subsequent repeats.
-      const anchors = new Array(kCount).fill(-1)
-      const anchorConsumed = new Array(kCount).fill(1)
+      // accounting for where the recorded error sits in that attempt's error list so extra
+      // cleanup errors do not shift into subsequent repeats and a non-initial recorded error
+      // (such as a cleanup error after a body timeout) never consumes the next repeat's error.
+      const anchorStarts = new Array(kCount).fill(-1)
+      const anchorEnds = new Array(kCount).fill(-1)
       let minPos = 0
       for (let j = 0; j < kCount; j++) {
         const maxPos = mCount - (kCount - j)
         const existing = slice[j].byRetry.get(0)
         if (existing?.status === 'fail' && existing.error && minPos <= maxPos) {
+          const hasExplicitOffset = Number.isInteger(existing.errorOffset) && existing.errorOffset >= 0
+          const recordedOffset = hasExplicitOffset ? existing.errorOffset : 0
+          const searchStart = Math.min(mCount, minPos + recordedOffset)
           let found = -1
-          for (let pos = minPos; pos <= maxPos; pos++) {
+          for (let pos = searchStart; pos <= maxPos; pos++) {
             if (runnerErrorsMatch(existing.error, zeros[pos])) {
               found = pos
               break
             }
           }
+          if (found === -1 && hasExplicitOffset && recordedOffset > 0) {
+            const fallbackEnd = Math.min(maxPos, searchStart - 1)
+            for (let pos = minPos; pos <= fallbackEnd; pos++) {
+              if (runnerErrorsMatch(existing.error, zeros[pos])) {
+                found = pos
+                break
+              }
+            }
+          }
           if (found !== -1) {
-            anchors[j] = found
             const recordedSpan = Number.isInteger(existing.errorCount) && existing.errorCount > 0
               ? existing.errorCount
               : 1
             const remainingRepeats = kCount - 1 - j
-            anchorConsumed[j] = Math.min(recordedSpan, Math.max(1, mCount - found - remainingRepeats))
-            minPos = found + anchorConsumed[j]
+            let spanStart
+            let remainingFromFound
+            if (hasExplicitOffset) {
+              spanStart = Math.max(minPos, found - recordedOffset)
+              remainingFromFound = Math.max(1, recordedSpan - recordedOffset)
+            } else {
+              // Without an explicit offset, only consume the full `errorCount` when the matched
+              // error starts this attempt's error list (`found === minPos`). Otherwise earlier
+              // errors before `found` may belong to this same attempt (e.g. a primary timeout
+              // error followed by a preserved cleanup error), so subtract the preceding gap.
+              spanStart = found
+              const precedingGap = found - minPos
+              remainingFromFound = precedingGap === 0
+                ? recordedSpan
+                : Math.max(1, recordedSpan - precedingGap)
+            }
+            const consumedFromFound = Math.min(
+              remainingFromFound,
+              Math.max(1, mCount - found - remainingRepeats)
+            )
+            anchorStarts[j] = spanStart
+            anchorEnds[j] = found + consumedFromFound
+            minPos = anchorEnds[j]
             continue
           }
         }
@@ -1464,15 +1505,15 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
       let prevAnchorEnd = 0
       for (let j = 0; j <= kCount; j++) {
         const isEnd = j === kCount
-        if (!isEnd && anchors[j] === -1) continue
-        const nextAnchorPos = isEnd ? mCount : anchors[j]
+        if (!isEnd && anchorStarts[j] === -1) continue
+        const nextAnchorStart = isEnd ? mCount : anchorStarts[j]
         if (!isEnd) {
-          matchedZeroErrors[j] = zeros[nextAnchorPos]
+          matchedZeroErrors[j] = zeros[nextAnchorStart]
         }
         const unanchoredStart = prevAnchorIdx + 1
         const unanchoredCount = j - unanchoredStart
         const availStart = prevAnchorEnd
-        const availCount = Math.max(0, nextAnchorPos - availStart)
+        const availCount = Math.max(0, nextAnchorStart - availStart)
         if (unanchoredCount === 1 && availCount >= 1) {
           matchedZeroErrors[unanchoredStart] = zeros[availStart]
         } else if (availCount <= unanchoredCount) {
@@ -1491,7 +1532,7 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
           }
         }
         prevAnchorIdx = j
-        prevAnchorEnd = isEnd ? mCount : nextAnchorPos + anchorConsumed[j]
+        prevAnchorEnd = isEnd ? mCount : anchorEnds[j]
       }
 
       for (let j = 0; j < kCount; j++) {

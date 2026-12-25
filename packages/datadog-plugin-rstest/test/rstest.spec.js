@@ -31,6 +31,7 @@ const {
   isDebugEnabled,
   isRepositorySourceFile,
   isRstestWorkerEntry,
+  knownTestsCh,
   libraryConfigCh,
   mapRstestStatus,
   normalizeFilePath,
@@ -402,12 +403,17 @@ describe('datadog-plugin-rstest utilities', () => {
       sub(sessionStartCh, () => {})
       sub(libraryConfigCh, ({ onDone }) => onDone({
         libraryConfig: {
+          isEarlyFlakeDetectionEnabled: Boolean(opts.isEarlyFlakeDetectionEnabled),
+          earlyFlakeDetectionFaultyThreshold: opts.earlyFlakeDetectionFaultyThreshold,
           isTestManagementEnabled: Boolean(opts.isTestManagementEnabled),
           isCoverageReportUploadEnabled: Boolean(opts.isCoverageReportUploadEnabled),
           isItrEnabled: Boolean(opts.isCodeCoverageEnabled),
           isCodeCoverageEnabled: Boolean(opts.isCodeCoverageEnabled),
         },
         repositoryRoot: opts.repositoryRoot || '/repo',
+      }))
+      sub(knownTestsCh, ({ onDone }) => onDone({
+        knownTests: opts.knownTests || {},
       }))
       sub(sessionConfigCh, ({ onDone }) => onDone({
         testSessionId: '1',
@@ -2002,6 +2008,223 @@ describe('datadog-plugin-rstest utilities', () => {
         assert.ok(covB.includes('/repo/src/fixture-b.ts'))
         assert.strictEqual(covB.includes('/repo/src/fixture-a.ts'), false)
       } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('counts retry errors from the start of a failed attempt when a cleanup error is preserved', async () => {
+      const harness = setupMockChannels()
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters.at(-1)
+            reporter.onTestFileResult({
+              project: 'rstest',
+              testPath: '/repo/cleanup-offset.test.ts',
+              status: 'passed',
+              duration: 20,
+              results: [
+                {
+                  name: 'preserved cleanup error without explicit offset keeps next repeat primary error',
+                  testPath: '/repo/cleanup-offset.test.ts',
+                  status: 'passed',
+                  retryCount: 2,
+                  retryErrors: [
+                    { message: 'A-timeout', retryCount: 0 },
+                    { message: 'A-cleanup', retryCount: 0 },
+                    { message: 'B-primary', retryCount: 0 },
+                    { message: 'B-cleanup', retryCount: 0 },
+                  ],
+                  meta: {
+                    __ddTestOptMeta: { mode: 'normal' },
+                    __ddTestOptAttempts: [
+                      {
+                        startTime: 8,
+                        finishTime: 9,
+                        status: 'fail',
+                        error: { name: 'Error', message: 'A-cleanup' },
+                        errorCount: 2,
+                        retryIndex: 0,
+                        runnerRetryCount: 0,
+                        repeatIndex: 0,
+                      },
+                      {
+                        startTime: 10,
+                        finishTime: 11,
+                        status: 'pass',
+                        retryIndex: 1,
+                        runnerRetryCount: 1,
+                        repeatIndex: 0,
+                      },
+                      {
+                        startTime: 20,
+                        finishTime: 21,
+                        status: 'pass',
+                        retryIndex: 2,
+                        runnerRetryCount: 1,
+                        repeatIndex: 1,
+                      },
+                    ],
+                  },
+                },
+                {
+                  name: 'explicit errorOffset keeps earlier unanchored repeats unambiguous and next repeat primary',
+                  testPath: '/repo/cleanup-offset.test.ts',
+                  status: 'passed',
+                  retryCount: 3,
+                  retryErrors: [
+                    { message: 'A-primary', retryCount: 0 },
+                    { message: 'B-primary', retryCount: 0 },
+                    { message: 'C-timeout', retryCount: 0 },
+                    { message: 'C-cleanup', retryCount: 0 },
+                    { message: 'D-primary', retryCount: 0 },
+                    { message: 'D-cleanup', retryCount: 0 },
+                  ],
+                  meta: {
+                    __ddTestOptMeta: { mode: 'normal' },
+                    __ddTestOptAttempts: [
+                      {
+                        startTime: 10,
+                        finishTime: 11,
+                        status: 'pass',
+                        retryIndex: 1,
+                        runnerRetryCount: 1,
+                        repeatIndex: 0,
+                      },
+                      {
+                        startTime: 20,
+                        finishTime: 21,
+                        status: 'pass',
+                        retryIndex: 2,
+                        runnerRetryCount: 1,
+                        repeatIndex: 1,
+                      },
+                      {
+                        startTime: 28,
+                        finishTime: 29,
+                        status: 'fail',
+                        error: { name: 'Error', message: 'C-cleanup' },
+                        errorCount: 2,
+                        errorOffset: 1,
+                        retryIndex: 3,
+                        runnerRetryCount: 0,
+                        repeatIndex: 2,
+                      },
+                      {
+                        startTime: 30,
+                        finishTime: 31,
+                        status: 'pass',
+                        retryIndex: 4,
+                        runnerRetryCount: 1,
+                        repeatIndex: 2,
+                      },
+                      {
+                        startTime: 40,
+                        finishTime: 41,
+                        status: 'pass',
+                        retryIndex: 5,
+                        runnerRetryCount: 1,
+                        repeatIndex: 3,
+                      },
+                    ],
+                  },
+                },
+              ],
+              meta: {},
+            })
+            await reporter.onTestRunEnd({ results: [], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: {},
+          projects: [],
+        })
+
+        const noOffsetFails = harness.recorded.tests.filter(
+          t => t.ctx.testName === 'preserved cleanup error without explicit offset keeps next repeat primary error' &&
+            t.outcome === 'fail'
+        )
+        assert.deepStrictEqual(
+          noOffsetFails.map(t => t.error?.message),
+          ['A-cleanup', 'B-primary']
+        )
+
+        const withOffsetFails = harness.recorded.tests.filter(
+          t => t.ctx.testName ===
+            'explicit errorOffset keeps earlier unanchored repeats unambiguous and next repeat primary' &&
+            t.outcome === 'fail'
+        )
+        assert.deepStrictEqual(
+          withOffsetFails.map(t => t.error?.message),
+          ['A-primary', 'B-primary', 'C-cleanup', 'D-primary']
+        )
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('publishes worker config updates atomically via temp file rename', async () => {
+      const harness = setupMockChannels({
+        isEarlyFlakeDetectionEnabled: true,
+        earlyFlakeDetectionFaultyThreshold: 5,
+        knownTests: { 'known.test.ts': ['known test'] },
+      })
+      const origWriteFileSync = fs.writeFileSync
+      const origRenameSync = fs.renameSync
+      const writeTargets = []
+      const renameCalls = []
+      let observedConfigPath = null
+      let remainingTmpFiles = []
+      let parsedUpdatedConfig = null
+      fs.writeFileSync = function (filePath, ...rest) {
+        writeTargets.push(String(filePath))
+        return origWriteFileSync.call(this, filePath, ...rest)
+      }
+      fs.renameSync = function (oldPath, newPath) {
+        renameCalls.push([String(oldPath), String(newPath)])
+        return origRenameSync.call(this, oldPath, newPath)
+      }
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            observedConfigPath = process.env.DD_RSTEST_CONFIG_FILE || context.workerEnv?.DD_RSTEST_CONFIG_FILE
+            const reporter = context.reporters.at(-1)
+            // Trigger EFD admission refinement mid-run (faulty changes from false to true).
+            reporter.onTestRunStart({
+              files: Array.from({ length: 12 }, (_, idx) => ({ testPath: `/repo/new-${idx}.test.ts` })),
+            })
+            parsedUpdatedConfig = JSON.parse(fs.readFileSync(observedConfigPath, 'utf8'))
+            remainingTmpFiles = fs.readdirSync(path.dirname(observedConfigPath)).filter(f => f.endsWith('.tmp'))
+            await reporter.onTestRunEnd({ results: [], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: { onlyFailures: true },
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: { onlyFailures: true } }],
+        })
+
+        assert.ok(observedConfigPath, 'expected DD_RSTEST_CONFIG_FILE to be created')
+        const directConfigWrites = writeTargets.filter(p => p === observedConfigPath)
+        assert.strictEqual(directConfigWrites.length, 1, 'config.json should only be written directly once')
+        const configRenames = renameCalls.filter(([, dest]) => dest === observedConfigPath)
+        assert.strictEqual(configRenames.length, 1, 'updateWorkerConfigFile should atomically rename onto config.json')
+        assert.strictEqual(path.dirname(configRenames[0][0]), path.dirname(observedConfigPath))
+        assert.match(configRenames[0][0], /\.tmp$/)
+        assert.strictEqual(parsedUpdatedConfig.isEarlyFlakeDetectionFaulty, true)
+        assert.deepStrictEqual(remainingTmpFiles, [])
+      } finally {
+        fs.writeFileSync = origWriteFileSync
+        fs.renameSync = origRenameSync
         harness.cleanup()
       }
     })
