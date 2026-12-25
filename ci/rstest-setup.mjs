@@ -426,11 +426,6 @@ function getActiveTask (args, contextArgIndex = 0) {
   return null
 }
 
-function getActiveTaskMeta (args) {
-  const task = getActiveTask(args, 0)
-  return task && task.meta && typeof task.meta === 'object' ? task.meta : null
-}
-
 function getContextArg (args, contextArgIndex = 0) {
   if (typeof contextArgIndex === 'number' && contextArgIndex >= 0 && extractTaskFromContext(args[contextArgIndex])) {
     return args[contextArgIndex]
@@ -1535,10 +1530,61 @@ function wrapParameterizedMethod (origMethod, origFn, api, config, suiteStack, f
   }
 }
 
+function handleFixtureError (planState, task, taskMeta, err, isCleanup) {
+  if (isSkipError(err) || !planState) {
+    throw err
+  }
+  if (isCleanup) {
+    if (planState.currentAttemptRecord && planState.currentAttemptRecord.status === 'fail') {
+      ensurePlanMeta(planState, taskMeta)
+      if (planState.currentAttemptSuppressed) {
+        return
+      }
+      throw err
+    }
+    return handleAfterEachError(planState, task, taskMeta, err)
+  }
+  planState.lastAttemptPassed = false
+  if (planState.currentAttemptRecord) {
+    ensurePlanMeta(planState, taskMeta)
+    throw err
+  }
+  const finishMono = getMonotonicMs()
+  const attemptStartMono = planState.currentAttemptStartMono ?? finishMono
+  const startTime = planState.currentAttemptStartTime ?? Math.round(INIT_WALL_MS + attemptStartMono)
+  const finishTime = Math.round(INIT_WALL_MS + finishMono)
+  const durationMs = Math.max(0, Math.round(finishMono - attemptStartMono))
+  const attemptIdx = planState.callIndex
+  planState.callIndex++
+  const runnerRetryCount = Number.isInteger(task?.retryCount) ? task.retryCount : undefined
+  const record = {
+    startTime,
+    finishTime,
+    status: 'fail',
+    error: serializeError(err),
+    retryIndex: attemptIdx,
+    runnerRetryCount,
+    repeatIndex: planState.repeatIndex,
+    hasOnTestFailedHook: planState.hasOnTestFailedHook,
+    retryReason: getRetryReasonForMode(planState.plan.mode, attemptIdx),
+  }
+  planState.attempts.push(record)
+  planState.currentAttemptRecord = record
+  evaluateAttemptOutcome(planState, task, taskMeta, {
+    attemptIdx,
+    durationMs,
+    effectiveFailed: true,
+    effectiveError: err,
+  })
+  throw err
+}
+
 function wrapUseFixtureFn (fn) {
   if (typeof fn !== 'function' || fn[WRAPPED_SYMBOL]) return fn
   const wrapped = function (...args) {
-    const taskMeta = getActiveTaskMeta(args)
+    const contextArg = getContextArg(args, 0)
+    const task = getActiveTask(args, 0)
+    const taskMeta = task && task.meta && typeof task.meta === 'object' ? task.meta : null
     if (taskMeta?.__ddTestOptStopAfterCurrentAttempt) {
       taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
       const use = args[1]
@@ -1547,7 +1593,34 @@ function wrapUseFixtureFn (fn) {
       }
       return
     }
-    return fn.apply(this, wrapContextArgs(args, 0))
+    const planState = getPlanState(taskMeta)
+    if (planState) {
+      beginAttemptIfNeeded(planState, contextArg, task, taskMeta)
+    }
+    const baseArgs = wrapContextArgs(args, 0)
+    let useCalled = false
+    let callArgs = baseArgs
+    if (typeof baseArgs[1] === 'function') {
+      const origUse = baseArgs[1]
+      callArgs = [...baseArgs]
+      callArgs[1] = function wrappedFixtureUse (...useArgs) {
+        useCalled = true
+        return origUse.apply(this, useArgs)
+      }
+    }
+    let result
+    try {
+      result = fn.apply(this, callArgs)
+    } catch (err) {
+      return handleFixtureError(planState, task, taskMeta, err, useCalled)
+    }
+    if (result && typeof result.then === 'function') {
+      return result.then(
+        undefined,
+        (err) => handleFixtureError(planState, task, taskMeta, err, useCalled)
+      )
+    }
+    return result
   }
   Object.defineProperty(wrapped, WRAPPED_SYMBOL, { value: true })
   return preserveFnSignature(wrapped, fn)
@@ -1556,12 +1629,60 @@ function wrapUseFixtureFn (fn) {
 function wrapNamedFixtureFn (fn) {
   if (typeof fn !== 'function' || fn[WRAPPED_SYMBOL]) return fn
   const wrapped = function (...args) {
-    const taskMeta = getActiveTaskMeta(args)
+    const contextArg = getContextArg(args, 0)
+    const task = getActiveTask(args, 0)
+    const taskMeta = task && task.meta && typeof task.meta === 'object' ? task.meta : null
     if (taskMeta?.__ddTestOptStopAfterCurrentAttempt) {
       taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
       return
     }
-    return fn.apply(this, wrapContextArgs(args, 0))
+    const planState = getPlanState(taskMeta)
+    if (planState) {
+      beginAttemptIfNeeded(planState, contextArg, task, taskMeta)
+    }
+    const baseArgs = wrapContextArgs(args, 0)
+    let callArgs = baseArgs
+    if (baseArgs[1] && typeof baseArgs[1].onCleanup === 'function') {
+      const origHelpers = baseArgs[1]
+      const origOnCleanup = origHelpers.onCleanup
+      callArgs = [...baseArgs]
+      callArgs[1] = {
+        ...origHelpers,
+        onCleanup: (cleanupFn) => {
+          if (typeof cleanupFn !== 'function') {
+            return origOnCleanup.call(origHelpers, cleanupFn)
+          }
+          return origOnCleanup.call(origHelpers, function wrappedFixtureCleanup (...cleanupArgs) {
+            let cleanupRes
+            try {
+              cleanupRes = cleanupFn.apply(this, cleanupArgs)
+            } catch (err) {
+              return handleFixtureError(planState, task, taskMeta, err, true)
+            }
+            if (cleanupRes && typeof cleanupRes.then === 'function') {
+              return cleanupRes.then(
+                undefined,
+                (err) => handleFixtureError(planState, task, taskMeta, err, true)
+              )
+            }
+            return cleanupRes
+          })
+        },
+      }
+    }
+    let result
+    try {
+      result = fn.apply(this, callArgs)
+    } catch (err) {
+      return handleFixtureError(planState, task, taskMeta, err, false)
+    }
+    if (result && typeof result.then === 'function') {
+      return result.then(
+        undefined,
+        (err) => handleFixtureError(planState, task, taskMeta, err, false)
+      )
+    }
+    return result
   }
   Object.defineProperty(wrapped, WRAPPED_SYMBOL, { value: true })
   return preserveFnSignature(wrapped, fn)

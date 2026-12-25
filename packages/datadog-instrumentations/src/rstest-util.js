@@ -647,6 +647,8 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
   const bundleAssets = new Map()
   /** @type {Map<string, Set<string>>} */
   const staticSourcesByTestFile = new Map()
+  /** @type {Map<string, Set<string>>} */
+  const staticSourcesByScopedEntry = new Map()
 
   /**
    * Registers a compiled JS asset and its source map from Rspack compilation stats.
@@ -667,23 +669,30 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
   }
 
   /**
-   * Records static repository source files referenced by a test entrypoint's compiled assets.
-   * Used as a non-intrusive fallback when `@rstest/coverage-v8` owns the worker inspector session.
+   * Records static repository source files referenced by a test or setup entrypoint's compiled
+   * assets. Scoped by build environment / project when available so projects compiling the same
+   * setup or test file with different dependencies keep isolated static coverage.
    *
    * @param {string} testFilePath
    * @param {string[]} assetDistPaths
+   * @param {string} [scope]
    */
-  function registerEntryAssets (testFilePath, assetDistPaths) {
+  function registerEntryAssets (testFilePath, assetDistPaths, scope) {
     if (!testFilePath || !Array.isArray(assetDistPaths)) return
     const key = normalizeFilePath(testFilePath)
     const realKey = normalizeFilePath(realpath(testFilePath))
-    let sources = staticSourcesByTestFile.get(key)
+    const scopeKey = typeof scope === 'string' && scope ? scope : ''
+    const targetMap = scopeKey ? staticSourcesByScopedEntry : staticSourcesByTestFile
+    const primaryKey = scopeKey ? `${scopeKey}\0${key}` : key
+    const secondaryKey = scopeKey ? `${scopeKey}\0${realKey}` : realKey
+
+    let sources = targetMap.get(primaryKey)
     if (!sources) {
       sources = new Set()
-      staticSourcesByTestFile.set(key, sources)
+      targetMap.set(primaryKey, sources)
     }
-    if (realKey !== key && !staticSourcesByTestFile.has(realKey)) {
-      staticSourcesByTestFile.set(realKey, sources)
+    if (secondaryKey !== primaryKey && !targetMap.has(secondaryKey)) {
+      targetMap.set(secondaryKey, sources)
     }
 
     for (const distPath of assetDistPaths) {
@@ -705,16 +714,50 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
   }
 
   /**
-   * Returns static repository source files recorded for a test entrypoint.
+   * Returns static repository source files recorded for a test or setup entrypoint.
+   * When `scope` (or an ordered fallback list of scopes) is provided, looks up only those
+   * scopes before falling back to unscoped registrations (never another project's scope).
    *
    * @param {string} testFilePath
+   * @param {string | string[]} [scope]
    * @returns {string[]}
    */
-  function getStaticEntryFiles (testFilePath) {
+  function getStaticEntryFiles (testFilePath, scope) {
     if (!testFilePath) return []
-    const sources = staticSourcesByTestFile.get(normalizeFilePath(testFilePath)) ||
-      staticSourcesByTestFile.get(normalizeFilePath(realpath(testFilePath)))
-    return sources ? [...sources] : []
+    const key = normalizeFilePath(testFilePath)
+    const realKey = normalizeFilePath(realpath(testFilePath))
+    const scopes = Array.isArray(scope)
+      ? scope.filter(s => typeof s === 'string' && s)
+      : (typeof scope === 'string' && scope ? [scope] : [])
+
+    for (const scopeKey of scopes) {
+      const scoped = staticSourcesByScopedEntry.get(`${scopeKey}\0${key}`) ||
+        staticSourcesByScopedEntry.get(`${scopeKey}\0${realKey}`)
+      if (scoped) {
+        return [...scoped]
+      }
+    }
+
+    const unscoped = staticSourcesByTestFile.get(key) || staticSourcesByTestFile.get(realKey)
+    if (unscoped) {
+      return [...unscoped]
+    }
+
+    if (scopes.length === 0 && staticSourcesByScopedEntry.size > 0) {
+      const suffix = `\0${key}`
+      const realSuffix = `\0${realKey}`
+      const merged = new Set()
+      for (const [entryKey, sources] of staticSourcesByScopedEntry) {
+        if (entryKey.endsWith(suffix) || entryKey.endsWith(realSuffix)) {
+          for (const file of sources) {
+            merged.add(file)
+          }
+        }
+      }
+      return [...merged]
+    }
+
+    return []
   }
 
   /**

@@ -1612,7 +1612,7 @@ describe('datadog-plugin-rstest utilities', () => {
       }
     })
 
-    it('limits parallel setup cache-control transforms to the project that owns the setup file', async () => {
+    it('limits parallel setup transforms to the owning project and derived environments', async () => {
       const harness = setupMockChannels()
       try {
         const exportsObj = {
@@ -1628,17 +1628,37 @@ describe('datadog-plugin-rstest utilities', () => {
             assert.ok(pluginA)
             assert.strictEqual(pluginB, undefined)
 
+            // Simulate Rstest splitting proj-a into a derived environment group (e.g. @rstest-environment override).
+            context.projects = [
+              projA,
+              {
+                ...projA,
+                name: 'proj-a-environment-1',
+                environmentName: 'proj-a-environment-1',
+                _environmentGroup: {
+                  sourceEnvironmentName: 'proj-a',
+                  sourceProjectName: 'proj-a',
+                },
+              },
+              projB,
+            ]
+
             const transforms = []
             pluginA.setup({
               transform (desc, handler) { transforms.push({ desc, handler }) },
             })
             assert.strictEqual(transforms.length, 1)
-            assert.deepStrictEqual(transforms[0].desc.environments, ['proj-a'])
+            assert.strictEqual(transforms[0].desc.environments, undefined)
             assert.strictEqual(transforms[0].desc.test('/repo/shared-init.mjs'), true)
 
             const inA = transforms[0].handler({ code: 'export const x = 1', environment: { name: 'proj-a' } })
+            const inDerivedA = transforms[0].handler({
+              code: 'export const x = 1',
+              environment: { name: 'proj-a-environment-1' },
+            })
             const inB = transforms[0].handler({ code: 'export const x = 1', environment: { name: 'proj-b' } })
             assert.ok(inA.code.includes('rstest_register_setup_id'))
+            assert.ok(inDerivedA.code.includes('rstest_register_setup_id'))
             assert.strictEqual(inB.code.includes('rstest_register_setup_id'), false)
           },
         }
@@ -1669,6 +1689,189 @@ describe('datadog-plugin-rstest utilities', () => {
             },
           ],
         })
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('captures teardown errors on watch close even when reporter.onExit runs first', async () => {
+      const harness = setupMockChannels()
+      try {
+        const teardownError = new Error('Global teardown failed')
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters.at(-1)
+            reporter.onTestFileResult({
+              project: 'rstest',
+              testPath: '/repo/a.test.ts',
+              status: 'passed',
+              duration: 5,
+              results: [{ name: 'passes', testPath: '/repo/a.test.ts', status: 'passed', duration: 5 }],
+              meta: {},
+            })
+            await reporter.onTestRunEnd({ results: [], unhandledErrors: [] })
+            context.closeWatchSession = async () => {
+              try {
+                throw teardownError
+              } finally {
+                await reporter.onExit()
+              }
+            }
+          },
+        }
+        instrumentRunTests(exportsObj)
+        const context = {
+          command: 'watch',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        }
+        await exportsObj.runTests(context)
+        assert.strictEqual(harness.recorded.sessions.length, 0)
+        const closeWatchSession = context.closeWatchSession
+        await assert.rejects(() => closeWatchSession(), { message: 'Global teardown failed' })
+        assert.strictEqual(harness.recorded.sessions.length, 1)
+        assert.strictEqual(harness.recorded.sessions[0].status, 'fail')
+        assert.strictEqual(harness.recorded.sessions[0].error?.message, 'Global teardown failed')
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('scopes static setup coverage to each Rstest project when projects share a setup file', async () => {
+      const harness = setupMockChannels({ isCodeCoverageEnabled: true })
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const projA = context.projects[0]
+            const projB = context.projects[1]
+            const pluginA = projA.normalizedConfig.plugins.find(
+              p => p.name === 'datadog:rstest-tia-coverage-sourcemaps'
+            )
+            const pluginB = projB.normalizedConfig.plugins.find(
+              p => p.name === 'datadog:rstest-tia-coverage-sourcemaps'
+            )
+            assert.ok(pluginA)
+            assert.ok(pluginB)
+
+            let afterCompileA
+            let afterCompileB
+            pluginA.setup({ onAfterEnvironmentCompile (cb) { afterCompileA = cb } })
+            pluginB.setup({ onAfterEnvironmentCompile (cb) { afterCompileB = cb } })
+
+            const makeScopedMap = (sources, file) => JSON.stringify({
+              version: 3,
+              file,
+              sources,
+              mappings: 'AAAA',
+            })
+
+            afterCompileA({
+              environment: { name: 'proj-a' },
+              stats: {
+                compilation: {
+                  outputOptions: { path: '/repo/dist-a' },
+                  assets: {
+                    'suite-a.js': { source: () => 'export const a = 1\n' },
+                    'suite-a.js.map': { source: () => makeScopedMap(['../src/a.test.ts'], 'suite-a.js') },
+                    'setup.js': { source: () => 'export const sa = 1\n' },
+                    'setup.js.map': {
+                      source: () => makeScopedMap(['../src/shared-setup.ts', '../src/fixture-a.ts'], 'setup.js'),
+                    },
+                  },
+                  options: {
+                    entry: {
+                      'suite-a': { import: ['/repo/src/a.test.ts'] },
+                      setup: { import: ['/repo/src/shared-setup.ts'] },
+                    },
+                  },
+                  entrypoints: new Map([
+                    ['suite-a', { getFiles: () => ['suite-a.js'] }],
+                    ['setup', { getFiles: () => ['setup.js'] }],
+                  ]),
+                },
+              },
+            })
+
+            afterCompileB({
+              environment: { name: 'proj-b' },
+              stats: {
+                compilation: {
+                  outputOptions: { path: '/repo/dist-b' },
+                  assets: {
+                    'suite-b.js': { source: () => 'export const b = 1\n' },
+                    'suite-b.js.map': { source: () => makeScopedMap(['../src/b.test.ts'], 'suite-b.js') },
+                    'setup.js': { source: () => 'export const sb = 1\n' },
+                    'setup.js.map': {
+                      source: () => makeScopedMap(['../src/shared-setup.ts', '../src/fixture-b.ts'], 'setup.js'),
+                    },
+                  },
+                  options: {
+                    entry: {
+                      'suite-b': { import: ['/repo/src/b.test.ts'] },
+                      setup: { import: ['/repo/src/shared-setup.ts'] },
+                    },
+                  },
+                  entrypoints: new Map([
+                    ['suite-b', { getFiles: () => ['suite-b.js'] }],
+                    ['setup', { getFiles: () => ['setup.js'] }],
+                  ]),
+                },
+              },
+            })
+
+            const reporter = context.reporters.at(-1)
+            reporter.onTestFileResult({
+              project: 'proj-a',
+              testPath: '/repo/src/a.test.ts',
+              status: 'passed',
+              duration: 5,
+              results: [{ name: 'tA', testPath: '/repo/src/a.test.ts', status: 'passed', duration: 5 }],
+              meta: {},
+            })
+            reporter.onTestFileResult({
+              project: 'proj-b',
+              testPath: '/repo/src/b.test.ts',
+              status: 'passed',
+              duration: 5,
+              results: [{ name: 'tB', testPath: '/repo/src/b.test.ts', status: 'passed', duration: 5 }],
+              meta: {},
+            })
+            await reporter.onTestRunEnd({ results: [], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: { coverage: { enabled: true, provider: 'v8' } },
+          projects: [
+            {
+              name: 'proj-a',
+              environmentName: 'proj-a',
+              rootPath: '/repo',
+              normalizedConfig: { setupFiles: ['/repo/src/shared-setup.ts'] },
+            },
+            {
+              name: 'proj-b',
+              environmentName: 'proj-b',
+              rootPath: '/repo',
+              normalizedConfig: { setupFiles: ['/repo/src/shared-setup.ts'] },
+            },
+          ],
+        })
+
+        assert.strictEqual(harness.recorded.suiteFinishes.length, 2)
+        const covA = harness.recorded.suiteFinishes[0].coverageFiles
+        const covB = harness.recorded.suiteFinishes[1].coverageFiles
+        assert.ok(covA.includes('/repo/src/fixture-a.ts'))
+        assert.strictEqual(covA.includes('/repo/src/fixture-b.ts'), false)
+        assert.ok(covB.includes('/repo/src/fixture-b.ts'))
+        assert.strictEqual(covB.includes('/repo/src/fixture-a.ts'), false)
       } finally {
         harness.cleanup()
       }

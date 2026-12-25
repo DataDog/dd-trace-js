@@ -679,6 +679,40 @@ function collectCompiledOutputRoots (context, projects) {
   return [...roots]
 }
 
+function doesEnvironmentBelongToProject (envName, ownerProject, context) {
+  if (!ownerProject || !envName) return true
+  const ownerEnv = ownerProject.environmentName || ownerProject.name || ''
+  const ownerName = ownerProject.name || ''
+  if ((ownerEnv && envName === ownerEnv) || (ownerName && envName === ownerName)) {
+    return true
+  }
+  const liveProjects = Array.isArray(context?.projects) ? context.projects : []
+  const matched = liveProjects.find(
+    p => p && (p.environmentName === envName || p.name === envName)
+  )
+  if (matched) {
+    const srcEnv = matched._environmentGroup?.sourceEnvironmentName
+    const srcName = matched._environmentGroup?.sourceProjectName
+    return Boolean((ownerEnv && srcEnv === ownerEnv) || (ownerName && srcName === ownerName))
+  }
+  return Boolean(ownerEnv && envName.startsWith(`${ownerEnv}-environment-`))
+}
+
+function getCoverageScopesForProject (project, reportedProjectName) {
+  const scopes = []
+  const add = (value) => {
+    if (typeof value === 'string' && value && !scopes.includes(value)) {
+      scopes.push(value)
+    }
+  }
+  add(project?.environmentName)
+  add(project?.name)
+  add(reportedProjectName)
+  add(project?._environmentGroup?.sourceEnvironmentName)
+  add(project?._environmentGroup?.sourceProjectName)
+  return scopes
+}
+
 /**
  * Creates an Rsbuild plugin that:
  * 1. Filters TIA-skippable suites directly out of Rstest's resolved `config.entry`
@@ -720,17 +754,14 @@ function createTestOptimizationPlugin ({
       ) {
         for (const [ownerProject, pathSet] of parallelWrappedSetupByProject.entries()) {
           if (!pathSet || pathSet.size === 0) continue
-          const ownerEnvName = ownerProject?.environmentName || ownerProject?.name || ''
           api.transform({
-            ...(ownerEnvName ? { environments: [ownerEnvName] } : undefined),
             test: (resourcePath) => {
               if (typeof resourcePath !== 'string' || !resourcePath) return false
               if (pathSet.has(normalizeFilePath(resourcePath))) return true
               return pathSet.has(normalizeFilePath(realpath(resourcePath)))
             },
           }, ({ code, environment }) => {
-            const liveOwnerEnv = ownerProject?.environmentName || ownerProject?.name || ownerEnvName
-            if (liveOwnerEnv && environment?.name && environment.name !== liveOwnerEnv) {
+            if (environment?.name && !doesEnvironmentBelongToProject(environment.name, ownerProject, context)) {
               return { code }
             }
             return {
@@ -881,12 +912,13 @@ function createTestOptimizationPlugin ({
       }
 
       if (runState.isCodeCoverageEnabled) {
-        api.onAfterEnvironmentCompile(({ stats }) => {
+        api.onAfterEnvironmentCompile(({ stats, environment }) => {
           try {
             const compilation = stats?.compilation
             const outputPath = compilation?.outputOptions?.path
             const assets = compilation?.assets
             if (!outputPath || !assets) return
+            const envScope = environment?.name || compilation?.name || undefined
 
             const assetNames = Object.keys(assets)
             for (const assetName of assetNames) {
@@ -924,7 +956,7 @@ function createTestOptimizationPlugin ({
                 const testFilePath = imports[0]
                 if (typeof testFilePath !== 'string') continue
                 const distPaths = collectEntrypointJsFiles(entrypoint).map(f => path.join(outputPath, f))
-                coverageResolver.registerEntryAssets(testFilePath, distPaths)
+                coverageResolver.registerEntryAssets(testFilePath, distPaths, envScope)
               }
             }
           } catch (err) {
@@ -1940,6 +1972,26 @@ function resolveProjectForReportedName (reportedProjectName, context, projectsBy
   return null
 }
 
+function findOriginalSetupFilesForProject (project, runState) {
+  const map = runState?.originalProjectSetupFiles
+  if (!project || !map || map.size === 0) return null
+  const direct = map.get(project)
+  if (direct) return direct
+  const srcEnv = project._environmentGroup?.sourceEnvironmentName
+  const srcName = project._environmentGroup?.sourceProjectName
+  if (!srcEnv && !srcName) return null
+  for (const [ownerProject, setupFiles] of map.entries()) {
+    if (!ownerProject) continue
+    if (
+      (srcEnv && ownerProject.environmentName === srcEnv) ||
+      (srcName && ownerProject.name === srcName)
+    ) {
+      return setupFiles
+    }
+  }
+  return null
+}
+
 function getProjectSetupEntryPaths (project, context, runState) {
   const paths = new Set()
   const baseRoot = project?.rootPath || project?.normalizedConfig?.root || context?.rootPath || process.cwd()
@@ -1952,7 +2004,7 @@ function getProjectSetupEntryPaths (project, context, runState) {
   }
   if (project) {
     addRaw(project.normalizedConfig?.setupFiles)
-    addRaw(runState?.originalProjectSetupFiles?.get(project))
+    addRaw(findOriginalSetupFilesForProject(project, runState))
   } else {
     addRaw(context?.normalizedConfig?.setupFiles)
   }
@@ -2242,10 +2294,13 @@ function createDatadogRstestReporter (context, runState, options = {}) {
         let coverageFiles
         if (runState.isCodeCoverageEnabled && !browserCtx.isBrowserMode) {
           const rawV8 = fileResult.meta?.__ddTestOptV8Coverage
-          const mergedFiles = new Set(runState.coverageResolver.getStaticEntryFiles(testSuiteAbsolutePath))
           const activeProject = resolveProjectForReportedName(fileResult.project, context, projectsByName)
+          const coverageScopes = getCoverageScopesForProject(activeProject, fileResult.project)
+          const mergedFiles = new Set(
+            runState.coverageResolver.getStaticEntryFiles(testSuiteAbsolutePath, coverageScopes)
+          )
           for (const setupPath of getProjectSetupEntryPaths(activeProject, context, runState)) {
-            for (const file of runState.coverageResolver.getStaticEntryFiles(setupPath)) {
+            for (const file of runState.coverageResolver.getStaticEntryFiles(setupPath, coverageScopes)) {
               mergedFiles.add(file)
             }
           }
@@ -2882,6 +2937,7 @@ function instrumentRunTests (exports) {
     }
 
     let keepAliveForWatch = false
+    let closeWatchWrapperDepth = 0
 
     // Register main-process Datadog reporter.
     const reporter = createDatadogRstestReporter(context, runState, {
@@ -2889,9 +2945,13 @@ function instrumentRunTests (exports) {
       workerConfigPayload,
       earlyFlakeDetectionFaultyThreshold: libraryConfig.earlyFlakeDetectionFaultyThreshold,
       onExitSession: async () => {
-        // Finalize on watch teardown OR on signal-interrupted one-shot CLI shutdown (where Rstest
-        // calls `process.exit()` right after `onExit()`), while leaving normal/startup-error paths
-        // to `finally` so thrown errors are captured on the session span.
+        // When closing through `wrappedCloseWatchSession`, defer finalization to the wrapper's
+        // `finally` so any globalTeardown rejection from `watchTeardown.close()` is captured on
+        // the session span. Still finalize here for direct watch teardown or signal-interrupted
+        // one-shot CLI shutdown (where Rstest calls `process.exit()` right after `onExit()`).
+        if (closeWatchWrapperDepth > 0) {
+          return
+        }
         if (keepAliveForWatch || interruptedSignal || getContextExitCode(context) >= 128) {
           await finalizeRun()
         }
@@ -2916,10 +2976,16 @@ function instrumentRunTests (exports) {
         keepAliveForWatch = true
         const originalCloseWatchSession = context.closeWatchSession
         context.closeWatchSession = async function wrappedCloseWatchSession () {
+          closeWatchWrapperDepth++
+          let closeError
           try {
             return await originalCloseWatchSession.apply(this, arguments)
+          } catch (err) {
+            closeError = err
+            throw err
           } finally {
-            await finalizeRun()
+            closeWatchWrapperDepth--
+            await finalizeRun(closeError)
           }
         }
       }
@@ -2961,8 +3027,15 @@ function instrumentGenerateCoverage (exports) {
     // Rstest's `getSetupCoverageExcludes` excludes user setup files wrapped by our parallel orchestrator.
     const swappedSetupFiles = []
     if (runState?.originalProjectSetupFiles?.size > 0) {
-      for (const [project, originalSetup] of runState.originalProjectSetupFiles.entries()) {
-        if (project?.normalizedConfig && Array.isArray(project.normalizedConfig.setupFiles)) {
+      const candidateProjects = new Set(runState.originalProjectSetupFiles.keys())
+      if (Array.isArray(context?.projects)) {
+        for (const proj of context.projects) {
+          if (proj) candidateProjects.add(proj)
+        }
+      }
+      for (const project of candidateProjects) {
+        const originalSetup = findOriginalSetupFilesForProject(project, runState)
+        if (originalSetup && project?.normalizedConfig && Array.isArray(project.normalizedConfig.setupFiles)) {
           swappedSetupFiles.push([project, project.normalizedConfig.setupFiles])
           project.normalizedConfig.setupFiles = [...project.normalizedConfig.setupFiles, ...originalSetup]
         }

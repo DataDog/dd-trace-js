@@ -3390,5 +3390,272 @@ test('proj-b file 2 sees preserved shared state', () => {
         assert.strictEqual(t.meta[TEST_STATUS], 'pass', testOutput)
       }
     })
+
+    it('keeps fixture setup and cleanup errors associated with the native repeat that failed', async () => {
+      receiver.setSettings({ itr_enabled: false })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/fixture-repeat-errors.test.mjs'],
+}\n`,
+        'fixture-repeat-errors.test.mjs': `import { expect, test } from '@rstest/core'
+
+let setupCalls = 0
+let cleanupCalls = 0
+
+const fxTest = test.extend({
+  resource: async ({}, use) => {
+    const callNum = ++cleanupCalls
+    await use('res')
+    if (callNum === 1) {
+      throw new Error('cleanup-1')
+    }
+  },
+  dep: async ({ resource }, use) => {
+    const callNum = ++setupCalls
+    if (callNum === 1) {
+      throw new Error('setup-1')
+    }
+    if (callNum === 3) {
+      throw new Error('setup-2')
+    }
+    await use(resource)
+  },
+})
+
+fxTest(
+  'keeps setup errors bound to each repeat',
+  { repeats: 1, retry: 1 },
+  ({ dep }) => {
+    expect(dep).toBe('res')
+  }
+)
+`,
+      })
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      const runs = tests.filter(t => t.meta[TEST_NAME] === 'keeps setup errors bound to each repeat')
+      assert.strictEqual(runs.length, 4, `Expected 4 attempt spans, got ${runs.length}:\n${testOutput}`)
+      assert.strictEqual(runs[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.ok(
+        String(runs[0].meta['error.message'] || '').includes('setup-1'),
+        `Expected repeat 0 retry 0 error setup-1, got: ${runs[0].meta['error.message']}`
+      )
+      assert.strictEqual(runs[1].meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(runs[2].meta[TEST_STATUS], 'fail', testOutput)
+      assert.ok(
+        String(runs[2].meta['error.message'] || '').includes('setup-2'),
+        `Expected repeat 1 retry 0 error setup-2 (not cleanup-1), got: ${runs[2].meta['error.message']}`
+      )
+      assert.strictEqual(runs[3].meta[TEST_STATUS], 'pass', testOutput)
+    })
+
+    it('evicts parallel setup modules across derived @rstest-environment files under isolate: false', async () => {
+      receiver.setSettings({ itr_enabled: false })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  isolate: false,
+  pool: { maxWorkers: 1 },
+  sequence: { setupFiles: 'parallel' },
+  setupFiles: ['rstest-fixtures/derived-setup.mjs'],
+  include: ['rstest-fixtures/derived-*.test.mjs'],
+}\n`,
+        'derived-setup.mjs': `globalThis.__ddDerivedSetupRuns = (globalThis.__ddDerivedSetupRuns || 0) + 1
+`,
+        'derived-1.test.mjs': `/**
+ * @rstest-environment node
+ * @rstest-environment-options { "customTag": "derived-group" }
+ */
+import { expect, test } from '@rstest/core'
+test('derived env file 1 sees parallel setup', () => {
+  globalThis.__ddDerivedFilesRun = (globalThis.__ddDerivedFilesRun || 0) + 1
+  expect(globalThis.__ddDerivedSetupRuns).toBe(globalThis.__ddDerivedFilesRun)
+})
+`,
+        'derived-2.test.mjs': `/**
+ * @rstest-environment node
+ * @rstest-environment-options { "customTag": "derived-group" }
+ */
+import { expect, test } from '@rstest/core'
+test('derived env file 2 re-runs parallel setup after eviction', () => {
+  globalThis.__ddDerivedFilesRun = (globalThis.__ddDerivedFilesRun || 0) + 1
+  expect(globalThis.__ddDerivedSetupRuns).toBe(globalThis.__ddDerivedFilesRun)
+})
+`,
+      })
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+      assert.strictEqual(tests.length, 2, testOutput)
+      for (const t of tests) {
+        assert.strictEqual(t.meta[TEST_STATUS], 'pass', testOutput)
+      }
+    })
+
+    it('scopes static setup coverage per project when projects share a setup file', async () => {
+      receiver.setSettings({
+        itr_enabled: true,
+        code_coverage: true,
+        tests_skipping: false,
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `import path from 'node:path'
+const dir = path.resolve('rstest-fixtures')
+export default {
+  coverage: {
+    enabled: true,
+    provider: 'v8',
+    reporters: ['json'],
+    reportsDirectory: 'rstest-fixtures/cov-shared-setup-out',
+  },
+  projects: [
+    {
+      name: 'proj-a',
+      include: ['rstest-fixtures/scoped-a.test.mjs'],
+      setupFiles: ['rstest-fixtures/shared-alias-setup.mjs'],
+      resolve: { alias: { '#proj-dep': path.join(dir, 'dep-a.mjs') } },
+    },
+    {
+      name: 'proj-b',
+      include: ['rstest-fixtures/scoped-b.test.mjs'],
+      setupFiles: ['rstest-fixtures/shared-alias-setup.mjs'],
+      resolve: { alias: { '#proj-dep': path.join(dir, 'dep-b.mjs') } },
+    },
+  ],
+}\n`,
+        'dep-a.mjs': 'export const depLabel = "from-a"\n',
+        'dep-b.mjs': 'export const depLabel = "from-b"\n',
+        'shared-alias-setup.mjs': `import { depLabel } from '#proj-dep'
+globalThis.__ddScopedDepLabel = depLabel
+`,
+        'scoped-a.test.mjs': `import { expect, test } from '@rstest/core'
+test('proj-a sees dep-a', () => {
+  expect(globalThis.__ddScopedDepLabel).toBe('from-a')
+})
+`,
+        'scoped-b.test.mjs': `import { expect, test } from '@rstest/core'
+test('proj-b sees dep-b', () => {
+  expect(globalThis.__ddScopedDepLabel).toBe('from-b')
+})
+`,
+      })
+      const { exitCode, payloads } = await runRstest(
+        'run --config rstest-fixtures/rstest.config.mjs',
+        {},
+        ({ url }) => url.endsWith('/api/v2/citestcycle') || url.endsWith('/api/v2/citestcov')
+      )
+      assert.strictEqual(exitCode, 0, testOutput)
+      const events = payloads
+        .filter(({ url }) => url.endsWith('/api/v2/citestcycle'))
+        .flatMap(({ payload }) => payload.events)
+      const { testSuites } = assertCompleteSession(events, testOutput)
+      const suiteA = testSuites.find(s => s.meta[TEST_SUITE]?.endsWith('scoped-a.test.mjs'))
+      const suiteB = testSuites.find(s => s.meta[TEST_SUITE]?.endsWith('scoped-b.test.mjs'))
+      assert.ok(suiteA, testOutput)
+      assert.ok(suiteB, testOutput)
+
+      const covEntries = payloads
+        .filter(({ url }) => url.endsWith('/api/v2/citestcov'))
+        .flatMap(({ payload }) => payload)
+        .flatMap(({ content }) => content.coverages || [])
+      const covA = covEntries
+        .filter(c => Number(c.test_suite_id) === Number(suiteA.test_suite_id))
+        .flatMap(c => (c.files || []).map(f => f.filename))
+      const covB = covEntries
+        .filter(c => Number(c.test_suite_id) === Number(suiteB.test_suite_id))
+        .flatMap(c => (c.files || []).map(f => f.filename))
+
+      assert.ok(
+        covA.some(f => f.endsWith('rstest-fixtures/dep-a.mjs')),
+        `Expected dep-a.mjs in proj-a coverage, got: ${JSON.stringify(covA)}`
+      )
+      assert.strictEqual(
+        covA.some(f => f.endsWith('rstest-fixtures/dep-b.mjs')),
+        false,
+        `Did not expect dep-b.mjs in proj-a coverage, got: ${JSON.stringify(covA)}`
+      )
+      assert.ok(
+        covB.some(f => f.endsWith('rstest-fixtures/dep-b.mjs')),
+        `Expected dep-b.mjs in proj-b coverage, got: ${JSON.stringify(covB)}`
+      )
+      assert.strictEqual(
+        covB.some(f => f.endsWith('rstest-fixtures/dep-a.mjs')),
+        false,
+        `Did not expect dep-a.mjs in proj-b coverage, got: ${JSON.stringify(covB)}`
+      )
+    })
+
+    it('captures globalTeardown rejection on the session span when watch().close() rejects', async () => {
+      receiver.setSettings({ itr_enabled: false })
+      writeFixtureFiles(fixtureDir, {
+        'watch-teardown-fail.test.mjs': `import { expect, test } from '@rstest/core'
+test('watch test passes before teardown throws', () => {
+  expect(1).toBe(1)
+})
+`,
+        'failing-global-teardown.mjs': `export default function globalSetup () {
+  return async () => {
+    throw new Error('watch global teardown boom')
+  }
+}
+`,
+        'run-watch-teardown-fail.mjs': `import { createRstest } from '@rstest/core/api'
+
+const rstest = await createRstest({
+  cwd: ${JSON.stringify(cwd)},
+  config: {
+    include: ['rstest-fixtures/watch-teardown-fail.test.mjs'],
+    globalSetup: ['rstest-fixtures/failing-global-teardown.mjs'],
+  },
+})
+
+const watcher = await rstest.watch()
+let closeRejected = false
+try {
+  await watcher.close()
+} catch (err) {
+  closeRejected = true
+  console.log('CLOSE_REJECTED:' + (err?.message || String(err)))
+}
+if (!closeRejected) {
+  process.exitCode = 1
+}
+`,
+      })
+
+      testOutput = ''
+      childProcess = exec(`${process.execPath} rstest-fixtures/run-watch-teardown-fail.mjs`, {
+        cwd,
+        env: {
+          ...getCiVisAgentlessConfig(receiver.port),
+          NODE_OPTIONS: '--import dd-trace/register.js -r dd-trace/ci/init',
+        },
+      })
+      childProcess.stdout.on('data', chunk => { testOutput += chunk.toString() })
+      childProcess.stderr.on('data', chunk => { testOutput += chunk.toString() })
+
+      let collectedPayloads = []
+      const gatherPromise = receiver.gatherPayloadsUntilChildExit(
+        childProcess,
+        ({ url }) => url.endsWith('/api/v2/citestcycle'),
+        payloads => { collectedPayloads = payloads }
+      ).catch(err => {
+        err.message = `${err.message}\n--- child output ---\n${testOutput}`
+        throw err
+      })
+      const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), gatherPromise])
+      assert.strictEqual(exitCode, 0, testOutput)
+      assert.ok(testOutput.includes('CLOSE_REJECTED:'), testOutput)
+
+      const events = collectedPayloads.flatMap(({ payload }) => payload.events)
+      const { testSession } = assertCompleteSession(events, testOutput)
+      assert.strictEqual(testSession.meta[TEST_STATUS], 'fail', testOutput)
+      assert.ok(
+        Boolean(testSession.meta['error.message']),
+        `Expected global teardown error on session span, got meta: ${JSON.stringify(testSession.meta)}`
+      )
+    })
   })
 })
