@@ -3971,12 +3971,13 @@ test('timed-out body unblocked in list afterEach emits one failure span', { time
       assert.strictEqual(runs[0].meta[TEST_FINAL_STATUS], 'fail', testOutput)
     })
 
-    it('preserves Rstest 0.12 parameterized titles for null values and matches TM rules', async () => {
+    it('preserves Rstest 0.12 parameterized titles for null and missing values and matches TM rules', async () => {
       const installedVersion = JSON.parse(
         fs.readFileSync(path.join(cwd, 'node_modules', '@rstest', 'core', 'package.json'), 'utf8')
       ).version
       const isPreV1 = Number.parseInt(installedVersion.split('.')[0], 10) < 1
       const expectedNullTitle = isPreV1 ? 'case undefined' : 'case null'
+      const expectedMissingTitle = isPreV1 ? 'missing undefined' : 'missing $label'
 
       receiver.setSettings({
         itr_enabled: false,
@@ -3986,6 +3987,7 @@ test('timed-out body unblocked in list afterEach emits one failure span', { time
         rstest: {
           'rstest-fixtures/null-title.test.mjs': {
             [expectedNullTitle]: { properties: { disabled: true } },
+            [expectedMissingTitle]: { properties: { disabled: true } },
           },
         },
       })
@@ -3998,6 +4000,10 @@ test('timed-out body unblocked in list afterEach emits one failure span', { time
 test.each([{ label: null }, { label: 'ok' }])('case $label', ({ label }) => {
   expect(label).toBe('ok')
 })
+
+test.each([{}, { label: 'present' }])('missing $label', ({ label }) => {
+  expect(label).toBe('present')
+})
 `,
       })
 
@@ -4007,15 +4013,23 @@ test.each([{ label: null }, { label: 'ok' }])('case $label', ({ label }) => {
       const { tests } = assertCompleteSession(events, testOutput)
 
       const nullCase = tests.find(t => t.meta[TEST_NAME] === expectedNullTitle)
+      const missingCase = tests.find(t => t.meta[TEST_NAME] === expectedMissingTitle)
       const okCase = tests.find(t => t.meta[TEST_NAME] === 'case ok')
+      const presentCase = tests.find(t => t.meta[TEST_NAME] === 'missing present')
       assert.ok(nullCase, `Expected test named "${expectedNullTitle}":\n${testOutput}`)
       assert.strictEqual(nullCase.meta[TEST_STATUS], 'skip', testOutput)
       assert.strictEqual(nullCase.meta[TEST_MANAGEMENT_IS_DISABLED], 'true', testOutput)
+      assert.ok(missingCase, `Expected test named "${expectedMissingTitle}":\n${testOutput}`)
+      assert.strictEqual(missingCase.meta[TEST_STATUS], 'skip', testOutput)
+      assert.strictEqual(missingCase.meta[TEST_MANAGEMENT_IS_DISABLED], 'true', testOutput)
       assert.ok(okCase, testOutput)
       assert.strictEqual(okCase.meta[TEST_STATUS], 'pass', testOutput)
+      assert.ok(presentCase, testOutput)
+      assert.strictEqual(presentCase.meta[TEST_STATUS], 'pass', testOutput)
     })
 
-    it('continues EFD repeats after a transient test-scoped fixture setup failure', async () => {
+    it('continues EFD repeats after a fixture setup failure and skips dependent fixtures', async () => {
+      const logFile = path.join(fixtureDir, 'efd-fixture-events.json')
       receiver.setSettings({
         itr_enabled: false,
         known_tests_enabled: true,
@@ -4036,16 +4050,36 @@ test.each([{ label: null }, { label: 'ok' }])('case $label', ({ label }) => {
         'rstest.config.mjs': `export default {
   include: ['rstest-fixtures/efd-fixture.test.mjs'],
 }\n`,
-        'efd-fixture.test.mjs': `import { expect, test } from '@rstest/core'
+        'efd-fixture.test.mjs': `import fs from 'node:fs'
+import { expect, test } from '@rstest/core'
+
+const events = []
+const record = (ev) => {
+  events.push(ev)
+  fs.writeFileSync(${JSON.stringify(logFile)}, JSON.stringify(events))
+}
 
 let fixtureCalls = 0
 const withTransientFixture = test.extend({
-  resource: async ({}, use) => {
+  outer: async ({}, use) => {
+    record('outer-setup')
+    try {
+      await use('outer-ok')
+    } finally {
+      record('outer-cleanup')
+    }
+  },
+  resource: async ({ outer }, use) => {
     fixtureCalls++
+    record('resource-setup-' + fixtureCalls + '-' + outer)
     if (fixtureCalls === 1) {
       throw new Error('transient fixture boom')
     }
     await use('ready')
+  },
+  dependent: async ({ resource }, use) => {
+    record('dependent-setup-' + String(resource))
+    await use('dep-' + String(resource))
   },
 })
 
@@ -4053,8 +4087,8 @@ test('known stable test', () => {
   expect(true).toBe(true)
 })
 
-withTransientFixture('new test with transient fixture failure', ({ resource }) => {
-  expect(resource).toBe('ready')
+withTransientFixture('new test with transient fixture failure', ({ dependent }) => {
+  expect(dependent).toBe('dep-ready')
 })
 `,
       })
@@ -4072,6 +4106,23 @@ withTransientFixture('new test with transient fixture failure', ({ resource }) =
       assert.strictEqual(efdRuns[1].meta[TEST_STATUS], 'pass', testOutput)
       assert.strictEqual(efdRuns[2].meta[TEST_STATUS], 'pass', testOutput)
       assert.strictEqual(efdRuns[2].meta[TEST_FINAL_STATUS], 'pass', testOutput)
+
+      const fixtureEvents = JSON.parse(fs.readFileSync(logFile, 'utf8'))
+      assert.strictEqual(
+        fixtureEvents.filter(e => e === 'dependent-setup-undefined').length,
+        0,
+        `Dependent fixture must not run after suppressed upstream setup failure: ${JSON.stringify(fixtureEvents)}`
+      )
+      assert.strictEqual(
+        fixtureEvents.filter(e => e === 'dependent-setup-ready').length,
+        2,
+        `Dependent fixture should run on passing repeats: ${JSON.stringify(fixtureEvents)}`
+      )
+      assert.strictEqual(
+        fixtureEvents.filter(e => e === 'outer-cleanup').length,
+        3,
+        `Already-started outer fixture must clean up on every attempt: ${JSON.stringify(fixtureEvents)}`
+      )
     })
 
     it('applies quarantine suppression to programmatic createRstest().run() results', async () => {

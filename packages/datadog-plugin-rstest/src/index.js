@@ -207,6 +207,7 @@ class RstestPlugin extends CiPlugin {
           'rstest'
         ),
         ...requestErrorTags,
+        ...(checkoutContext ? { [TEST_SESSION_NAME]: testSessionName } : undefined),
         [TEST_SOURCE_FILE]: testSuite,
         [TEST_SOURCE_START]: 1,
       }

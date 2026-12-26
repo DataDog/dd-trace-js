@@ -3009,5 +3009,397 @@ describe('datadog-plugin-rstest utilities', () => {
         fs.rmSync(otherRepo, { recursive: true, force: true })
       }
     })
+
+    it('does not inherit host CODEOWNERS when a selected programmatic checkout has none', async () => {
+      const otherRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-rstest-no-codeowners-'))
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      }
+      const runGit = (...args) => execFileSync('git', args, { cwd: otherRepo, encoding: 'utf8', env: gitEnv }).trim()
+
+      let plugin
+      try {
+        runGit('init', '-b', 'main')
+        runGit('remote', 'add', 'origin', 'https://github.com/example/no-codeowners-repo.git')
+        fs.mkdirSync(path.join(otherRepo, 'tests'), { recursive: true })
+        const otherTestPath = path.join(otherRepo, 'tests', 'sample.test.ts')
+        fs.writeFileSync(otherTestPath, 'export {}\n')
+        runGit('add', '.')
+        runGit('commit', '-m', 'init without codeowners')
+
+        const startedSpans = []
+        let spanSeq = 0
+        const fakeTracer = {
+          _exporter: {
+            addMetadataTags () {},
+            getLibraryConfiguration (cfg, cb) { cb(null, {}) },
+            flush (cb) { cb?.() },
+          },
+          startSpan (name, options) {
+            const id = ++spanSeq
+            const tags = { ...(options?.tags || {}) }
+            const span = {
+              name,
+              tags,
+              setTag (k, v) { tags[k] = v },
+              context () {
+                return {
+                  _traceId: String(id),
+                  _spanId: String(id),
+                  toTraceId () { return String(id) },
+                  toSpanId () { return String(id) },
+                  getTags () { return tags },
+                  getTag (k) { return tags[k] },
+                  _trace: { startTime: 0, ticks: 0, origin: '', started: [] },
+                }
+              },
+              finish () {},
+            }
+            startedSpans.push(span)
+            return span
+          },
+          extract () { return { _trace: { startTime: 0, ticks: 0, origin: '', started: [] } } },
+        }
+
+        plugin = new RstestPlugin(fakeTracer, { testOptimization: {}, tracing: {} })
+        plugin.configure({ enabled: true }, false)
+        plugin.testEnvironmentMetadata = {
+          'test.framework': 'rstest',
+          'git.checkout.root': process.cwd(),
+        }
+        plugin.repositoryRoot = process.cwd()
+        plugin.testConfiguration = { gitRoot: process.cwd() }
+
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters[0]
+            reporter.onTestFileResult({
+              testPath: otherTestPath,
+              status: 'passed',
+              results: [{ name: 'no host codeowners', testPath: otherTestPath, status: 'passed' }],
+            })
+            await reporter.onTestRunEnd({ results: [], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(exportsObj)
+
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: otherRepo,
+          reporters: [],
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: otherRepo, normalizedConfig: {} }],
+        })
+
+        const suiteSpan = startedSpans.find(s => s.name === 'rstest.test_suite')
+        const testSpan = startedSpans.find(s => s.name === 'rstest.test')
+        assert.ok(suiteSpan)
+        assert.ok(testSpan)
+        assert.strictEqual(suiteSpan.tags['test.codeowners'], undefined)
+        assert.strictEqual(testSpan.tags['test.codeowners'], undefined)
+      } finally {
+        plugin?.configure({ enabled: false }, false)
+        fs.rmSync(otherRepo, { recursive: true, force: true })
+      }
+    })
+
+    it('retains static async dependencies in TIA coverage when isolate is false', async () => {
+      const harness = setupMockChannels({
+        isCodeCoverageEnabled: true,
+        repositoryRoot: '/repo',
+      })
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const plugin = context.projects[0].normalizedConfig.plugins.find(
+              p => p.name === 'datadog:rstest-tia-coverage-sourcemaps'
+            )
+            let afterEnvCompile
+            plugin.setup({
+              onAfterEnvironmentCompile (cb) { afterEnvCompile = cb },
+            })
+
+            const initialMap = JSON.stringify({
+              version: 3,
+              sources: ['../src/eager.js'],
+              names: [],
+              mappings: 'AAAA',
+            })
+            const lazyMap = JSON.stringify({
+              version: 3,
+              sources: ['../src/cached-dynamic.js'],
+              names: [],
+              mappings: 'AAAA',
+            })
+            afterEnvCompile({
+              environment: { name: 'node' },
+              stats: {
+                compilation: {
+                  name: 'node',
+                  outputOptions: { path: '/repo/dist' },
+                  assets: {
+                    'suite.js': { source: () => 'export const a = 1\n' },
+                    'suite.js.map': { source: () => initialMap },
+                    'lazy.js': { source: () => 'export const b = 2\n' },
+                    'lazy.js.map': { source: () => lazyMap },
+                  },
+                  options: { entry: { suite: { import: ['/repo/suite.test.js'] } } },
+                  entrypoints: new Map([
+                    ['suite', {
+                      getFiles: () => ['suite.js'],
+                      getChildren: () => [{ getFiles: () => ['lazy.js'] }],
+                    }],
+                  ]),
+                },
+              },
+            })
+
+            const reporter = context.reporters[0]
+            reporter.onTestFileResult({
+              project: 'node',
+              testPath: '/repo/suite.test.js',
+              status: 'passed',
+              meta: { __ddTestOptV8Coverage: [{ url: 'file:///repo/dist/suite.js', offsets: [0] }] },
+              results: [{ name: 'uses cached dynamic dep', testPath: '/repo/suite.test.js', status: 'passed' }],
+            })
+          },
+        }
+
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: { isolate: false },
+          projects: [
+            { name: 'node', environmentName: 'node', rootPath: '/repo', normalizedConfig: { isolate: false } },
+          ],
+        })
+
+        assert.strictEqual(harness.recorded.suiteFinishes.length, 1)
+        const coveredFiles = harness.recorded.suiteFinishes[0].coverageFiles
+        assert.ok(coveredFiles.includes(path.normalize('/repo/src/eager.js')))
+        assert.ok(coveredFiles.includes(path.normalize('/repo/src/cached-dynamic.js')))
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('keeps static async coverage in the selected build environment when a derived env has no async chunks', () => {
+      const resolver = createSourceMapCoverageResolver('/repo')
+      const makeMap = src => JSON.stringify({ version: 3, sources: [src], names: [], mappings: 'AAAA' })
+      resolver.registerAsset('/repo/dist/source-eager.js', 'const a = 1', makeMap('../src/source-eager.js'))
+      resolver.registerAsset('/repo/dist/source-async.js', 'const b = 2', makeMap('../src/source-async.js'))
+      resolver.registerAsset('/repo/dist/derived-eager.js', 'const c = 3', makeMap('../src/derived-eager.js'))
+
+      resolver.registerEntryAssets(
+        '/repo/shared.test.js',
+        ['/repo/dist/source-eager.js'],
+        'source-env',
+        ['/repo/dist/source-async.js']
+      )
+      resolver.registerEntryAssets(
+        '/repo/shared.test.js',
+        ['/repo/dist/derived-eager.js'],
+        'derived-env',
+        []
+      )
+
+      const files = resolver.getStaticEntryFiles('/repo/shared.test.js', ['derived-env', 'source-env'])
+      assert.ok(files.includes(path.normalize('/repo/src/derived-eager.js')))
+      assert.ok(!files.includes(path.normalize('/repo/src/source-async.js')))
+    })
+
+    it('preserves Attempt to Fix skips after a passing repeat', async () => {
+      const harness = setupMockChannels({
+        isTestManagementEnabled: true,
+        testManagementTests: {
+          rstest: {
+            'skip-after-pass.test.ts': {
+              'passes then skips': { properties: { attempt_to_fix: true } },
+            },
+          },
+        },
+      })
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters[0]
+            reporter.onTestFileResult({
+              testPath: '/repo/skip-after-pass.test.ts',
+              status: 'skipped',
+              results: [
+                {
+                  name: 'passes then skips',
+                  testPath: '/repo/skip-after-pass.test.ts',
+                  status: 'skipped',
+                  meta: {
+                    __ddTestOptMeta: { mode: 'attempt_to_fix', isAttemptToFix: true },
+                    __ddTestOptAttempts: [
+                      { status: 'pass', startTime: 100, finishTime: 105, retryIndex: 0 },
+                      { status: 'skip', startTime: 110, finishTime: 112, retryIndex: 1 },
+                    ],
+                  },
+                },
+              ],
+            })
+          },
+        }
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+
+        assert.strictEqual(harness.recorded.tests.length, 2)
+        assert.strictEqual(harness.recorded.tests[0].outcome, 'pass')
+        assert.strictEqual(harness.recorded.tests[1].outcome, 'skip')
+        assert.strictEqual(harness.recorded.tests[1].finalStatus, 'skip')
+        assert.strictEqual(harness.recorded.tests[1].attemptToFixPassed, undefined)
+        assert.strictEqual(harness.recorded.suiteFinishes[0].status, 'skip')
+        assert.strictEqual(harness.recorded.sessions[0].status, 'skip')
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('applies TIA empty-project override and publishes skipped suites for later compiler groups', async () => {
+      const harness = setupMockChannels({
+        isSuitesSkippingEnabled: true,
+        skippableSuites: ['node-a.test.ts', 'node-b.test.ts'],
+        repositoryRoot: '/repo',
+      })
+      try {
+        const nodeA = {
+          name: 'node-a',
+          environmentName: 'node-a',
+          rootPath: '/repo',
+          normalizedConfig: { passWithNoTests: false },
+          runtimeConfig: { passWithNoTests: false },
+        }
+        const nodeB = {
+          name: 'node-b',
+          environmentName: 'node-b',
+          rootPath: '/repo',
+          normalizedConfig: { passWithNoTests: false },
+          runtimeConfig: { passWithNoTests: false },
+        }
+        const browserProject = {
+          name: 'browser',
+          environmentName: 'browser',
+          rootPath: '/repo',
+          normalizedConfig: { passWithNoTests: false, browser: { enabled: true } },
+          runtimeConfig: { passWithNoTests: false },
+        }
+
+        const exportsObj = {
+          async runTests (context) {
+            const plugin = nodeA.normalizedConfig.plugins.find(
+              p => p.name === 'datadog:rstest-tia-coverage-sourcemaps'
+            )
+            let modifyRspackConfigHandler
+            let beforeCreateCompiler
+            plugin.setup({
+              modifyRspackConfig ({ handler }) { modifyRspackConfigHandler = handler },
+              onBeforeCreateCompiler (cb) { beforeCreateCompiler = cb },
+            })
+
+            const entryA = { a: '/repo/node-a.test.ts' }
+            modifyRspackConfigHandler({ entry: entryA }, { environment: { name: 'node-a' } })
+            beforeCreateCompiler()
+
+            const entryB = { b: '/repo/node-b.test.ts' }
+            modifyRspackConfigHandler({ entry: entryB }, { environment: { name: 'node-b' } })
+            beforeCreateCompiler()
+
+            assert.strictEqual(Object.keys(entryA).length, 0)
+            assert.strictEqual(Object.keys(entryB).length, 0)
+            assert.strictEqual(nodeA.normalizedConfig.passWithNoTests, true)
+            assert.strictEqual(nodeB.normalizedConfig.passWithNoTests, true)
+            assert.strictEqual(nodeB.runtimeConfig.passWithNoTests, true)
+            assert.strictEqual(browserProject.normalizedConfig.passWithNoTests, false)
+            assert.strictEqual(context.normalizedConfig.passWithNoTests, false)
+          },
+        }
+
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: { passWithNoTests: false },
+          projects: [nodeA, nodeB, browserProject],
+        })
+
+        assert.deepStrictEqual(harness.recorded.itrSkippedSuites, ['node-a.test.ts', 'node-b.test.ts'])
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('keeps terminal unindexed result.errors separate from earlier duplicate retryErrors', async () => {
+      const harness = setupMockChannels({ repositoryRoot: '/repo' })
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters[0]
+            reporter.onTestFileResult({
+              testPath: '/repo/terminal-retry.test.ts',
+              status: 'failed',
+              results: [
+                {
+                  name: 'distinct terminal failure',
+                  testPath: '/repo/terminal-retry.test.ts',
+                  status: 'failed',
+                  retryCount: 1,
+                  retryErrors: [{ message: 'first attempt duplicate error' }],
+                  errors: [{ message: 'distinct terminal error' }],
+                  meta: {
+                    __ddTestOptMeta: { mode: 'normal' },
+                    __ddTestOptAttempts: [
+                      {
+                        status: 'fail',
+                        startTime: 100,
+                        finishTime: 110,
+                        retryIndex: 0,
+                        runnerRetryCount: 0,
+                        error: { message: 'first attempt error' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            })
+          },
+        }
+
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+
+        assert.strictEqual(harness.recorded.tests.length, 2)
+        assert.strictEqual(harness.recorded.tests[0].error.message, 'first attempt error')
+        assert.strictEqual(harness.recorded.tests[1].error.message, 'distinct terminal error')
+      } finally {
+        harness.cleanup()
+      }
+    })
   })
 })

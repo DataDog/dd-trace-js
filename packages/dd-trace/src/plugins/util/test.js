@@ -1230,7 +1230,7 @@ const MATCHER_REGEX = 5
 
 const WILDCARD_OR_ESCAPE_REGEX = /[*?\\]/
 
-function getCodeOwnersFileEntries (rootDir) {
+function getCodeOwnersFileEntries (rootDir, { fallbackToCwd = true } = {}) {
   let codeOwnersContent
   let usedRootDir = rootDir
   let isTriedCwd = false
@@ -1245,7 +1245,7 @@ function getCodeOwnersFileEntries (rootDir) {
   codeOwnersContent = readCodeOwners(usedRootDir)
 
   // If we haven't found CODEOWNERS in the provided root dir, we try with process.cwd()
-  if (!codeOwnersContent && !isTriedCwd) {
+  if (!codeOwnersContent && !isTriedCwd && fallbackToCwd) {
     codeOwnersContent = readCodeOwners(processCwd)
   }
 

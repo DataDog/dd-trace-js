@@ -649,4 +649,108 @@ describe('CI Visibility Exporter Test Optimization HTTP cache', () => {
       done()
     })
   })
+
+  it('scopes HTTP cache reads to the requested checkout and fetches live data for a different checkout', async () => {
+    getConfig().DD_API_KEY = '1'
+    const otherSettingsResponse = {
+      data: {
+        attributes: {
+          code_coverage: false,
+          tests_skipping: true,
+          itr_enabled: true,
+          require_git: false,
+          early_flake_detection: { enabled: false },
+          flaky_test_retries_enabled: false,
+          di_enabled: false,
+          known_tests_enabled: true,
+          test_management: { enabled: true, attempt_to_fix_retries: 0 },
+          impacted_tests_enabled: false,
+          coverage_report_upload_enabled: false,
+        },
+      },
+    }
+    const otherSkippableResponse = {
+      meta: { correlation_id: 'corr-other' },
+      data: [{ type: 'suite', attributes: { suite: 'other-suite.spec.js' } }],
+    }
+    const otherKnownTestsResponse = {
+      data: { attributes: { tests: { rstest: { 'other-suite.spec.js': ['otherTest'] } } } },
+    }
+    const otherTmResponse = {
+      data: {
+        attributes: {
+          modules: {
+            rstest: {
+              suites: {
+                'other-suite.spec.js': {
+                  tests: { otherTest: { properties: { quarantined: true } } },
+                },
+              },
+            },
+          },
+        },
+      },
+    }
+
+    const scope = nock(url)
+      .post('/api/v2/libraries/tests/services/setting')
+      .reply(200, JSON.stringify(otherSettingsResponse))
+      .post('/api/v2/ci/tests/skippable')
+      .reply(200, JSON.stringify(otherSkippableResponse))
+      .post('/api/v2/ci/libraries/tests')
+      .reply(200, JSON.stringify(otherKnownTestsResponse))
+      .post('/api/v2/test/libraries/test-management/tests')
+      .reply(200, JSON.stringify(otherTmResponse))
+
+    const GitUploadingExporter = loadCiVisibilityExporterWithGitUpload((_url, _opts, _repo, cb) => cb())
+    const exporter = new GitUploadingExporter({
+      url,
+      testOptimization: {
+        ...ALL_FEATURE_GATES_ENABLED,
+        DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+      },
+    })
+    exporter._resolveCanUseCiVisProtocol(true)
+
+    const hostConfig = {
+      repositoryUrl: 'https://github.com/example/host-repo.git',
+      sha: 'a'.repeat(40),
+      gitRoot: tmpRoot,
+    }
+    const hostSettings = await new Promise((resolve, reject) => {
+      exporter.getLibraryConfiguration(hostConfig, (err, cfg) => err ? reject(err) : resolve(cfg))
+    })
+    assert.strictEqual(hostSettings.isCodeCoverageEnabled, true)
+
+    const otherConfig = {
+      repositoryUrl: 'https://github.com/example/other-repo.git',
+      sha: 'b'.repeat(40),
+      gitRoot: path.join(os.tmpdir(), 'dd-other-checkout'),
+      isAlternateCheckout: true,
+    }
+    const otherSettings = await new Promise((resolve, reject) => {
+      exporter.getLibraryConfiguration(otherConfig, (err, cfg) => err ? reject(err) : resolve(cfg))
+    })
+    assert.strictEqual(otherSettings.isCodeCoverageEnabled, false)
+
+    const { skippableSuites, correlationId } = await new Promise((resolve, reject) => {
+      exporter.getSkippableSuites(otherConfig, (err, suites, corr) => {
+        if (err) reject(err)
+        else resolve({ skippableSuites: suites, correlationId: corr })
+      })
+    })
+    assert.deepStrictEqual(skippableSuites, ['other-suite.spec.js'])
+    assert.strictEqual(correlationId, 'corr-other')
+
+    const knownTests = await new Promise((resolve, reject) => {
+      exporter.getKnownTests(otherConfig, (err, res) => err ? reject(err) : resolve(res))
+    })
+    assert.deepStrictEqual(knownTests, { rstest: { 'other-suite.spec.js': ['otherTest'] } })
+
+    const tmTests = await new Promise((resolve, reject) => {
+      exporter.getTestManagementTests(otherConfig, (err, res) => err ? reject(err) : resolve(res))
+    })
+    assert.deepStrictEqual(tmTests, otherTmResponse.data.attributes.modules)
+    assert.strictEqual(scope.isDone(), true)
+  })
 })

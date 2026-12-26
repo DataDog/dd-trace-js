@@ -912,20 +912,7 @@ function createTestOptimizationPlugin ({
         })
 
         api.onBeforeCreateCompiler(() => {
-          if (runState.publishedItrSkipped || runState.skippedSuitesList.length === 0) return
-
-          runState.publishedItrSkipped = true
-          runState.numSkippedSuites = runState.skippedSuitesList.length
-          runState.isSuitesSkipped = true
-          itrSkippedSuitesCh.publish({
-            skippedSuites: runState.skippedSuitesList,
-            itrCorrelationId: runState.itrCorrelationId,
-            frameworkVersion: runState.frameworkVersion,
-            testCommand: runState.testCommand,
-            testSessionSpan: runState.testSessionSpan,
-            testModuleSpan: runState.testModuleSpan,
-            checkoutContext: runState.checkoutContext,
-          })
+          if (runState.skippedSuitesList.length === 0) return
 
           const liveProjects = Array.isArray(context.projects) && context.projects.length > 0
             ? context.projects
@@ -951,11 +938,28 @@ function createTestOptimizationPlugin ({
             }
           }
 
+          if (runState.skippedSuitesList.length > runState.publishedSkippedSuiteCount) {
+            const newSkippedSuites = runState.skippedSuitesList.slice(runState.publishedSkippedSuiteCount)
+            runState.publishedSkippedSuiteCount = runState.skippedSuitesList.length
+            runState.numSkippedSuites = runState.skippedSuitesList.length
+            runState.isSuitesSkipped = true
+            itrSkippedSuitesCh.publish({
+              skippedSuites: newSkippedSuites,
+              itrCorrelationId: runState.itrCorrelationId,
+              frameworkVersion: runState.frameworkVersion,
+              testCommand: runState.testCommand,
+              testSessionSpan: runState.testSessionSpan,
+              testModuleSpan: runState.testModuleSpan,
+              checkoutContext: runState.checkoutContext,
+            })
+          }
+
           if (
             !hasBrowserProjects &&
             runState.totalShardCandidateFiles > 0 &&
             runState.skippedSuitesList.length >= runState.totalShardCandidateFiles
           ) {
+            const wasAlreadyAllSkipped = runState.allSuitesSkippedByTia
             runState.allSuitesSkippedByTia = true
             if (context.normalizedConfig) {
               context.normalizedConfig.passWithNoTests = true
@@ -971,8 +975,10 @@ function createTestOptimizationPlugin ({
                 }
               }
             }
-            // eslint-disable-next-line no-console
-            console.log(TEST_IMPACT_ANALYSIS_ALL_TESTS_SKIPPED_MESSAGE)
+            if (!wasAlreadyAllSkipped) {
+              // eslint-disable-next-line no-console
+              console.log(TEST_IMPACT_ANALYSIS_ALL_TESTS_SKIPPED_MESSAGE)
+            }
           }
         })
       }
@@ -1333,11 +1339,17 @@ function getAttemptRetryKey (attempt, fallbackIdx) {
 function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFailed) {
   const runnerRetryErrors = Array.isArray(result.retryErrors) ? result.retryErrors : []
   const runnerErrors = Array.isArray(result.errors) ? result.errors : []
+  const indexedRunnerErrors = runnerFailed
+    ? runnerErrors.filter(e => e && typeof e.retryCount === 'number' && Number.isInteger(e.retryCount))
+    : []
+  const unindexedTerminalError = runnerFailed
+    ? runnerErrors.find(e => e && !(typeof e.retryCount === 'number' && Number.isInteger(e.retryCount)))
+    : undefined
   const sourceErrors = runnerFailed
-    ? [...runnerRetryErrors, ...runnerErrors.filter(e => e && typeof e.retryCount === 'number')]
+    ? [...runnerRetryErrors, ...indexedRunnerErrors]
     : runnerRetryErrors
 
-  if (sourceErrors.length === 0) {
+  if (sourceErrors.length === 0 && !unindexedTerminalError) {
     return recordedAttempts
   }
 
@@ -1441,29 +1453,50 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
         }
       }
 
-      if (!isShortCircuitStopped && unindexedErrors.length > 0) {
-        const totalCurrentCount = groups.reduce((acc, g) => acc + g.attempts.length, 0)
-        const expectedMinCount = groups.length +
-          (typeof result.retryCount === 'number' && result.retryCount > 0 ? result.retryCount : 0)
-        const remainingGap = Math.max(0, expectedMinCount - totalCurrentCount)
-        const toAdd = Math.min(remainingGap, unindexedErrors.length)
-        let nextIdx = 0
-        for (let i = 0; i < toAdd; i++) {
-          while (targetGroup.byRetry.has(nextIdx)) nextIdx++
-          const synthesized = {
+      if (!isShortCircuitStopped) {
+        const runnerRetryCount = typeof result.retryCount === 'number' && result.retryCount > 0 ? result.retryCount : 0
+        if (unindexedTerminalError && runnerRetryCount > 0 && !targetGroup.byRetry.has(runnerRetryCount)) {
+          const synthesizedTerminal = {
             startTime: targetGroup.attempts[0]?.startTime ?? firstRecordedStart,
             finishTime: targetGroup.attempts[0]?.startTime ?? firstRecordedStart,
             status: 'fail',
-            error: unindexedErrors[i],
-            retryIndex: nextIdx,
-            runnerRetryCount: nextIdx,
-            retryReason: getRetryReasonForAttempt(mode, nextIdx),
+            error: unindexedTerminalError,
+            retryIndex: runnerRetryCount,
+            runnerRetryCount,
+            retryReason: getRetryReasonForAttempt(mode, runnerRetryCount),
           }
-          targetGroup.attempts.push(synthesized)
-          targetGroup.byRetry.set(nextIdx, synthesized)
-          if (nextIdx > targetGroup.maxRetry) targetGroup.maxRetry = nextIdx
-          nextIdx++
+          targetGroup.attempts.push(synthesizedTerminal)
+          targetGroup.byRetry.set(runnerRetryCount, synthesizedTerminal)
+          if (runnerRetryCount > targetGroup.maxRetry) targetGroup.maxRetry = runnerRetryCount
           mutated = true
+        }
+
+        if (unindexedErrors.length > 0) {
+          const totalCurrentCount = groups.reduce((acc, g) => acc + g.attempts.length, 0)
+          const expectedMinCount = groups.length + runnerRetryCount
+          const remainingGap = Math.max(0, expectedMinCount - totalCurrentCount)
+          const toAdd = Math.min(remainingGap, unindexedErrors.length)
+          let nextIdx = 0
+          for (let i = 0; i < toAdd; i++) {
+            while (targetGroup.byRetry.has(nextIdx)) nextIdx++
+            const selectedError = unindexedErrors.length === runnerRetryCount && nextIdx < unindexedErrors.length
+              ? unindexedErrors[nextIdx]
+              : unindexedErrors[i]
+            const synthesized = {
+              startTime: targetGroup.attempts[0]?.startTime ?? firstRecordedStart,
+              finishTime: targetGroup.attempts[0]?.startTime ?? firstRecordedStart,
+              status: 'fail',
+              error: selectedError,
+              retryIndex: nextIdx,
+              runnerRetryCount: nextIdx,
+              retryReason: getRetryReasonForAttempt(mode, nextIdx),
+            }
+            targetGroup.attempts.push(synthesized)
+            targetGroup.byRetry.set(nextIdx, synthesized)
+            if (nextIdx > targetGroup.maxRetry) targetGroup.maxRetry = nextIdx
+            nextIdx++
+            mutated = true
+          }
         }
       }
     }
@@ -1804,7 +1837,7 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
     }
 
     const isSkippedAttemptToFix = isAttemptToFix && normalizedResultStatus === 'skip' && !runnerFailed &&
-      reconciledAttempts.every(a => a.status === 'skip')
+      reconciledAttempts.every(a => a.status !== 'fail')
     const finalStatus = isSkippedAttemptToFix
       ? 'skip'
       : computeFinalStatus(reconciledAttempts, {
@@ -2524,8 +2557,12 @@ function createDatadogRstestReporter (context, runState, options = {}) {
         if (runState.isCodeCoverageEnabled && !browserCtx.isBrowserMode) {
           const rawV8 = fileResult.meta?.__ddTestOptV8Coverage
           const hasRuntimeV8 = Array.isArray(rawV8) && rawV8.length > 0
-          const staticOptions = { includeAsync: !hasRuntimeV8 }
           const activeProject = resolveProjectForReportedName(fileResult.project, context, projectsByName)
+          const isIsolated = activeProject?.normalizedConfig?.isolate ??
+            activeProject?.runtimeConfig?.isolate ??
+            context.normalizedConfig?.isolate ??
+            true
+          const staticOptions = { includeAsync: !hasRuntimeV8 || isIsolated === false }
           const coverageScopes = getCoverageScopesForProject(activeProject, fileResult.project)
           const mergedFiles = new Set(
             runState.coverageResolver.getStaticEntryFiles(testSuiteAbsolutePath, coverageScopes, staticOptions)
@@ -2864,7 +2901,7 @@ function instrumentRunTests (exports) {
       selectedEntriesByProject: new Map(),
       skippedSuitesList: [],
       totalShardCandidateFiles: 0,
-      publishedItrSkipped: false,
+      publishedSkippedSuiteCount: 0,
       hasAnyFailedSuite: false,
       hasAnyPassedSuite: false,
       hasAnyQuarantinedSuppressedFailure: false,

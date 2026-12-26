@@ -1,6 +1,12 @@
 'use strict'
 const { version: ddTraceVersion } = require('../../../../package.json')
-const { ITR_CORRELATION_ID, TEST_LEVELS_METADATA } = require('../../src/plugins/util/test')
+const {
+  ITR_CORRELATION_ID,
+  TEST_COMMAND,
+  TEST_LEVELS_METADATA,
+  TEST_SESSION_NAME,
+} = require('../../src/plugins/util/test')
+const { GIT_COMMIT_SHA, GIT_REPOSITORY_URL } = require('../../src/plugins/util/tags')
 const id = require('../../src/id')
 const {
   distributionMetric,
@@ -101,11 +107,14 @@ function clampDuration (duration) {
 }
 
 class AgentlessCiVisibilityEncoder extends AgentEncoder {
+  #writer
   #cachedTestLevelsSource
   #cachedTestLevelsLookup
+  #volatileTestLevelsKeys = new Set()
 
   constructor (writer, { tags }) {
     super(writer, INTAKE_SOFT_LIMIT)
+    this.#writer = writer
     // Holds a reference to the live `tags` object (instead of copying `env`/`runtime-id` out of it)
     // so a later change (e.g. a MicroVM clone resume) is picked up at flush time.
     this.tags = tags
@@ -118,6 +127,92 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     this.wildcardMetadataTags = {}
 
     this.reset()
+  }
+
+  /**
+   * Merges `metadata.test_levels` tags while keeping buffered payloads and overlapping checkouts
+   * isolated. If a new checkout conflicts with existing `test_levels` tags, flushes already-encoded
+   * events under the previous metadata first and removes checkout-varying keys from shared payload
+   * metadata so subsequent events keep them event-local.
+   *
+   * @param {Record<string, string|number>} incoming
+   */
+  #mergeTestLevelsMetadataTags (incoming) {
+    const existing = this.metadataTags[TEST_LEVELS_METADATA]
+    if (!existing && this.#volatileTestLevelsKeys.size === 0) {
+      this.metadataTags[TEST_LEVELS_METADATA] = { ...incoming }
+      return
+    }
+
+    const base = existing || {}
+    const isCompleteIncoming = TEST_COMMAND in incoming || TEST_SESSION_NAME in incoming ||
+      GIT_REPOSITORY_URL in incoming || GIT_COMMIT_SHA in incoming
+    const isCompleteExisting = TEST_COMMAND in base || TEST_SESSION_NAME in base ||
+      GIT_REPOSITORY_URL in base || GIT_COMMIT_SHA in base
+
+    let hasConflict = false
+    for (const key of Object.keys(incoming)) {
+      if (key in base && base[key] !== incoming[key]) {
+        hasConflict = true
+        break
+      }
+    }
+    if (!hasConflict && isCompleteIncoming && isCompleteExisting) {
+      for (const key of Object.keys(base)) {
+        if (!(key in incoming)) {
+          hasConflict = true
+          break
+        }
+      }
+      if (!hasConflict) {
+        for (const key of Object.keys(incoming)) {
+          if (!(key in base) && !this.#volatileTestLevelsKeys.has(key)) {
+            hasConflict = true
+            break
+          }
+        }
+      }
+    }
+
+    if (hasConflict) {
+      if (this._eventCount > 0 && typeof this.#writer?.flush === 'function') {
+        this.#writer.flush()
+      }
+
+      const nextTags = {}
+      let hasNextTags = false
+      for (const key of Object.keys(base)) {
+        if (key in incoming && base[key] === incoming[key] && !this.#volatileTestLevelsKeys.has(key)) {
+          nextTags[key] = base[key]
+          hasNextTags = true
+        } else {
+          this.#volatileTestLevelsKeys.add(key)
+        }
+      }
+      for (const key of Object.keys(incoming)) {
+        if (!(key in base)) {
+          this.#volatileTestLevelsKeys.add(key)
+        }
+      }
+
+      if (hasNextTags) {
+        this.metadataTags[TEST_LEVELS_METADATA] = nextTags
+      } else {
+        delete this.metadataTags[TEST_LEVELS_METADATA]
+      }
+      return
+    }
+
+    const merged = { ...base }
+    let hasMerged = Boolean(existing)
+    for (const key of Object.keys(incoming)) {
+      if (this.#volatileTestLevelsKeys.has(key)) continue
+      merged[key] = incoming[key]
+      hasMerged = true
+    }
+    if (hasMerged) {
+      this.metadataTags[TEST_LEVELS_METADATA] = merged
+    }
   }
 
   addMetadataTags (tags) {
@@ -135,6 +230,11 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
         ? truncateTestLevelMetadataTags(tags[target])
         : tags[target]
       if (!targetTags) continue
+
+      if (target === TEST_LEVELS_METADATA) {
+        this.#mergeTestLevelsMetadataTags(targetTags)
+        continue
+      }
 
       this.metadataTags[target] = {
         ...this.metadataTags[target],

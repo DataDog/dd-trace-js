@@ -433,6 +433,7 @@ module.exports = class CiPlugin extends Plugin {
           [COMPONENT]: this.constructor.id,
           ...testEnvironmentMetadata,
           ...testSessionSpanMetadata,
+          ...(checkoutContext ? { [TEST_SESSION_NAME]: testSessionName } : undefined),
         },
         integrationName: this.constructor.id,
       })
@@ -449,6 +450,7 @@ module.exports = class CiPlugin extends Plugin {
           [COMPONENT]: this.constructor.id,
           ...testEnvironmentMetadata,
           ...testModuleSpanMetadata,
+          ...(checkoutContext ? { [TEST_SESSION_NAME]: testSessionName } : undefined),
           ...getSessionRequestErrorTags(testSessionSpan),
         },
         integrationName: this.constructor.id,
@@ -486,11 +488,13 @@ module.exports = class CiPlugin extends Plugin {
       const targetModuleSpan = eventModuleSpan || this.testModuleSpan
       const itrCorrelationId = eventItrCorrelationId === undefined ? this.itrCorrelationId : eventItrCorrelationId
       const testEnvironmentMetadata = checkoutContext?.testEnvironmentMetadata || this.testEnvironmentMetadata
+      const sessionNameTag = checkoutContext ? targetSessionSpan?.context()?.getTag?.(TEST_SESSION_NAME) : undefined
       for (const testSuite of skippedSuites) {
         const testSuiteMetadata = {
           ...getTestSuiteCommonTags(testCommand, frameworkVersion, testSuite, this.testFramework),
           ...getSessionRequestErrorTags(targetSessionSpan),
           ...getSessionItrSkippingEnabledTags(targetSessionSpan),
+          ...(sessionNameTag === undefined ? undefined : { [TEST_SESSION_NAME]: sessionNameTag }),
         }
         if (itrCorrelationId) {
           testSuiteMetadata[ITR_CORRELATION_ID] = itrCorrelationId
@@ -594,13 +598,14 @@ module.exports = class CiPlugin extends Plugin {
     })
 
     this.addSub(`ci:${this.constructor.id}:modified-files`, ({ onDone, candidateFiles, checkoutContext }) => {
+      const checkoutConfig = checkoutContext?.testConfiguration || this.testConfiguration
       getModifiedFilesForCheckout({
         testEnvironmentMetadata: checkoutContext?.testEnvironmentMetadata || this.testEnvironmentMetadata,
         gitRoot: checkoutContext?.repositoryRoot || this.repositoryRoot,
         testFramework: this.constructor.id,
         candidateFiles,
         waitForGitHistoryRecovery: this.tracer?._exporter?.waitForGitHistoryRecovery
-          ? () => this.tracer._exporter.waitForGitHistoryRecovery()
+          ? () => this.tracer._exporter.waitForGitHistoryRecovery(checkoutConfig)
           : undefined,
         getUserProvidedGitMetadata: getUserProviderGitMetadata,
       }).then(
@@ -1167,8 +1172,16 @@ module.exports = class CiPlugin extends Plugin {
       checkoutDir
     )
     const repositoryRoot = testEnvironmentMetadata[GIT_CHECKOUT_ROOT] || targetGitRoot || path.resolve(checkoutDir)
-    const codeOwnersEntries = getCodeOwnersFileEntries(repositoryRoot)
-    return this._buildCheckoutContext(testEnvironmentMetadata, repositoryRoot, codeOwnersEntries)
+    const codeOwnersEntries = getCodeOwnersFileEntries(repositoryRoot, { fallbackToCwd: false })
+    const checkoutContext = this._buildCheckoutContext(testEnvironmentMetadata, repositoryRoot, codeOwnersEntries)
+    return {
+      ...checkoutContext,
+      isAlternateCheckout: true,
+      testConfiguration: {
+        ...checkoutContext.testConfiguration,
+        isAlternateCheckout: true,
+      },
+    }
   }
 
   getCodeOwners (tags, codeOwnersEntries = this.codeOwnersEntries) {
@@ -1237,8 +1250,13 @@ module.exports = class CiPlugin extends Plugin {
       }
     }
 
-    if (sessionTags && typeof sessionTags === 'object' && sessionTags[TEST_ITR_SKIPPING_ENABLED] !== undefined) {
-      tags[TEST_ITR_SKIPPING_ENABLED] = sessionTags[TEST_ITR_SKIPPING_ENABLED]
+    if (sessionTags && typeof sessionTags === 'object') {
+      if (sessionTags[TEST_ITR_SKIPPING_ENABLED] !== undefined) {
+        tags[TEST_ITR_SKIPPING_ENABLED] = sessionTags[TEST_ITR_SKIPPING_ENABLED]
+      }
+      if (sessionTags[TEST_SESSION_NAME] !== undefined) {
+        tags[TEST_SESSION_NAME] = sessionTags[TEST_SESSION_NAME]
+      }
     }
 
     if (!skipCreatedTelemetry) {

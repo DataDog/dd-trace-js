@@ -1348,7 +1348,11 @@ function formatParameterizedTestName (template, param, index) {
           break
         }
       }
-      title += found ? String(usesLegacyFormatName && current === null ? undefined : current) : full
+      if (usesLegacyFormatName) {
+        title += String(found && current !== null ? current : undefined)
+      } else {
+        title += found ? String(current) : full
+      }
     }
     start = placeholders.lastIndex
     match = placeholders.exec(templateWithIndex)
@@ -1748,7 +1752,7 @@ function wrapUseFixtureFn (fn) {
     const taskMeta = task && task.meta && typeof task.meta === 'object' ? task.meta : null
     const planState = getPlanState(taskMeta)
     const ownerAttempt = planState ? beginAttemptIfNeeded(planState, contextArg, task, taskMeta) : null
-    if (ownerAttempt?.shortCircuit || ownerAttempt?.skipHooks) {
+    if (ownerAttempt?.shortCircuit || ownerAttempt?.skipHooks || ownerAttempt?.skipBody) {
       const use = args[1]
       if (typeof use === 'function') {
         return use()
@@ -1795,7 +1799,7 @@ function wrapNamedFixtureFn (fn) {
     const taskMeta = task && task.meta && typeof task.meta === 'object' ? task.meta : null
     const planState = getPlanState(taskMeta)
     const ownerAttempt = planState ? beginAttemptIfNeeded(planState, contextArg, task, taskMeta) : null
-    if (ownerAttempt?.shortCircuit || ownerAttempt?.skipHooks) {
+    if (ownerAttempt?.shortCircuit || ownerAttempt?.skipHooks || ownerAttempt?.skipBody) {
       return
     }
     const baseArgs = wrapContextArgs(args, 0)

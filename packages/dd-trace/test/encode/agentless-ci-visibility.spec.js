@@ -739,6 +739,110 @@ describe('agentless-ci-visibility-encode', () => {
         numeric: 42.5,
       })
     })
+
+    it('flushes buffered events and keeps checkout-varying test_levels tags event-local', () => {
+      const flushedPayloads = []
+      const realFlushingWriter = {
+        flush () {
+          if (localEncoder.count() > 0) {
+            flushedPayloads.push(msgpack.decode(localEncoder.makePayload(), { useBigInt64: true }))
+          }
+        },
+      }
+      const localEncoder = new AgentlessCiVisibilityEncoder(realFlushingWriter, { tags: {} })
+
+      localEncoder.addMetadataTags({
+        test_levels: {
+          'test.command': 'rstest run',
+          'test_session.name': 'session-a',
+          'ci.provider.name': 'github',
+          'git.repository_url': 'https://github.com/example/repo-a.git',
+          'git.commit.sha': 'a'.repeat(40),
+          'git.tag': 'v1.0.0',
+        },
+      })
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: {
+          'test.name': 'run-a-buffered',
+          'test.command': 'rstest run',
+          'test_session.name': 'session-a',
+          'ci.provider.name': 'github',
+          'git.repository_url': 'https://github.com/example/repo-a.git',
+          'git.commit.sha': 'a'.repeat(40),
+          'git.tag': 'v1.0.0',
+        },
+      }])
+
+      // Overlapping run B switches checkout metadata while run A's event is still buffered.
+      localEncoder.addMetadataTags({
+        test_levels: {
+          'test.command': 'rstest run',
+          'test_session.name': 'session-b',
+          'ci.provider.name': 'github',
+          'git.repository_url': 'https://github.com/example/repo-b.git',
+          'git.commit.sha': 'b'.repeat(40),
+        },
+      })
+
+      assert.strictEqual(flushedPayloads.length, 1)
+      assert.strictEqual(
+        flushedPayloads[0].metadata.test_levels['git.repository_url'],
+        'https://github.com/example/repo-a.git'
+      )
+      assert.strictEqual(flushedPayloads[0].metadata.test_levels['git.commit.sha'], 'a'.repeat(40))
+      assert.strictEqual(flushedPayloads[0].metadata.test_levels['git.tag'], 'v1.0.0')
+      assert.strictEqual(flushedPayloads[0].events[0].content.meta['test.name'], 'run-a-buffered')
+
+      // Subsequent interleaved events from both checkouts keep checkout-varying tags event-local.
+      localEncoder.encode([
+        {
+          ...trace[0],
+          type: 'test',
+          meta: {
+            'test.name': 'run-b-interleaved',
+            'test.command': 'rstest run',
+            'test_session.name': 'session-b',
+            'ci.provider.name': 'github',
+            'git.repository_url': 'https://github.com/example/repo-b.git',
+            'git.commit.sha': 'b'.repeat(40),
+          },
+        },
+        {
+          ...trace[0],
+          type: 'test',
+          meta: {
+            'test.name': 'run-a-interleaved',
+            'test.command': 'rstest run',
+            'test_session.name': 'session-a',
+            'ci.provider.name': 'github',
+            'git.repository_url': 'https://github.com/example/repo-a.git',
+            'git.commit.sha': 'a'.repeat(40),
+            'git.tag': 'v1.0.0',
+          },
+        },
+      ])
+
+      const secondDecoded = msgpack.decode(localEncoder.makePayload(), { useBigInt64: true })
+      assert.deepStrictEqual(secondDecoded.metadata.test_levels, {
+        'test.command': 'rstest run',
+        'ci.provider.name': 'github',
+      })
+      assert.deepStrictEqual(secondDecoded.events[0].content.meta, {
+        'test.name': 'run-b-interleaved',
+        'test_session.name': 'session-b',
+        'git.repository_url': 'https://github.com/example/repo-b.git',
+        'git.commit.sha': 'b'.repeat(40),
+      })
+      assert.deepStrictEqual(secondDecoded.events[1].content.meta, {
+        'test.name': 'run-a-interleaved',
+        'test_session.name': 'session-a',
+        'git.repository_url': 'https://github.com/example/repo-a.git',
+        'git.commit.sha': 'a'.repeat(40),
+        'git.tag': 'v1.0.0',
+      })
+    })
   })
 
   it('does not pin previous _stringBytes buffers in the cache after a resize', () => {

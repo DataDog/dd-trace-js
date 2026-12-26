@@ -1,6 +1,7 @@
 'use strict'
 
 const { hostname: getHostname } = require('node:os')
+const path = require('node:path')
 const URL = require('url').URL
 
 const { version: tracerVersion } = require('../../../../../package.json')
@@ -211,6 +212,25 @@ function getLogTags (logMessage, { env, version }, gitRepositoryUrl, gitCommitSh
   return tags
 }
 
+function hasExplicitCheckoutIdentity (configuration) {
+  return Boolean(configuration?.repositoryUrl || configuration?.sha || configuration?.gitRoot)
+}
+
+function getCheckoutScopeKey (repositoryUrl, sha, gitRoot) {
+  return JSON.stringify([repositoryUrl || '', sha || '', gitRoot ? path.resolve(gitRoot) : ''])
+}
+
+function isPathWithinOrSame (dirA, dirB) {
+  if (!dirA || !dirB) return false
+  const resolvedA = path.resolve(dirA)
+  const resolvedB = path.resolve(dirB)
+  if (resolvedA === resolvedB) return true
+  const relAB = path.relative(resolvedA, resolvedB)
+  if (relAB && !relAB.startsWith('..') && !path.isAbsolute(relAB)) return true
+  const relBA = path.relative(resolvedB, resolvedA)
+  return Boolean(relBA && !relBA.startsWith('..') && !path.isAbsolute(relBA))
+}
+
 class CiVisibilityExporter extends BufferingExporter {
   #finalFlush
   #deferredTestSessionTraces = []
@@ -218,9 +238,11 @@ class CiVisibilityExporter extends BufferingExporter {
   #mediaFlushWaiters = new Set()
   #deferredTestSuiteSpans = new Map()
   #inFlightSettingsRecovery = new Map()
-  #gitUploadTimeoutId
-  #gitHistoryReadyPromise
-  #resolveGitHistoryReady
+  #primaryGitUpload
+  #primaryGitUploadKey
+  #gitUploadsByCheckout = new Map()
+  #libraryConfigByCheckout = new Map()
+  #httpCacheCheckoutScope
 
   constructor (config) {
     super(config)
@@ -259,18 +281,9 @@ class CiVisibilityExporter extends BufferingExporter {
     }, CAN_USE_CI_VIS_PROTOCOL_TIMEOUT)
     canUseCiVisProtocolTimeoutId.unref?.()
 
-    this.#gitHistoryReadyPromise = new Promise(resolve => {
-      this.#resolveGitHistoryReady = () => resolve()
-    })
-
-    this._gitUploadPromise = new Promise(resolve => {
-      this._resolveGit = (err) => {
-        clearTimeout(this.#gitUploadTimeoutId)
-        this.#gitUploadTimeoutId = null
-        this.#resolveGitHistoryReady()
-        resolve(err)
-      }
-    })
+    this.#primaryGitUpload = this.#createGitUploadState()
+    this._gitUploadPromise = this.#primaryGitUpload.promise
+    this._resolveGit = this.#primaryGitUpload.resolve
 
     this._canUseCiVisProtocolPromise = new Promise(resolve => {
       this._resolveCanUseCiVisProtocol = (canUseCiVisProtocol) => {
@@ -284,24 +297,162 @@ class CiVisibilityExporter extends BufferingExporter {
     globalThis[Symbol.for('dd-trace')].beforeExitHandlers.add(() => this.flush(() => {}))
   }
 
-  shouldRequestSkippableSuites () {
-    return !!(this._config.testOptimization.DD_CIVISIBILITY_ITR_ENABLED &&
-      this._canUseCiVisProtocol &&
-      this._libraryConfig?.isSuitesSkippingEnabled)
+  #createGitUploadState () {
+    /**
+     * @type {{
+     *   timeoutId: ReturnType<typeof setTimeout> | null | undefined,
+     *   settled: boolean,
+     *   historyReadyPromise: Promise<void>,
+     *   resolveHistoryReady: () => void,
+     *   promise: Promise<Error | undefined>,
+     *   resolve: (err?: Error) => void,
+     * }}
+     */
+    const state = {
+      timeoutId: undefined,
+      settled: false,
+      historyReadyPromise: undefined,
+      resolveHistoryReady: undefined,
+      promise: undefined,
+      resolve: undefined,
+    }
+    state.historyReadyPromise = new Promise(resolve => {
+      state.resolveHistoryReady = () => resolve()
+    })
+    state.promise = new Promise(resolve => {
+      state.resolve = (err) => {
+        if (state.settled) return
+        state.settled = true
+        clearTimeout(state.timeoutId)
+        state.timeoutId = null
+        state.resolveHistoryReady()
+        resolve(err)
+      }
+    })
+    return state
   }
 
-  shouldRequestKnownTests () {
+  #getGitUploadState (repositoryUrl, sha, gitRoot) {
+    if (!repositoryUrl && !sha && !gitRoot) {
+      return this.#primaryGitUpload
+    }
+    const key = getCheckoutScopeKey(repositoryUrl, sha, gitRoot || process.cwd())
+    if (this.#primaryGitUploadKey === undefined) {
+      this.#primaryGitUploadKey = key
+      this.#gitUploadsByCheckout.set(key, this.#primaryGitUpload)
+      return this.#primaryGitUpload
+    }
+    let state = this.#gitUploadsByCheckout.get(key)
+    if (!state) {
+      state = this.#createGitUploadState()
+      this.#gitUploadsByCheckout.set(key, state)
+    }
+    return state
+  }
+
+  #canUseTestOptimizationHttpCache (configuration) {
+    if (configuration?.isAlternateCheckout === true) return false
+    if (
+      configuration?.gitRoot &&
+      this._testOptimizationHttpCache._cwd &&
+      !isPathWithinOrSame(configuration.gitRoot, this._testOptimizationHttpCache._cwd)
+    ) {
+      return false
+    }
+    if (this.#httpCacheCheckoutScope) {
+      if (
+        configuration?.repositoryUrl &&
+        this.#httpCacheCheckoutScope.repositoryUrl &&
+        configuration.repositoryUrl !== this.#httpCacheCheckoutScope.repositoryUrl
+      ) {
+        return false
+      }
+      if (
+        configuration?.sha &&
+        this.#httpCacheCheckoutScope.sha &&
+        configuration.sha !== this.#httpCacheCheckoutScope.sha
+      ) {
+        return false
+      }
+      if (
+        configuration?.gitRoot &&
+        this.#httpCacheCheckoutScope.gitRoot &&
+        path.resolve(configuration.gitRoot) !== this.#httpCacheCheckoutScope.gitRoot
+      ) {
+        return false
+      }
+    }
+    return true
+  }
+
+  #recordHttpCacheCheckoutScope (configuration) {
+    if (!hasExplicitCheckoutIdentity(configuration)) return
+    const resolvedGitRoot = configuration.gitRoot ? path.resolve(configuration.gitRoot) : undefined
+    if (!this.#httpCacheCheckoutScope) {
+      this.#httpCacheCheckoutScope = {
+        repositoryUrl: configuration.repositoryUrl,
+        sha: configuration.sha,
+        gitRoot: resolvedGitRoot,
+      }
+      return
+    }
+    if (!this.#httpCacheCheckoutScope.repositoryUrl && configuration.repositoryUrl) {
+      this.#httpCacheCheckoutScope.repositoryUrl = configuration.repositoryUrl
+    }
+    if (!this.#httpCacheCheckoutScope.sha && configuration.sha) {
+      this.#httpCacheCheckoutScope.sha = configuration.sha
+    }
+    if (!this.#httpCacheCheckoutScope.gitRoot && resolvedGitRoot) {
+      this.#httpCacheCheckoutScope.gitRoot = resolvedGitRoot
+    }
+  }
+
+  #setLibraryConfigForCheckout (configuration, filteredConfig) {
+    if (hasExplicitCheckoutIdentity(configuration)) {
+      const key = getCheckoutScopeKey(
+        configuration.repositoryUrl,
+        configuration.sha,
+        configuration.gitRoot || process.cwd()
+      )
+      this.#libraryConfigByCheckout.set(key, filteredConfig)
+    }
+    if (!configuration?.isAlternateCheckout || this._libraryConfig === undefined) {
+      this._libraryConfig = filteredConfig
+    }
+  }
+
+  #getLibraryConfigForCheckout (configuration) {
+    if (hasExplicitCheckoutIdentity(configuration)) {
+      const key = getCheckoutScopeKey(
+        configuration.repositoryUrl,
+        configuration.sha,
+        configuration.gitRoot || process.cwd()
+      )
+      if (this.#libraryConfigByCheckout.has(key)) {
+        return this.#libraryConfigByCheckout.get(key)
+      }
+    }
+    return this._libraryConfig
+  }
+
+  shouldRequestSkippableSuites (libraryConfig = this._libraryConfig) {
+    return !!(this._config.testOptimization.DD_CIVISIBILITY_ITR_ENABLED &&
+      this._canUseCiVisProtocol &&
+      libraryConfig?.isSuitesSkippingEnabled)
+  }
+
+  shouldRequestKnownTests (libraryConfig = this._libraryConfig) {
     return !!(
       this._canUseCiVisProtocol &&
-      this._libraryConfig?.isKnownTestsEnabled
+      libraryConfig?.isKnownTestsEnabled
     )
   }
 
-  shouldRequestTestManagementTests () {
+  shouldRequestTestManagementTests (libraryConfig = this._libraryConfig) {
     return !!(
       this._canUseCiVisProtocol &&
       this._config.testOptimization.DD_TEST_MANAGEMENT_ENABLED &&
-      this._libraryConfig?.isTestManagementEnabled
+      libraryConfig?.isTestManagementEnabled
     )
   }
 
@@ -327,24 +478,33 @@ class CiVisibilityExporter extends BufferingExporter {
   }
 
   // We can't call the skippable endpoint until git upload has finished,
-  // hence the this._gitUploadPromise.then
+  // hence the gitUploadState.promise.then
   getSkippableSuites (testConfiguration, callback) {
-    if (!this.shouldRequestSkippableSuites()) {
+    const requestConfiguration = this.getRequestConfiguration(testConfiguration)
+    const libraryConfig = this.#getLibraryConfigForCheckout(requestConfiguration)
+    if (!this.shouldRequestSkippableSuites(libraryConfig)) {
       return callback(null, [])
     }
-    const requestConfiguration = this.getRequestConfiguration(testConfiguration)
-    const cachedSkippableSuites = this._testOptimizationHttpCache.readSkippableSuites({
-      testLevel: requestConfiguration.testLevel,
-      isCoverageReportUploadEnabled: requestConfiguration.isCoverageReportUploadEnabled,
-      isLineCoverageSupported: requestConfiguration.isLineCoverageSupported,
-    })
-    if (cachedSkippableSuites !== CACHE_MISS) {
-      const { skippableSuites, correlationId, coverage } = cachedSkippableSuites
-      return callback(null, skippableSuites, correlationId, coverage)
+    if (this.#canUseTestOptimizationHttpCache(requestConfiguration)) {
+      const cachedSkippableSuites = this._testOptimizationHttpCache.readSkippableSuites({
+        testLevel: requestConfiguration.testLevel,
+        isCoverageReportUploadEnabled: requestConfiguration.isCoverageReportUploadEnabled,
+        isLineCoverageSupported: requestConfiguration.isLineCoverageSupported,
+      })
+      if (cachedSkippableSuites !== CACHE_MISS) {
+        this.#recordHttpCacheCheckoutScope(requestConfiguration)
+        const { skippableSuites, correlationId, coverage } = cachedSkippableSuites
+        return callback(null, skippableSuites, correlationId, coverage)
+      }
     }
-    this._gitUploadPromise.then(gitUploadError => {
+    const gitUploadState = this.#getGitUploadState(
+      requestConfiguration.repositoryUrl,
+      requestConfiguration.sha,
+      requestConfiguration.gitRoot
+    )
+    gitUploadState.promise.then(gitUploadError => {
       const isKnownCommitUnavailable = gitUploadError?.code === 'ERR_GIT_COMMIT_UNAVAILABLE' &&
-        this._libraryConfig?.requireGit === false
+        libraryConfig?.requireGit === false
       if (gitUploadError && !isKnownCommitUnavailable) {
         return callback(gitUploadError, [])
       }
@@ -353,25 +513,35 @@ class CiVisibilityExporter extends BufferingExporter {
   }
 
   getKnownTests (testConfiguration, callback) {
-    if (!this.shouldRequestKnownTests()) {
+    const requestConfiguration = this.getRequestConfiguration(testConfiguration)
+    const libraryConfig = this.#getLibraryConfigForCheckout(requestConfiguration)
+    if (!this.shouldRequestKnownTests(libraryConfig)) {
       return callback(null)
     }
-    const cachedKnownTests = this._testOptimizationHttpCache.readKnownTests()
-    if (cachedKnownTests !== CACHE_MISS) {
-      return callback(null, cachedKnownTests)
+    if (this.#canUseTestOptimizationHttpCache(requestConfiguration)) {
+      const cachedKnownTests = this._testOptimizationHttpCache.readKnownTests()
+      if (cachedKnownTests !== CACHE_MISS) {
+        this.#recordHttpCacheCheckoutScope(requestConfiguration)
+        return callback(null, cachedKnownTests)
+      }
     }
-    getKnownTestsRequest(this.getRequestConfiguration(testConfiguration), callback)
+    getKnownTestsRequest(requestConfiguration, callback)
   }
 
   getTestManagementTests (testConfiguration, callback) {
-    if (!this.shouldRequestTestManagementTests()) {
+    const requestConfiguration = this.getRequestConfiguration(testConfiguration)
+    const libraryConfig = this.#getLibraryConfigForCheckout(requestConfiguration)
+    if (!this.shouldRequestTestManagementTests(libraryConfig)) {
       return callback(null)
     }
-    const cachedTestManagementTests = this._testOptimizationHttpCache.readTestManagementTests()
-    if (cachedTestManagementTests !== CACHE_MISS) {
-      return callback(null, cachedTestManagementTests)
+    if (this.#canUseTestOptimizationHttpCache(requestConfiguration)) {
+      const cachedTestManagementTests = this._testOptimizationHttpCache.readTestManagementTests()
+      if (cachedTestManagementTests !== CACHE_MISS) {
+        this.#recordHttpCacheCheckoutScope(requestConfiguration)
+        return callback(null, cachedTestManagementTests)
+      }
     }
-    getTestManagementTestsRequest(this.getRequestConfiguration(testConfiguration), callback)
+    getTestManagementTestsRequest(requestConfiguration, callback)
   }
 
   /**
@@ -388,10 +558,13 @@ class CiVisibilityExporter extends BufferingExporter {
         return callback(null, {})
       }
       const configuration = this.getRequestConfiguration(testConfiguration)
-      const cachedLibraryConfig = this._testOptimizationHttpCache.readSettings()
-      if (cachedLibraryConfig !== CACHE_MISS) {
-        log.debug('Test Optimization HTTP cache settings found, skipping settings request')
-        return this._applyCachedSettings(cachedLibraryConfig, configuration, repositoryUrl, false, callback)
+      if (this.#canUseTestOptimizationHttpCache(configuration)) {
+        const cachedLibraryConfig = this._testOptimizationHttpCache.readSettings()
+        if (cachedLibraryConfig !== CACHE_MISS) {
+          this.#recordHttpCacheCheckoutScope(configuration)
+          log.debug('Test Optimization HTTP cache settings found, skipping settings request')
+          return this._applyCachedSettings(cachedLibraryConfig, configuration, repositoryUrl, false, callback)
+        }
       }
 
       // The settings request has a two-phase shape: when the backend returns
@@ -426,11 +599,14 @@ class CiVisibilityExporter extends BufferingExporter {
         }
         if (liveFetchOwner === this) {
           // Live fetch (including coalesced calls on this exporter): the git upload was already
-          // started and resolves `_gitUploadPromise` itself. Do not call `_resolveGit()`.
-          writeSettingsToCache(libraryConfig)
-          this._libraryConfig = this.filterConfiguration(libraryConfig)
-          this._recordDynamicAtrTelemetry()
-          return callback(null, this._libraryConfig)
+          // started and resolves the checkout's git upload promise itself. Do not call `_resolveGit()`.
+          if (!configuration.isAlternateCheckout) {
+            writeSettingsToCache(libraryConfig)
+          }
+          const filteredConfig = this.filterConfiguration(libraryConfig)
+          this.#setLibraryConfigForCheckout(configuration, filteredConfig)
+          this._recordDynamicAtrTelemetry(filteredConfig)
+          return callback(null, filteredConfig)
         }
         // Filesystem cache hit (or coalesced onto another exporter's live fetch):
         // no git upload was started on this exporter yet.
@@ -525,20 +701,25 @@ class CiVisibilityExporter extends BufferingExporter {
         log.debug('Failed to record cached settings telemetry: %s', err?.message || err)
       }
     }
-    writeSettingsToCache(settings)
-    this._libraryConfig = this.filterConfiguration(settings)
-    this._recordDynamicAtrTelemetry()
-    const canUseCachedSkippableSuites = !this.shouldRequestSkippableSuites() ||
-      this._testOptimizationHttpCache.hasValidSkippableSuites({
-        testLevel: configuration.testLevel,
-        isCoverageReportUploadEnabled: configuration.isCoverageReportUploadEnabled,
-      })
-    if (!canUseCachedSkippableSuites && (this._libraryConfig.requireGit || isFilesystemCache)) {
+    if (!configuration.isAlternateCheckout) {
+      writeSettingsToCache(settings)
+    }
+    const filteredConfig = this.filterConfiguration(settings)
+    this.#setLibraryConfigForCheckout(configuration, filteredConfig)
+    this._recordDynamicAtrTelemetry(filteredConfig)
+    const canUseCachedSkippableSuites = !this.shouldRequestSkippableSuites(filteredConfig) ||
+      (this.#canUseTestOptimizationHttpCache(configuration) &&
+        this._testOptimizationHttpCache.hasValidSkippableSuites({
+          testLevel: configuration.testLevel,
+          isCoverageReportUploadEnabled: configuration.isCoverageReportUploadEnabled,
+        }))
+    if (!canUseCachedSkippableSuites && (filteredConfig.requireGit || isFilesystemCache)) {
       this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
     } else {
-      this._resolveGit()
+      const gitUploadState = this.#getGitUploadState(repositoryUrl, configuration.sha, configuration.gitRoot)
+      gitUploadState.resolve()
     }
-    callback(null, this._libraryConfig)
+    callback(null, filteredConfig)
   }
 
   /**
@@ -552,18 +733,19 @@ class CiVisibilityExporter extends BufferingExporter {
    * @param {Function} done - Completion callback.
    */
   _fetchLibraryConfigurationFromBackend (configuration, repositoryUrl, cacheKey, done) {
+    const gitUploadState = this.#getGitUploadState(repositoryUrl, configuration.sha, configuration.gitRoot)
     this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
     getLibraryConfigurationRequest(configuration, (err, libraryConfig) => {
       // Mirror the original live path: keep the phase-1 config on `_libraryConfig` even
       // before the git upload resolves, so `shouldRequestSkippableSuites()` and the
-      // skippable path's `_gitUploadPromise` await behave identically to the uncached flow.
-      this._libraryConfig = this.filterConfiguration(libraryConfig)
+      // skippable path's git upload await behave identically to the uncached flow.
+      this.#setLibraryConfigForCheckout(configuration, this.filterConfiguration(libraryConfig))
       if (err) {
         return done(err, libraryConfig, this)
       }
       if (libraryConfig?.requireGit) {
         // If the backend requires git, wait for the upload to finish and request settings again
-        this._gitUploadPromise.then(gitUploadError => {
+        gitUploadState.promise.then(gitUploadError => {
           if (gitUploadError) {
             return done(gitUploadError, libraryConfig, this)
           }
@@ -572,7 +754,7 @@ class CiVisibilityExporter extends BufferingExporter {
               // Match the original live path: reset `_libraryConfig` from the final
               // (failed) response so stale phase-1 feature flags don't stay installed.
               // On error `finalLibraryConfig` is undefined, so this resolves to empty settings.
-              this._libraryConfig = this.filterConfiguration(finalLibraryConfig)
+              this.#setLibraryConfigForCheckout(configuration, this.filterConfiguration(finalLibraryConfig))
               return done(finalErr, finalLibraryConfig, this)
             }
             writeToCache(cacheKey, finalLibraryConfig)
@@ -650,8 +832,8 @@ class CiVisibilityExporter extends BufferingExporter {
     })
   }
 
-  _recordDynamicAtrTelemetry () {
-    if (!this._hasRecordedDynamicAtrTelemetry && this._libraryConfig?.isDynamicAtrEnabled) {
+  _recordDynamicAtrTelemetry (libraryConfig = this._libraryConfig) {
+    if (!this._hasRecordedDynamicAtrTelemetry && libraryConfig?.isDynamicAtrEnabled) {
       this._hasRecordedDynamicAtrTelemetry = true
       recordDynamicAtrRetries(this._dynamicAtrBuckets !== undefined)
     }
@@ -662,30 +844,37 @@ class CiVisibilityExporter extends BufferingExporter {
    * without waiting for subsequent packfile generation or upload.
    * Resolves immediately when no upload was started.
    *
+   * @param {{ repositoryUrl?: string, sha?: string, gitRoot?: string }} [checkout]
    * @returns {Promise<void>}
    */
-  waitForGitHistoryRecovery () {
-    if (this.#gitUploadTimeoutId === undefined) {
+  waitForGitHistoryRecovery (checkout) {
+    const gitUploadState = hasExplicitCheckoutIdentity(checkout)
+      ? this.#gitUploadsByCheckout.get(
+        getCheckoutScopeKey(checkout.repositoryUrl, checkout.sha, checkout.gitRoot || process.cwd())
+      )
+      : this.#primaryGitUpload
+    if (!gitUploadState || gitUploadState.timeoutId === undefined) {
       return Promise.resolve()
     }
-    return this.#gitHistoryReadyPromise
+    return gitUploadState.historyReadyPromise
   }
 
   sendGitMetadata (repositoryUrl, sha, gitRoot = process.cwd()) {
+    const gitUploadState = this.#getGitUploadState(repositoryUrl, sha, gitRoot)
     if (!this._config.testOptimization.DD_CIVISIBILITY_GIT_UPLOAD_ENABLED) {
-      this._resolveGit()
+      gitUploadState.resolve()
       return
     }
-    if (this.#gitUploadTimeoutId === null) return
-    if (this.#gitUploadTimeoutId === undefined) {
-      this.#gitUploadTimeoutId = setTimeout(() => {
-        this._resolveGit(new Error('Timeout while uploading git metadata'))
+    if (gitUploadState.timeoutId === null) return
+    if (gitUploadState.timeoutId === undefined) {
+      gitUploadState.timeoutId = setTimeout(() => {
+        gitUploadState.resolve(new Error('Timeout while uploading git metadata'))
       }, GIT_UPLOAD_TIMEOUT)
-      this.#gitUploadTimeoutId.unref?.()
+      gitUploadState.timeoutId.unref?.()
     }
     this._canUseCiVisProtocolPromise.then((canUseCiVisProtocol) => {
       if (!canUseCiVisProtocol) {
-        this.#resolveGitHistoryReady()
+        gitUploadState.resolveHistoryReady()
         return
       }
       sendGitMetadataRequest(
@@ -698,11 +887,11 @@ class CiVisibilityExporter extends BufferingExporter {
           } else {
             log.debug('Successfully uploaded git metadata')
           }
-          this._resolveGit(err)
+          gitUploadState.resolve(err)
         },
         sha,
         gitRoot,
-        () => this.#resolveGitHistoryReady()
+        () => gitUploadState.resolveHistoryReady()
       )
     })
   }

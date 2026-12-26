@@ -781,9 +781,10 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
     }
 
     registerInto(scopeKey ? staticSourcesByScopedEntry : staticSourcesByTestFile, assetDistPaths)
-    if (Array.isArray(asyncDistPaths) && asyncDistPaths.length > 0) {
-      registerInto(scopeKey ? asyncSourcesByScopedEntry : asyncSourcesByTestFile, asyncDistPaths)
-    }
+    registerInto(
+      scopeKey ? asyncSourcesByScopedEntry : asyncSourcesByTestFile,
+      Array.isArray(asyncDistPaths) ? asyncDistPaths : []
+    )
   }
 
   /**
