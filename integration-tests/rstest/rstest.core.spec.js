@@ -722,6 +722,7 @@ test('only quarantined failure', () => {
         itr_enabled: false,
         test_management: {
           enabled: true,
+          attempt_to_fix_retries: 0,
         },
       })
       const suiteRelPath = 'rstest-fixtures/tm-atf-overlap.test.mjs'
