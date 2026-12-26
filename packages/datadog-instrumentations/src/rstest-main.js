@@ -1664,7 +1664,7 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
   }
 
   // Disabled test skipped by Test Management (only when worker actually disabled it or runner skipped it).
-  const workerDisabled = Boolean(taskMeta.__ddTestOptDisabled || optMeta.isDisabled)
+  const workerDisabled = Boolean(taskMeta.__ddTestOptDisabled || optMeta.mode === 'disabled')
   if (isDisabled && !isAttemptToFix && !mustFail && (workerDisabled || normalizedResultStatus === 'skip')) {
     const now = Date.now()
     const startCtx = {
@@ -1757,7 +1757,7 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
         hasDynamicName,
         isAttemptToFix,
         isQuarantined,
-        isDisabled: false,
+        isDisabled,
         annotations,
         isRetryReasonAttemptToFix: attempt.retryReason === 'attempt_to_fix',
         isRetryReasonEfd: attempt.retryReason === 'early_flake_detection',
@@ -1788,12 +1788,14 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
             finishTime: attempt.finishTime,
           })
         } else {
+          const isQuarantinedFailure = isLast && isQuarantined && !isAttemptToFix && !mustFail && finalStatus === 'skip'
           testErrorCh.publish({
             span,
             error: normalizeRstestError(attempt.error || result.errors?.[0]),
             efdAbortReason: isLast ? optMeta.efdAbortReason : undefined,
             hasFailedAllRetries: isLast && hasRetries && allFailed ? true : undefined,
             attemptToFixPassed: isLast ? atfPassed : undefined,
+            failureSuppressionReason: isQuarantinedFailure ? 'quarantine' : undefined,
             finalStatus: attemptFinalStatus,
             finishTime: attempt.finishTime,
           })
@@ -1856,7 +1858,7 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
       hasDynamicName,
       isAttemptToFix,
       isQuarantined,
-      isDisabled: false,
+      isDisabled,
       annotations,
       isModified,
       requestErrorTags,
@@ -1875,6 +1877,18 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
     })
   }
 
+  let fallbackAtfPassed
+  if (isAttemptToFix && mappedStatus !== 'skip') {
+    fallbackAtfPassed = mappedStatus === 'pass'
+    recordAttemptToFixExecution(suitePath, testName, fallbackAtfPassed)
+    logAttemptToFixTestExecution({
+      testName,
+      testSuite: suitePath,
+      passed: fallbackAtfPassed,
+      retries: retryCount,
+    })
+  }
+
   const startCtx = {
     testName,
     testSuiteAbsolutePath,
@@ -1883,7 +1897,7 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
     hasDynamicName,
     isAttemptToFix,
     isQuarantined,
-    isDisabled: false,
+    isDisabled,
     annotations,
     isModified,
     requestErrorTags,
@@ -1898,6 +1912,7 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
     if (mappedStatus === 'pass') {
       testPassCh.publish({
         span,
+        attemptToFixPassed: fallbackAtfPassed,
         finalStatus,
         finishTime,
       })
@@ -1908,10 +1923,13 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
         finishTime,
       })
     } else {
+      const isQuarantinedFailure = isQuarantined && !isAttemptToFix && !mustFail && finalStatus === 'skip'
       testErrorCh.publish({
         span,
         error: normalizeRstestError(result.errors?.[0]),
         hasFailedAllRetries: priorErrors.length > 0 ? true : undefined,
+        attemptToFixPassed: fallbackAtfPassed,
+        failureSuppressionReason: isQuarantinedFailure ? 'quarantine' : undefined,
         finalStatus,
         finishTime,
       })

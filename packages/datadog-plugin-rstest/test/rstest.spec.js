@@ -406,6 +406,7 @@ describe('datadog-plugin-rstest utilities', () => {
           isEarlyFlakeDetectionEnabled: Boolean(opts.isEarlyFlakeDetectionEnabled),
           earlyFlakeDetectionFaultyThreshold: opts.earlyFlakeDetectionFaultyThreshold,
           isTestManagementEnabled: Boolean(opts.isTestManagementEnabled),
+          attemptToFixRetries: opts.attemptToFixRetries,
           isCoverageReportUploadEnabled: Boolean(opts.isCoverageReportUploadEnabled),
           isItrEnabled: Boolean(opts.isCodeCoverageEnabled),
           isCodeCoverageEnabled: Boolean(opts.isCodeCoverageEnabled),
@@ -437,9 +438,10 @@ describe('datadog-plugin-rstest utilities', () => {
         recorded.tests.push(entry)
         ctx.currentStore = { span: entry }
       })
-      sub(testPassCh, ({ span, finalStatus }) => {
+      sub(testPassCh, ({ span, attemptToFixPassed, finalStatus }) => {
         if (span) {
           span.outcome = 'pass'
+          span.attemptToFixPassed = attemptToFixPassed
           span.finalStatus = finalStatus
         }
       })
@@ -449,10 +451,19 @@ describe('datadog-plugin-rstest utilities', () => {
           span.finalStatus = finalStatus
         }
       })
-      sub(testErrorCh, ({ span, error, finalStatus, hasFailedAllRetries }) => {
+      sub(testErrorCh, ({
+        span,
+        error,
+        attemptToFixPassed,
+        failureSuppressionReason,
+        finalStatus,
+        hasFailedAllRetries,
+      }) => {
         if (span) {
           span.outcome = 'fail'
           span.error = error
+          span.attemptToFixPassed = attemptToFixPassed
+          span.failureSuppressionReason = failureSuppressionReason
           span.finalStatus = finalStatus
           span.hasFailedAllRetries = hasFailedAllRetries
         }
@@ -2225,6 +2236,105 @@ describe('datadog-plugin-rstest utilities', () => {
       } finally {
         fs.writeFileSync = origWriteFileSync
         fs.renameSync = origRenameSync
+        harness.cleanup()
+      }
+    })
+
+    it('emits failure_suppression_reason and preserves isDisabled + ATF with retries=0', async () => {
+      const harness = setupMockChannels({
+        isTestManagementEnabled: true,
+        attemptToFixRetries: 0,
+        testManagementTests: {
+          rstest: {
+            'tm.test.ts': {
+              'quarantined fail': { properties: { quarantined: true } },
+              'atf disabled overlap': { properties: { disabled: true, quarantined: true, attempt_to_fix: true } },
+              'atf quarantined fail': { properties: { quarantined: true, attempt_to_fix: true } },
+            },
+          },
+        },
+      })
+      try {
+        const exportsObj = {
+          async runTests (context) {
+            const reporter = context.reporters.at(-1)
+            const fileResult = {
+              project: 'rstest',
+              testPath: '/repo/tm.test.ts',
+              status: 'failed',
+              duration: 10,
+              results: [
+                {
+                  name: 'quarantined fail',
+                  testPath: '/repo/tm.test.ts',
+                  status: 'failed',
+                  errors: [{ message: 'q boom' }],
+                },
+                {
+                  name: 'atf disabled overlap',
+                  testPath: '/repo/tm.test.ts',
+                  status: 'passed',
+                  meta: {
+                    __ddTestOptMeta: {
+                      mode: 'atf',
+                      isDisabled: true,
+                      isQuarantined: true,
+                      isAttemptToFix: true,
+                    },
+                    __ddTestOptAtfPassed: true,
+                    __ddTestOptAttempts: [{ status: 'pass', startTime: 100, finishTime: 105 }],
+                  },
+                },
+                {
+                  name: 'atf quarantined fail',
+                  testPath: '/repo/tm.test.ts',
+                  status: 'failed',
+                  errors: [{ message: 'atf boom' }],
+                  meta: {
+                    __ddTestOptMeta: {
+                      mode: 'atf',
+                      isDisabled: false,
+                      isQuarantined: true,
+                      isAttemptToFix: true,
+                    },
+                    __ddTestOptAtfPassed: false,
+                    __ddTestOptAttempts: [
+                      { status: 'fail', startTime: 110, finishTime: 115, error: { message: 'atf boom' } },
+                    ],
+                  },
+                },
+              ],
+            }
+            reporter.onTestFileResult(fileResult)
+            await reporter.onTestRunEnd({ results: [fileResult], unhandledErrors: [] })
+          },
+        }
+        instrumentRunTests(exportsObj)
+        await exportsObj.runTests({
+          command: 'run',
+          version: '1.0.0',
+          rootPath: '/repo',
+          reporters: [],
+          normalizedConfig: {},
+          projects: [{ name: 'rstest', rootPath: '/repo', normalizedConfig: {} }],
+        })
+
+        const byName = new Map(harness.recorded.tests.map(t => [t.ctx.testName, t]))
+        assert.strictEqual(byName.get('quarantined fail').outcome, 'fail')
+        assert.strictEqual(byName.get('quarantined fail').finalStatus, 'skip')
+        assert.strictEqual(byName.get('quarantined fail').failureSuppressionReason, 'quarantine')
+
+        assert.strictEqual(byName.get('atf disabled overlap').outcome, 'pass')
+        assert.strictEqual(byName.get('atf disabled overlap').ctx.isDisabled, true)
+        assert.strictEqual(byName.get('atf disabled overlap').ctx.isQuarantined, true)
+        assert.strictEqual(byName.get('atf disabled overlap').ctx.isAttemptToFix, true)
+        assert.strictEqual(byName.get('atf disabled overlap').attemptToFixPassed, true)
+
+        assert.strictEqual(byName.get('atf quarantined fail').outcome, 'fail')
+        assert.strictEqual(byName.get('atf quarantined fail').finalStatus, 'fail')
+        assert.strictEqual(byName.get('atf quarantined fail').attemptToFixPassed, false)
+        assert.strictEqual(byName.get('atf quarantined fail').failureSuppressionReason, undefined)
+      } finally {
         harness.cleanup()
       }
     })

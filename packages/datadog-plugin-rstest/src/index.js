@@ -31,6 +31,7 @@ const {
   TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION,
   TEST_MANAGEMENT_NO_AUTO_RETRY,
   TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED,
+  TEST_FAILURE_SUPPRESSION_REASON,
   TEST_IS_MODIFIED,
   TEST_HAS_FAILED_ALL_RETRIES,
   TEST_FINAL_STATUS,
@@ -433,6 +434,7 @@ class RstestPlugin extends CiPlugin {
       efdAbortReason,
       hasFailedAllRetries,
       attemptToFixPassed,
+      failureSuppressionReason,
       finalStatus,
       finishTime,
     }) => {
@@ -449,6 +451,9 @@ class RstestPlugin extends CiPlugin {
       }
       if (attemptToFixPassed !== undefined) {
         span.setTag(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED, attemptToFixPassed ? 'true' : 'false')
+      }
+      if (failureSuppressionReason) {
+        span.setTag(TEST_FAILURE_SUPPRESSION_REASON, failureSuppressionReason)
       }
       if (finalStatus) {
         span.setTag(TEST_FINAL_STATUS, finalStatus)

@@ -32,6 +32,7 @@ const {
   TEST_CODE_COVERAGE_LINES_PCT,
   TEST_EARLY_FLAKE_ABORT_REASON,
   TEST_EARLY_FLAKE_ENABLED,
+  TEST_FAILURE_SUPPRESSION_REASON,
   TEST_FINAL_STATUS,
   TEST_FRAMEWORK,
   TEST_FRAMEWORK_VERSION,
@@ -651,12 +652,14 @@ test('attempt to fix failing', () => {
       assert.strictEqual(quarantinedEvent.meta[TEST_STATUS], 'fail', testOutput)
       assert.strictEqual(quarantinedEvent.meta[TEST_FINAL_STATUS], 'skip', testOutput)
       assert.strictEqual(quarantinedEvent.meta[TEST_MANAGEMENT_IS_QUARANTINED], 'true', testOutput)
+      assert.strictEqual(quarantinedEvent.meta[TEST_FAILURE_SUPPRESSION_REASON], 'quarantine', testOutput)
 
       const mustFailEvent = tests.find(t => t.meta[TEST_NAME] === 'quarantined mustFail test')
       assert.ok(mustFailEvent, testOutput)
       assert.strictEqual(mustFailEvent.meta[TEST_STATUS], 'fail', testOutput)
       assert.strictEqual(mustFailEvent.meta[TEST_FINAL_STATUS], 'fail', testOutput)
       assert.strictEqual(mustFailEvent.meta[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION], 'true', testOutput)
+      assert.strictEqual(mustFailEvent.meta[TEST_FAILURE_SUPPRESSION_REASON], undefined, testOutput)
 
       const atfPassRuns = tests.filter(t => t.meta[TEST_NAME] === 'attempt to fix passing')
       assert.strictEqual(atfPassRuns.length, 3, testOutput)
@@ -711,6 +714,70 @@ test('only quarantined failure', () => {
       assert.strictEqual(tests[0].meta[TEST_STATUS], 'fail', testOutput)
       assert.strictEqual(tests[0].meta[TEST_FINAL_STATUS], 'skip', testOutput)
       assert.strictEqual(tests[0].meta[TEST_MANAGEMENT_IS_QUARANTINED], 'true', testOutput)
+      assert.strictEqual(tests[0].meta[TEST_FAILURE_SUPPRESSION_REASON], 'quarantine', testOutput)
+    })
+
+    it('preserves disabled tag on attempt-to-fix and honors attempt-to-fix when retries=0', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        test_management: {
+          enabled: true,
+        },
+      })
+      const suiteRelPath = 'rstest-fixtures/tm-atf-overlap.test.mjs'
+      receiver.setTestManagementTests({
+        rstest: {
+          suites: {
+            [suiteRelPath]: {
+              tests: {
+                'atf disabled quarantined passing': {
+                  properties: { disabled: true, quarantined: true, attempt_to_fix: true },
+                },
+                'atf quarantined failing': {
+                  properties: { quarantined: true, attempt_to_fix: true },
+                },
+              },
+            },
+          },
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/tm-atf-overlap.test.mjs'],
+}\n`,
+        'tm-atf-overlap.test.mjs': `import { expect, test } from '@rstest/core'
+test('atf disabled quarantined passing', () => {
+  expect(1 + 1).toBe(2)
+})
+test('atf quarantined failing', () => {
+  throw new Error('atf boom')
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.notStrictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+
+      const overlapRuns = tests.filter(t => t.meta[TEST_NAME] === 'atf disabled quarantined passing')
+      assert.strictEqual(overlapRuns.length, 1, testOutput)
+      assert.strictEqual(overlapRuns[0].meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(overlapRuns[0].meta[TEST_FINAL_STATUS], 'pass', testOutput)
+      assert.strictEqual(overlapRuns[0].meta[TEST_MANAGEMENT_IS_DISABLED], 'true', testOutput)
+      assert.strictEqual(overlapRuns[0].meta[TEST_MANAGEMENT_IS_QUARANTINED], 'true', testOutput)
+      assert.strictEqual(overlapRuns[0].meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true', testOutput)
+      assert.strictEqual(overlapRuns[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'true', testOutput)
+
+      const failRuns = tests.filter(t => t.meta[TEST_NAME] === 'atf quarantined failing')
+      assert.strictEqual(failRuns.length, 1, testOutput)
+      assert.strictEqual(failRuns[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(failRuns[0].meta[TEST_FINAL_STATUS], 'fail', testOutput)
+      assert.strictEqual(failRuns[0].meta[TEST_MANAGEMENT_IS_QUARANTINED], 'true', testOutput)
+      assert.strictEqual(failRuns[0].meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true', testOutput)
+      assert.strictEqual(failRuns[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false', testOutput)
+      assert.strictEqual(failRuns[0].meta[TEST_FAILURE_SUPPRESSION_REASON], undefined, testOutput)
     })
 
     it('supports TIA: per-suite V8 coverage, suite skipping, and unskippable suites', async () => {

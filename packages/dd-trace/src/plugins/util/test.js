@@ -356,6 +356,7 @@ const TEST_MANAGEMENT_IS_DISABLED = 'test.test_management.is_test_disabled'
 const TEST_MANAGEMENT_IS_QUARANTINED = 'test.test_management.is_quarantined'
 const TEST_MANAGEMENT_ENABLED = 'test.test_management.enabled'
 const TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED = 'test.test_management.attempt_to_fix_passed'
+const TEST_FAILURE_SUPPRESSION_REASON = 'test.failure_suppression_reason'
 
 const MAX_TEST_MANAGEMENT_REPORT_ITEMS = 5
 const MAX_TEST_OPTIMIZATION_NAME_LENGTH = 160
@@ -660,6 +661,7 @@ module.exports = {
   TEST_MANAGEMENT_IS_QUARANTINED,
   TEST_MANAGEMENT_ENABLED,
   TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED,
+  TEST_FAILURE_SUPPRESSION_REASON,
   getLibraryCapabilitiesTags,
   assignSessionRequestErrorTags,
   getSessionRequestErrorTags,

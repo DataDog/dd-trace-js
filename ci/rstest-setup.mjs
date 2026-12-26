@@ -480,6 +480,7 @@ function buildPlanMeta (plan, efdAbortReason) {
     isNew: plan.isNew,
     hasDynamicName: plan.hasDynamicName,
     isModified: plan.isModified,
+    isDisabled: plan.isDisabled,
     isQuarantined: plan.isQuarantined,
     isAttemptToFix: plan.isAttemptToFix,
     annotations: plan.annotations,
@@ -1104,10 +1105,11 @@ function createTestPlan ({ api, config, testPath, suitePath, testName, options, 
     }
   }
 
-  if (isAttemptToFix && (config.attemptToFixRetries || 0) > 0) {
+  if (isAttemptToFix) {
+    const attemptToFixRetries = Math.max(0, Number(config.attemptToFixRetries) || 0)
     return {
       mode: 'atf',
-      isDisabled: false,
+      isDisabled,
       isQuarantined,
       isAttemptToFix: true,
       isNew,
@@ -1115,9 +1117,9 @@ function createTestPlan ({ api, config, testPath, suitePath, testName, options, 
       isModified,
       annotations,
       isFails,
-      attemptToFixRetries: config.attemptToFixRetries,
+      attemptToFixRetries,
       overrideRetry: 0,
-      overrideRepeats: config.attemptToFixRetries,
+      overrideRepeats: attemptToFixRetries,
     }
   }
 
@@ -1134,7 +1136,7 @@ function createTestPlan ({ api, config, testPath, suitePath, testName, options, 
   ) {
     return {
       mode: 'efd',
-      isDisabled: false,
+      isDisabled,
       isQuarantined,
       isAttemptToFix: false,
       isNew,
@@ -1161,7 +1163,7 @@ function createTestPlan ({ api, config, testPath, suitePath, testName, options, 
   ) {
     return {
       mode: 'atr',
-      isDisabled: false,
+      isDisabled,
       isQuarantined,
       isAttemptToFix: false,
       isNew,
@@ -1179,7 +1181,7 @@ function createTestPlan ({ api, config, testPath, suitePath, testName, options, 
 
   return {
     mode: 'normal',
-    isDisabled: false,
+    isDisabled,
     isQuarantined,
     isAttemptToFix: false,
     isNew,
