@@ -4,6 +4,8 @@
 const realSetTimeout = setTimeout
 const realClearTimeout = clearTimeout
 
+const fs = require('node:fs')
+const path = require('node:path')
 const { threadId } = require('node:worker_threads')
 
 const { storage } = require('../../../datadog-core')
@@ -167,20 +169,40 @@ function withTimeout (promise, timeoutMs) {
   })
 }
 
-function setItrSkippingEnabledTagFromLibraryConfig (plugin, frameworkVersion) {
+function sameCheckoutPath (a, b) {
+  if (!a || !b) return false
+  let resolvedA = path.resolve(a)
+  let resolvedB = path.resolve(b)
+  if (resolvedA === resolvedB) return true
+  try {
+    resolvedA = fs.realpathSync.native(resolvedA)
+    resolvedB = fs.realpathSync.native(resolvedB)
+    return resolvedA === resolvedB
+  } catch {
+    return false
+  }
+}
+
+function setItrSkippingEnabledTagFromLibraryConfig (
+  plugin,
+  frameworkVersion,
+  libraryConfig = plugin.libraryConfig,
+  testSessionSpan = plugin.testSessionSpan,
+  testModuleSpan = plugin.testModuleSpan
+) {
   const testFramework = plugin.testFramework || plugin.constructor.id
   const libraryCapabilitiesTags = getDefaultLibraryCapabilitiesTags(testFramework, frameworkVersion)
 
   if (!libraryCapabilitiesTags[DD_CAPABILITIES_TEST_IMPACT_ANALYSIS] ||
-    !plugin.libraryConfig ||
-    !plugin.testSessionSpan ||
-    !plugin.testModuleSpan) {
+    !libraryConfig ||
+    !testSessionSpan ||
+    !testModuleSpan) {
     return
   }
 
-  const skippingEnabled = plugin.libraryConfig.isSuitesSkippingEnabled ? 'true' : 'false'
-  plugin.testSessionSpan.setTag(TEST_ITR_SKIPPING_ENABLED, skippingEnabled)
-  plugin.testModuleSpan.setTag(TEST_ITR_SKIPPING_ENABLED, skippingEnabled)
+  const skippingEnabled = libraryConfig.isSuitesSkippingEnabled ? 'true' : 'false'
+  testSessionSpan.setTag(TEST_ITR_SKIPPING_ENABLED, skippingEnabled)
+  testModuleSpan.setTag(TEST_ITR_SKIPPING_ENABLED, skippingEnabled)
 }
 
 /**
@@ -251,13 +273,22 @@ module.exports = class CiPlugin extends Plugin {
         disableTestImpactAnalysis: shouldDisableTestImpactAnalysis,
         onDone,
         frameworkVersion,
+        checkoutContext,
+        testSessionSpan,
+        testModuleSpan,
       } = ctx
       ctx.currentStore = legacyStorage.getStore()
 
       if (!this.tracer._exporter || !this.tracer._exporter.getLibraryConfiguration) {
         return onDone({ err: new Error('Test optimization was not initialized correctly') })
       }
-      this.tracer._exporter.getLibraryConfiguration(this.testConfiguration, (err, libraryConfig) => {
+      const targetSessionSpan = testSessionSpan || this.testSessionSpan
+      const targetModuleSpan = testModuleSpan || this.testModuleSpan
+      const testConfiguration = checkoutContext?.testConfiguration || this.testConfiguration
+      const repositoryRoot = checkoutContext?.repositoryRoot || this.repositoryRoot
+      const codeOwnersEntries = checkoutContext ? checkoutContext.codeOwnersEntries : this.codeOwnersEntries
+
+      this.tracer._exporter.getLibraryConfiguration(testConfiguration, (err, libraryConfig) => {
         let effectiveLibraryConfig
         if (!err) {
           if (basicReportingOnly) {
@@ -269,14 +300,29 @@ module.exports = class CiPlugin extends Plugin {
           }
         }
         if (err) {
-          this.libraryConfig = undefined
-          this.itrCorrelationId = undefined
-          this.skippableSuitesCoverage = undefined
+          if (!testSessionSpan || testSessionSpan === this.testSessionSpan) {
+            this.libraryConfig = undefined
+            this.itrCorrelationId = undefined
+            this.skippableSuitesCoverage = undefined
+          }
           log.error('Library configuration could not be fetched', err)
-          this._addRequestErrorTag(DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS, err)
+          this._addRequestErrorTag(
+            DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS,
+            err,
+            targetSessionSpan,
+            targetModuleSpan
+          )
         } else {
-          this.libraryConfig = effectiveLibraryConfig
-          setItrSkippingEnabledTagFromLibraryConfig(this, frameworkVersion)
+          if (!testSessionSpan || testSessionSpan === this.testSessionSpan) {
+            this.libraryConfig = effectiveLibraryConfig
+          }
+          setItrSkippingEnabledTagFromLibraryConfig(
+            this,
+            frameworkVersion,
+            effectiveLibraryConfig,
+            targetSessionSpan,
+            targetModuleSpan
+          )
         }
 
         const libraryCapabilitiesTags = this.getLibraryCapabilitiesTags(frameworkVersion, ctx)
@@ -287,12 +333,12 @@ module.exports = class CiPlugin extends Plugin {
         }
         this.tracer._exporter.addMetadataTags(metadataTags)
         onDone({
-          codeOwnersEntries: this.codeOwnersEntries,
+          codeOwnersEntries,
           err,
           isTestDynamicInstrumentationEnabled: this.config.isTestDynamicInstrumentationEnabled,
           libraryConfig: effectiveLibraryConfig,
-          repositoryRoot: this.repositoryRoot,
-          requestErrorTags: this._getCurrentRequestErrorTags(),
+          repositoryRoot,
+          requestErrorTags: this._getCurrentRequestErrorTags(targetSessionSpan),
         })
       })
     })
@@ -301,21 +347,36 @@ module.exports = class CiPlugin extends Plugin {
       return ctx.currentStore
     })
 
-    this.addSub(`ci:${this.constructor.id}:test-suite:skippable`, ({ onDone }) => {
+    this.addSub(`ci:${this.constructor.id}:test-suite:skippable`, ({
+      onDone,
+      checkoutContext,
+      libraryConfig,
+      testSessionSpan,
+      testModuleSpan,
+    }) => {
       if (!this.tracer._exporter?.getSkippableSuites) {
         return onDone({ err: new Error('Test optimization was not initialized correctly') })
       }
+      const targetSessionSpan = testSessionSpan || this.testSessionSpan
+      const targetModuleSpan = testModuleSpan || this.testModuleSpan
+      const testConfiguration = checkoutContext?.testConfiguration || this.testConfiguration
+      const effectiveLibraryConfig = libraryConfig || this.libraryConfig
       this.tracer._exporter.getSkippableSuites(
         {
-          ...this.testConfiguration,
-          isCoverageReportUploadEnabled: this.libraryConfig?.isCoverageReportUploadEnabled,
+          ...testConfiguration,
+          isCoverageReportUploadEnabled: effectiveLibraryConfig?.isCoverageReportUploadEnabled,
           isLineCoverageSupported: this.constructor.id !== 'vitest' && this.constructor.id !== 'rstest',
         },
         (err, skippableSuites, itrCorrelationId, skippableSuitesCoverage) => {
           if (err) {
             log.error('Skippable suites could not be fetched', err)
-            this._addRequestErrorTag(DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS, err)
-          } else {
+            this._addRequestErrorTag(
+              DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS,
+              err,
+              targetSessionSpan,
+              targetModuleSpan
+            )
+          } else if (!testSessionSpan || testSessionSpan === this.testSessionSpan) {
             this.itrCorrelationId = itrCorrelationId
             this.skippableSuitesCoverage = skippableSuitesCoverage
           }
@@ -324,13 +385,18 @@ module.exports = class CiPlugin extends Plugin {
       )
     })
 
-    this.addSub(`ci:${this.constructor.id}:session:start`, ({
-      command,
-      frameworkVersion,
-      rootDir,
-      testFramework,
-      testFrameworkAdapter,
-    }) => {
+    this.addSub(`ci:${this.constructor.id}:session:start`, (ctx) => {
+      const {
+        command,
+        frameworkVersion,
+        rootDir,
+        checkoutDir,
+        deferLibraryConfig,
+        testFramework,
+        testFrameworkAdapter,
+      } = ctx
+      const checkoutContext = checkoutDir ? this._resolveCheckoutContext(checkoutDir) : null
+      const testEnvironmentMetadata = checkoutContext?.testEnvironmentMetadata || this.testEnvironmentMetadata
       const effectiveTestFramework = testFramework || this.constructor.id
       const childOf = getTestParentSpan(this.tracer)
       const testSessionSpanMetadata = getTestSessionCommonTags(command, frameworkVersion, effectiveTestFramework)
@@ -345,15 +411,15 @@ module.exports = class CiPlugin extends Plugin {
 
       const testSessionName = getTestSessionName(
         this.config,
-        DD_MAJOR < 6 ? this.command : FRAMEWORK_TO_TRIMMED_COMMAND[effectiveTestFramework],
-        this.testEnvironmentMetadata
+        DD_MAJOR < 6 ? command : FRAMEWORK_TO_TRIMMED_COMMAND[effectiveTestFramework],
+        testEnvironmentMetadata
       )
 
       const metadataTags = {
         [TEST_LEVELS_METADATA]: {
           [TEST_COMMAND]: command,
           [TEST_SESSION_NAME]: testSessionName,
-          ...getTestLevelsMetadataTags(this.testEnvironmentMetadata),
+          ...getTestLevelsMetadataTags(testEnvironmentMetadata),
         },
       }
       // tracer might not be initialized correctly
@@ -361,53 +427,80 @@ module.exports = class CiPlugin extends Plugin {
         this.tracer._exporter.addMetadataTags(metadataTags)
       }
 
-      this.testSessionSpan = this.tracer.startSpan(`${this.constructor.id}.test_session`, {
+      const testSessionSpan = this.tracer.startSpan(`${this.constructor.id}.test_session`, {
         childOf,
         tags: {
           [COMPONENT]: this.constructor.id,
-          ...this.testEnvironmentMetadata,
+          ...testEnvironmentMetadata,
           ...testSessionSpanMetadata,
         },
         integrationName: this.constructor.id,
       })
       for (const { tag, value } of this._pendingRequestErrorTags) {
-        this.testSessionSpan.setTag(tag, value)
+        testSessionSpan.setTag(tag, value)
       }
       this._pendingRequestErrorTags = []
       // TODO: add telemetry tag when we can add `is_agentless_log_submission_enabled` for agentless log submission
       this.telemetry.ciVisEvent(TELEMETRY_EVENT_CREATED, 'session')
 
-      this.testModuleSpan = this.tracer.startSpan(`${this.constructor.id}.test_module`, {
-        childOf: this.testSessionSpan,
+      const testModuleSpan = this.tracer.startSpan(`${this.constructor.id}.test_module`, {
+        childOf: testSessionSpan,
         tags: {
           [COMPONENT]: this.constructor.id,
-          ...this.testEnvironmentMetadata,
+          ...testEnvironmentMetadata,
           ...testModuleSpanMetadata,
-          ...getSessionRequestErrorTags(this.testSessionSpan),
+          ...getSessionRequestErrorTags(testSessionSpan),
         },
         integrationName: this.constructor.id,
       })
-      setItrSkippingEnabledTagFromLibraryConfig(this, frameworkVersion)
+      this.testSessionSpan = testSessionSpan
+      this.testModuleSpan = testModuleSpan
+      ctx.testSessionSpan = testSessionSpan
+      ctx.testModuleSpan = testModuleSpan
+      if (checkoutContext) {
+        ctx.checkoutContext = checkoutContext
+      }
+      if (!deferLibraryConfig) {
+        setItrSkippingEnabledTagFromLibraryConfig(
+          this,
+          frameworkVersion,
+          this.libraryConfig,
+          testSessionSpan,
+          testModuleSpan
+        )
+      }
       this.telemetry.ciVisEvent(TELEMETRY_EVENT_CREATED, 'module')
     })
 
-    this.addSub(`ci:${this.constructor.id}:itr:skipped-suites`, ({ skippedSuites, frameworkVersion }) => {
-      const testCommand = this.command
+    this.addSub(`ci:${this.constructor.id}:itr:skipped-suites`, ({
+      skippedSuites,
+      frameworkVersion,
+      testCommand: eventTestCommand,
+      itrCorrelationId: eventItrCorrelationId,
+      testSessionSpan: eventSessionSpan,
+      testModuleSpan: eventModuleSpan,
+      checkoutContext,
+    }) => {
+      const testCommand = eventTestCommand || this.command
+      const targetSessionSpan = eventSessionSpan || this.testSessionSpan
+      const targetModuleSpan = eventModuleSpan || this.testModuleSpan
+      const itrCorrelationId = eventItrCorrelationId === undefined ? this.itrCorrelationId : eventItrCorrelationId
+      const testEnvironmentMetadata = checkoutContext?.testEnvironmentMetadata || this.testEnvironmentMetadata
       for (const testSuite of skippedSuites) {
         const testSuiteMetadata = {
           ...getTestSuiteCommonTags(testCommand, frameworkVersion, testSuite, this.testFramework),
-          ...getSessionRequestErrorTags(this.testSessionSpan),
-          ...getSessionItrSkippingEnabledTags(this.testSessionSpan),
+          ...getSessionRequestErrorTags(targetSessionSpan),
+          ...getSessionItrSkippingEnabledTags(targetSessionSpan),
         }
-        if (this.itrCorrelationId) {
-          testSuiteMetadata[ITR_CORRELATION_ID] = this.itrCorrelationId
+        if (itrCorrelationId) {
+          testSuiteMetadata[ITR_CORRELATION_ID] = itrCorrelationId
         }
 
         this.tracer.startSpan(`${this.constructor.id}.test_suite`, {
-          childOf: this.testModuleSpan,
+          childOf: targetModuleSpan,
           tags: {
             [COMPONENT]: this.constructor.id,
-            ...this.testEnvironmentMetadata,
+            ...testEnvironmentMetadata,
             ...testSuiteMetadata,
             [TEST_STATUS]: 'skip',
             [TEST_SKIPPED_BY_ITR]: 'true',
@@ -422,15 +515,28 @@ module.exports = class CiPlugin extends Plugin {
       return ctx.currentStore
     })
 
-    this.addSub(`ci:${this.constructor.id}:known-tests`, ({ onDone }) => {
+    this.addSub(`ci:${this.constructor.id}:known-tests`, ({
+      onDone,
+      checkoutContext,
+      testSessionSpan,
+      testModuleSpan,
+    }) => {
       if (!this.tracer._exporter?.getKnownTests) {
         return onDone({ err: new Error('Test optimization was not initialized correctly') })
       }
-      this.tracer._exporter.getKnownTests(this.testConfiguration, (err, knownTests) => {
+      const targetSessionSpan = testSessionSpan || this.testSessionSpan
+      const targetModuleSpan = testModuleSpan || this.testModuleSpan
+      const testConfiguration = checkoutContext?.testConfiguration || this.testConfiguration
+      this.tracer._exporter.getKnownTests(testConfiguration, (err, knownTests) => {
         if (err) {
           log.error('Known tests could not be fetched', err)
-          this._addRequestErrorTag(DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS, err)
-          if (this.libraryConfig) {
+          this._addRequestErrorTag(
+            DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS,
+            err,
+            targetSessionSpan,
+            targetModuleSpan
+          )
+          if (this.libraryConfig && (!testSessionSpan || testSessionSpan === this.testSessionSpan)) {
             this.libraryConfig = Object.freeze({
               ...this.libraryConfig,
               isEarlyFlakeDetectionEnabled: false,
@@ -438,7 +544,7 @@ module.exports = class CiPlugin extends Plugin {
             })
           }
         }
-        onDone({ err, knownTests, requestErrorTags: this._getCurrentRequestErrorTags() })
+        onDone({ err, knownTests, requestErrorTags: this._getCurrentRequestErrorTags(targetSessionSpan) })
       })
     })
 
@@ -449,26 +555,37 @@ module.exports = class CiPlugin extends Plugin {
     this.addSub(`ci:${this.constructor.id}:test-management-tests`, ({
       onDone,
       testManagementModule = this.constructor.testManagementModule,
+      checkoutContext,
+      testSessionSpan,
+      testModuleSpan,
     }) => {
       if (!this.tracer._exporter?.getTestManagementTests) {
         return onDone({ err: new Error('Test optimization was not initialized correctly') })
       }
+      const targetSessionSpan = testSessionSpan || this.testSessionSpan
+      const targetModuleSpan = testModuleSpan || this.testModuleSpan
+      const baseConfiguration = checkoutContext?.testConfiguration || this.testConfiguration
       const testConfiguration = {
-        ...this.testConfiguration,
+        ...baseConfiguration,
         testManagementModule,
       }
       this.tracer._exporter.getTestManagementTests(testConfiguration, (err, testManagementTests) => {
         if (err) {
           log.error('Test management tests could not be fetched', err)
-          this._addRequestErrorTag(DD_CI_LIBRARY_CONFIGURATION_ERROR_TEST_MANAGEMENT_TESTS, err)
-          if (this.libraryConfig) {
+          this._addRequestErrorTag(
+            DD_CI_LIBRARY_CONFIGURATION_ERROR_TEST_MANAGEMENT_TESTS,
+            err,
+            targetSessionSpan,
+            targetModuleSpan
+          )
+          if (this.libraryConfig && (!testSessionSpan || testSessionSpan === this.testSessionSpan)) {
             this.libraryConfig = Object.freeze({
               ...this.libraryConfig,
               isTestManagementEnabled: false,
             })
           }
         }
-        onDone({ err, testManagementTests, requestErrorTags: this._getCurrentRequestErrorTags() })
+        onDone({ err, testManagementTests, requestErrorTags: this._getCurrentRequestErrorTags(targetSessionSpan) })
       })
     })
 
@@ -476,10 +593,10 @@ module.exports = class CiPlugin extends Plugin {
       return ctx.currentStore
     })
 
-    this.addSub(`ci:${this.constructor.id}:modified-files`, ({ onDone, candidateFiles }) => {
+    this.addSub(`ci:${this.constructor.id}:modified-files`, ({ onDone, candidateFiles, checkoutContext }) => {
       getModifiedFilesForCheckout({
-        testEnvironmentMetadata: this.testEnvironmentMetadata,
-        gitRoot: this.repositoryRoot,
+        testEnvironmentMetadata: checkoutContext?.testEnvironmentMetadata || this.testEnvironmentMetadata,
+        gitRoot: checkoutContext?.repositoryRoot || this.repositoryRoot,
         testFramework: this.constructor.id,
         candidateFiles,
         waitForGitHistoryRecovery: this.tracer?._exporter?.waitForGitHistoryRecovery
@@ -642,13 +759,20 @@ module.exports = class CiPlugin extends Plugin {
    * the tag is queued and applied when the span is created.
    * @param {string} tag - Tag name (e.g. DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS)
    * @param {Error} err - Request error
+   * @param {object} [testSessionSpan]
+   * @param {object} [testModuleSpan]
    */
-  _addRequestErrorTag (tag, err) {
+  _addRequestErrorTag (
+    tag,
+    err,
+    testSessionSpan = this.testSessionSpan,
+    testModuleSpan = this.testModuleSpan
+  ) {
     const value = 'true'
-    if (this.testSessionSpan) {
-      this.testSessionSpan.setTag(tag, value)
-      if (this.testModuleSpan) {
-        this.testModuleSpan.setTag(tag, value)
+    if (testSessionSpan) {
+      testSessionSpan.setTag(tag, value)
+      if (testModuleSpan) {
+        testModuleSpan.setTag(tag, value)
       }
     } else {
       this._pendingRequestErrorTags.push({ tag, value })
@@ -658,11 +782,12 @@ module.exports = class CiPlugin extends Plugin {
   /**
    * Returns the current request error tags, including tags queued before session creation.
    *
+   * @param {object} [testSessionSpan]
    * @returns {Record<string, string>}
    */
-  _getCurrentRequestErrorTags () {
-    if (this.testSessionSpan) {
-      return getSessionRequestErrorTags(this.testSessionSpan)
+  _getCurrentRequestErrorTags (testSessionSpan = this.testSessionSpan) {
+    if (testSessionSpan) {
+      return getSessionRequestErrorTags(testSessionSpan)
     }
     return Object.fromEntries(this._pendingRequestErrorTags.map(({ tag, value }) => [tag, value]))
   }
@@ -937,22 +1062,8 @@ module.exports = class CiPlugin extends Plugin {
     )
 
     const {
-      [GIT_REPOSITORY_URL]: repositoryUrl,
-      [GIT_COMMIT_SHA]: sha,
-      [OS_VERSION]: osVersion,
-      [OS_PLATFORM]: osPlatform,
-      [OS_ARCHITECTURE]: osArchitecture,
-      [RUNTIME_NAME]: runtimeName,
-      [RUNTIME_VERSION]: runtimeVersion,
-      [GIT_BRANCH]: branch,
       [CI_PROVIDER_NAME]: ciProviderName,
       [GIT_CHECKOUT_ROOT]: gitRoot,
-      [GIT_CHECKOUT_IS_CUSTOM]: isCustomCheckout,
-      [GIT_COMMIT_MESSAGE]: commitMessage,
-      [GIT_TAG]: tag,
-      [GIT_PULL_REQUEST_BASE_BRANCH_SHA]: pullRequestBaseSha,
-      [GIT_COMMIT_HEAD_SHA]: commitHeadSha,
-      [GIT_COMMIT_HEAD_MESSAGE]: commitHeadMessage,
     } = this.testEnvironmentMetadata
 
     this.repositoryRoot = gitRoot ||
@@ -962,38 +1073,113 @@ module.exports = class CiPlugin extends Plugin {
 
     this.ciProviderName = ciProviderName
 
-    this.testConfiguration = {
-      repositoryUrl,
-      // The `git.commit.sha` tag reports malformed values as provided, but they must not select backend data.
-      sha: validateGitCommitSha(sha) ? sha : undefined,
-      gitRoot: this.repositoryRoot,
-      osVersion,
-      osPlatform,
-      osArchitecture,
-      runtimeName,
-      runtimeVersion,
-      branch,
-      testLevel: 'suite',
-      commitMessage,
-      tag,
-      pullRequestBaseSha,
-      // Only an explicit PR head can override the selected commit in a custom checkout.
-      commitHeadSha: isCustomCheckout === 'true'
-        ? getUserProviderGitMetadata()[GIT_COMMIT_HEAD_SHA]
-        : commitHeadSha,
-      commitHeadMessage: isCustomCheckout === 'true' ? undefined : commitHeadMessage,
+    const checkoutContext = this._buildCheckoutContext(
+      this.testEnvironmentMetadata,
+      this.repositoryRoot,
+      this.codeOwnersEntries
+    )
+    this.testConfiguration = checkoutContext.testConfiguration
+  }
+
+  /**
+   * Builds repository/checkout metadata and backend request configuration for a checkout root.
+   *
+   * @param {Record<string, unknown>} testEnvironmentMetadata
+   * @param {string} repositoryRoot
+   * @param {Array<{ pattern: string, owners: string[] }>|null} codeOwnersEntries
+   */
+  _buildCheckoutContext (testEnvironmentMetadata, repositoryRoot, codeOwnersEntries) {
+    const {
+      [GIT_REPOSITORY_URL]: repositoryUrl,
+      [GIT_COMMIT_SHA]: sha,
+      [OS_VERSION]: osVersion,
+      [OS_PLATFORM]: osPlatform,
+      [OS_ARCHITECTURE]: osArchitecture,
+      [RUNTIME_NAME]: runtimeName,
+      [RUNTIME_VERSION]: runtimeVersion,
+      [GIT_BRANCH]: branch,
+      [GIT_CHECKOUT_IS_CUSTOM]: isCustomCheckout,
+      [GIT_COMMIT_MESSAGE]: commitMessage,
+      [GIT_TAG]: tag,
+      [GIT_PULL_REQUEST_BASE_BRANCH_SHA]: pullRequestBaseSha,
+      [GIT_COMMIT_HEAD_SHA]: commitHeadSha,
+      [GIT_COMMIT_HEAD_MESSAGE]: commitHeadMessage,
+    } = testEnvironmentMetadata
+
+    return {
+      testEnvironmentMetadata,
+      repositoryRoot,
+      codeOwnersEntries,
+      testConfiguration: {
+        repositoryUrl,
+        // The `git.commit.sha` tag reports malformed values as provided, but they must not select backend data.
+        sha: validateGitCommitSha(sha) ? sha : undefined,
+        gitRoot: repositoryRoot,
+        osVersion,
+        osPlatform,
+        osArchitecture,
+        runtimeName,
+        runtimeVersion,
+        branch,
+        testLevel: 'suite',
+        commitMessage,
+        tag,
+        pullRequestBaseSha,
+        // Only an explicit PR head can override the selected commit in a custom checkout.
+        commitHeadSha: isCustomCheckout === 'true'
+          ? getUserProviderGitMetadata()[GIT_COMMIT_HEAD_SHA]
+          : commitHeadSha,
+        commitHeadMessage: isCustomCheckout === 'true' ? undefined : commitHeadMessage,
+      },
     }
   }
 
-  getCodeOwners (tags) {
+  /**
+   * Resolves checkout-specific Git metadata, repository root, CODEOWNERS, and backend
+   * configuration when a programmatic run targets a different checkout from `process.cwd()`.
+   *
+   * @param {string|undefined} checkoutDir
+   */
+  _resolveCheckoutContext (checkoutDir) {
+    const defaultContext = {
+      testEnvironmentMetadata: this.testEnvironmentMetadata,
+      repositoryRoot: this.repositoryRoot,
+      codeOwnersEntries: this.codeOwnersEntries,
+      testConfiguration: this.testConfiguration,
+    }
+    if (!checkoutDir || this.shouldSkipGitMetadataExtraction || !this.testConfiguration) {
+      return defaultContext
+    }
+
+    const hostGitRoot = this.testEnvironmentMetadata?.[GIT_CHECKOUT_ROOT]
+    const targetGitRoot = getRepositoryRoot(checkoutDir)
+    if (hostGitRoot && targetGitRoot && sameCheckoutPath(hostGitRoot, targetGitRoot)) {
+      return defaultContext
+    }
+    if (!hostGitRoot && !targetGitRoot && sameCheckoutPath(this.repositoryRoot, checkoutDir)) {
+      return defaultContext
+    }
+
+    const testEnvironmentMetadata = getTestEnvironmentMetadata(
+      this.constructor.id,
+      this.config,
+      false,
+      checkoutDir
+    )
+    const repositoryRoot = testEnvironmentMetadata[GIT_CHECKOUT_ROOT] || targetGitRoot || path.resolve(checkoutDir)
+    const codeOwnersEntries = getCodeOwnersFileEntries(repositoryRoot)
+    return this._buildCheckoutContext(testEnvironmentMetadata, repositoryRoot, codeOwnersEntries)
+  }
+
+  getCodeOwners (tags, codeOwnersEntries = this.codeOwnersEntries) {
     const {
       [TEST_SOURCE_FILE]: testSourceFile,
       [TEST_SUITE]: testSuite,
     } = tags
     // We'll try with the test source file if available (it could be different from the test suite)
-    let codeOwners = getCodeOwnersForFilename(testSourceFile, this.codeOwnersEntries)
+    let codeOwners = getCodeOwnersForFilename(testSourceFile, codeOwnersEntries)
     if (!codeOwners) {
-      codeOwners = getCodeOwnersForFilename(testSuite, this.codeOwnersEntries)
+      codeOwners = getCodeOwnersForFilename(testSuite, codeOwnersEntries)
     }
     return codeOwners
   }
@@ -1005,15 +1191,21 @@ module.exports = class CiPlugin extends Plugin {
     extraTags,
     testExecutionId,
     startTime,
-    { skipCreatedTelemetry = false } = {}
+    {
+      skipCreatedTelemetry = false,
+      testEnvironmentMetadata = this.testEnvironmentMetadata,
+      codeOwnersEntries = this.codeOwnersEntries,
+      testSessionSpan = this.testSessionSpan,
+      frameworkVersion = this.frameworkVersion,
+    } = {}
   ) {
     this.#ensureSpanNames()
     const childOf = getTestParentSpan(this.tracer, testExecutionId)
     const pluginId = this.constructor.id
     const testFramework = this.testFramework || pluginId
 
-    const tags = { ...this.testEnvironmentMetadata }
-    assignTestCommonTags(tags, testName, testSuite, this.frameworkVersion, testFramework)
+    const tags = { ...testEnvironmentMetadata }
+    assignTestCommonTags(tags, testName, testSuite, frameworkVersion, testFramework)
     tags[COMPONENT] = pluginId
     if (extraTags) {
       Object.assign(tags, extraTags)
@@ -1022,12 +1214,12 @@ module.exports = class CiPlugin extends Plugin {
       tags[TEST_FRAMEWORK_ADAPTER] = this.testFrameworkAdapter
     }
 
-    const codeOwners = this.getCodeOwners(tags)
+    const codeOwners = this.getCodeOwners(tags, codeOwnersEntries)
     if (codeOwners) {
       tags[TEST_CODE_OWNERS] = codeOwners
     }
 
-    const sessionTags = this.testSessionSpan?.context()?.getTags?.()
+    const sessionTags = testSessionSpan?.context()?.getTags?.()
     if (testSuiteSpan) {
       const suiteContext = testSuiteSpan.context()
       // This is a hack to get good time resolution on test events, while keeping

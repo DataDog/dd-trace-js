@@ -2,6 +2,7 @@
 // Runs in the test worker before each test file is evaluated.
 
 import fs from 'node:fs'
+import path from 'node:path'
 import { format as nodeUtilFormat } from 'node:util'
 
 const TEST_ANNOTATIONS_SYMBOL = Symbol.for('dd-trace:test-annotations')
@@ -126,15 +127,11 @@ function normalizePath (filePath) {
 
 function getRelativeSuitePath (testPath, repositoryRoot) {
   if (!testPath) return ''
-  const normTest = normalizePath(testPath)
-  const normRoot = normalizePath(repositoryRoot || '')
-  if (normRoot) {
-    const prefix = normRoot.endsWith('/') ? normRoot : `${normRoot}/`
-    if (normTest.startsWith(prefix)) {
-      return normTest.slice(prefix.length)
-    }
-  }
-  return normTest
+  if (!repositoryRoot) return normalizePath(testPath)
+  const relativePath = testPath === repositoryRoot
+    ? testPath
+    : path.relative(repositoryRoot, testPath)
+  return normalizePath(relativePath)
 }
 
 function serializeError (err) {
@@ -399,7 +396,11 @@ function getSuiteContextInfo (suiteStack) {
 }
 
 function isSkipError (err) {
-  return Boolean(err && typeof err === 'object' && err.name === 'TestSkipError')
+  return Boolean(
+    err &&
+    typeof err === 'object' &&
+    (err.name === 'TestSkipError' || err.constructor?.name === 'TestSkipError')
+  )
 }
 
 function extractTaskFromContext (candidate) {
@@ -705,6 +706,9 @@ function getRetryReasonForMode (mode, attemptIdx) {
 
 function shouldShortCircuitAttempt (planState, taskMeta) {
   const { plan } = planState
+  if (planState.skipError) {
+    return 'rethrow-skip'
+  }
   if (plan.mode === 'normal' && planState.quarantinedTerminallyFailed) {
     return 'suppress'
   }
@@ -887,6 +891,9 @@ function createWrappedTestFn (originalFn, planState, wrapperOptions = {}) {
       planState.skipHooksForCurrentAttempt = true
       if (taskMeta) taskMeta.__ddTestOptSkipCurrentAttemptHooks = true
       ensurePlanMeta(planState, taskMeta)
+      if (shortCircuit === 'rethrow-skip') {
+        throw planState.skipError
+      }
       if (shortCircuit === 'suppress-quarantined') {
         if (taskMeta) taskMeta.__ddTestOptQuarantinedFailed = true
         if (isFails) {
@@ -949,6 +956,9 @@ function createWrappedTestFn (originalFn, planState, wrapperOptions = {}) {
 
     if (didSkip) {
       planState.repeatFailIndex = 0
+      if (planState.plan.overrideRepeats !== undefined) {
+        planState.skipError = thrownError
+      }
       const skipRecord = {
         startTime,
         finishTime,
@@ -1338,7 +1348,7 @@ function formatParameterizedTestName (template, param, index) {
           break
         }
       }
-      title += found ? String(current) : full
+      title += found ? String(usesLegacyFormatName && current === null ? undefined : current) : full
     }
     start = placeholders.lastIndex
     match = placeholders.exec(templateWithIndex)
@@ -1685,6 +1695,9 @@ function handleFixtureError (planState, ownerAttempt, task, taskMeta, err, isCle
   planState.lastAttemptPassed = false
   if (attempt.record) {
     ensurePlanMeta(planState, taskMeta)
+    if (attempt.suppressed && attempt.skipBody) {
+      return true
+    }
     throw err
   }
   const finishMono = getMonotonicMs()
@@ -1714,6 +1727,15 @@ function handleFixtureError (planState, ownerAttempt, task, taskMeta, err, isCle
   if (suppress) {
     attempt.suppressed = true
     planState.currentAttemptSuppressed = true
+    const shouldSuppressInWorker = planState.plan.mode === 'efd' && (
+      attemptIdx < planState.determinedEfdRetries ||
+      planState.attempts.some(a => a.status === 'pass')
+    )
+    if (shouldSuppressInWorker) {
+      attempt.skipBody = true
+      planState.skipBodyForCurrentAttempt = true
+      return true
+    }
   }
   throw err
 }
@@ -1744,17 +1766,20 @@ function wrapUseFixtureFn (fn) {
         return origUse.apply(this, useArgs)
       }
     }
+    const onFixtureError = (err) => {
+      const suppressed = handleFixtureError(planState, ownerAttempt, task, taskMeta, err, useCalled)
+      if (suppressed && !useCalled && typeof baseArgs[1] === 'function') {
+        return baseArgs[1]()
+      }
+    }
     let result
     try {
       result = fn.apply(this, callArgs)
     } catch (err) {
-      return handleFixtureError(planState, ownerAttempt, task, taskMeta, err, useCalled)
+      return onFixtureError(err)
     }
     if (result && typeof result.then === 'function') {
-      return result.then(
-        undefined,
-        (err) => handleFixtureError(planState, ownerAttempt, task, taskMeta, err, useCalled)
-      )
+      return result.then(undefined, onFixtureError)
     }
     return result
   }
@@ -1803,17 +1828,17 @@ function wrapNamedFixtureFn (fn) {
         },
       }
     }
+    const onFixtureError = (err) => {
+      handleFixtureError(planState, ownerAttempt, task, taskMeta, err, false)
+    }
     let result
     try {
       result = fn.apply(this, callArgs)
     } catch (err) {
-      return handleFixtureError(planState, ownerAttempt, task, taskMeta, err, false)
+      return onFixtureError(err)
     }
     if (result && typeof result.then === 'function') {
-      return result.then(
-        undefined,
-        (err) => handleFixtureError(planState, ownerAttempt, task, taskMeta, err, false)
-      )
+      return result.then(undefined, onFixtureError)
     }
     return result
   }

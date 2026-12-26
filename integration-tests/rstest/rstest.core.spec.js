@@ -3970,5 +3970,318 @@ test('timed-out body unblocked in list afterEach emits one failure span', { time
       assert.strictEqual(runs[0].meta[TEST_STATUS], 'fail', testOutput)
       assert.strictEqual(runs[0].meta[TEST_FINAL_STATUS], 'fail', testOutput)
     })
+
+    it('preserves Rstest 0.12 parameterized titles for null values and matches TM rules', async () => {
+      const installedVersion = JSON.parse(
+        fs.readFileSync(path.join(cwd, 'node_modules', '@rstest', 'core', 'package.json'), 'utf8')
+      ).version
+      const isPreV1 = Number.parseInt(installedVersion.split('.')[0], 10) < 1
+      const expectedNullTitle = isPreV1 ? 'case undefined' : 'case null'
+
+      receiver.setSettings({
+        itr_enabled: false,
+        test_management: { enabled: true, attempt_to_fix_retries: 0 },
+      })
+      receiver.setTestManagementTests({
+        rstest: {
+          'rstest-fixtures/null-title.test.mjs': {
+            [expectedNullTitle]: { properties: { disabled: true } },
+          },
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/null-title.test.mjs'],
+}\n`,
+        'null-title.test.mjs': `import { expect, test } from '@rstest/core'
+
+test.each([{ label: null }, { label: 'ok' }])('case $label', ({ label }) => {
+  expect(label).toBe('ok')
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { tests } = assertCompleteSession(events, testOutput)
+
+      const nullCase = tests.find(t => t.meta[TEST_NAME] === expectedNullTitle)
+      const okCase = tests.find(t => t.meta[TEST_NAME] === 'case ok')
+      assert.ok(nullCase, `Expected test named "${expectedNullTitle}":\n${testOutput}`)
+      assert.strictEqual(nullCase.meta[TEST_STATUS], 'skip', testOutput)
+      assert.strictEqual(nullCase.meta[TEST_MANAGEMENT_IS_DISABLED], 'true', testOutput)
+      assert.ok(okCase, testOutput)
+      assert.strictEqual(okCase.meta[TEST_STATUS], 'pass', testOutput)
+    })
+
+    it('continues EFD repeats after a transient test-scoped fixture setup failure', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        known_tests_enabled: true,
+        early_flake_detection: {
+          enabled: true,
+          slow_test_retries: { '5s': 2, '10s': 1, '30s': 1, '5m': 0 },
+          faulty_session_threshold: 100,
+        },
+      })
+      receiver.setKnownTests({
+        tests: {
+          rstest: {
+            'rstest-fixtures/efd-fixture.test.mjs': ['known stable test'],
+          },
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/efd-fixture.test.mjs'],
+}\n`,
+        'efd-fixture.test.mjs': `import { expect, test } from '@rstest/core'
+
+let fixtureCalls = 0
+const withTransientFixture = test.extend({
+  resource: async ({}, use) => {
+    fixtureCalls++
+    if (fixtureCalls === 1) {
+      throw new Error('transient fixture boom')
+    }
+    await use('ready')
+  },
+})
+
+test('known stable test', () => {
+  expect(true).toBe(true)
+})
+
+withTransientFixture('new test with transient fixture failure', ({ resource }) => {
+  expect(resource).toBe('ready')
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { testSession, tests } = assertCompleteSession(events, testOutput)
+      assert.strictEqual(testSession.meta[TEST_STATUS], 'pass', testOutput)
+
+      const efdRuns = tests.filter(t => t.meta[TEST_NAME] === 'new test with transient fixture failure')
+      assert.strictEqual(efdRuns.length, 3, `Expected 3 EFD attempts, got ${efdRuns.length}:\n${testOutput}`)
+      assert.strictEqual(efdRuns[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(efdRuns[0].meta[ERROR_MESSAGE], 'transient fixture boom', testOutput)
+      assert.strictEqual(efdRuns[1].meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(efdRuns[2].meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(efdRuns[2].meta[TEST_FINAL_STATUS], 'pass', testOutput)
+    })
+
+    it('applies quarantine suppression to programmatic createRstest().run() results', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        test_management: { enabled: true, attempt_to_fix_retries: 0 },
+      })
+      receiver.setTestManagementTests({
+        rstest: {
+          'rstest-fixtures/prog-quarantine.test.mjs': {
+            'quarantined fixture boom': { properties: { quarantined: true } },
+          },
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'prog-quarantine.test.mjs': `import { expect, test } from '@rstest/core'
+
+const withBrokenFixture = test.extend({
+  broken: async ({}, use) => {
+    throw new Error('quarantined fixture setup boom')
+  },
+})
+
+withBrokenFixture('quarantined fixture boom', ({ broken }) => {
+  expect(broken).toBe('never')
+})
+`,
+        'run-quarantine.mjs': `import { createRstest } from '@rstest/core/api'
+const rstest = await createRstest({
+  config: {
+    include: ['rstest-fixtures/prog-quarantine.test.mjs'],
+  },
+})
+const result = await rstest.run()
+console.log('PROGRAMMATIC_STATUS=' + result.status)
+if (result.status !== 'pass' && result.status !== 'passed') {
+  process.exitCode = 1
+}
+`,
+      })
+
+      childProcess = exec(`${process.execPath} rstest-fixtures/run-quarantine.mjs`, {
+        cwd,
+        env: {
+          ...getCiVisAgentlessConfig(receiver.port),
+          NODE_OPTIONS: '--import dd-trace/register.js -r dd-trace/ci/init',
+        },
+      })
+      childProcess.stdout.on('data', chunk => { testOutput += chunk.toString() })
+      childProcess.stderr.on('data', chunk => { testOutput += chunk.toString() })
+
+      let collected = []
+      const gatherPromise = receiver.gatherPayloadsUntilChildExit(
+        childProcess,
+        ({ url }) => url.endsWith('/api/v2/citestcycle'),
+        payloads => { collected = payloads }
+      )
+      const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), gatherPromise])
+      assert.strictEqual(exitCode, 0, testOutput)
+      assert.match(testOutput, /PROGRAMMATIC_STATUS=pass(?:ed)?\b/, testOutput)
+
+      const events = collected.flatMap(({ payload }) => payload.events)
+      const { testSession, tests } = assertCompleteSession(events, testOutput)
+      assert.strictEqual(testSession.meta[TEST_STATUS], 'skip', testOutput)
+      const qRun = tests.find(t => t.meta[TEST_NAME] === 'quarantined fixture boom')
+      assert.ok(qRun, testOutput)
+      assert.strictEqual(qRun.meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(qRun.meta[TEST_FINAL_STATUS], 'skip', testOutput)
+      assert.strictEqual(qRun.meta[TEST_FAILURE_SUPPRESSION_REASON], 'quarantine', testOutput)
+    })
+
+    it('keeps unexecuted conditional dynamic imports out of runtime TIA coverage', async () => {
+      receiver.setSettings({
+        itr_enabled: true,
+        code_coverage: true,
+        tests_skipping: true,
+      })
+      receiver.setItrCorrelationId('corr-async-tia')
+      receiver.setSuitesToSkip([])
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/cond-async.test.mjs'],
+}\n`,
+        'eager-helper.mjs': 'export const EAGER_VALUE = 42\n',
+        'unused-lazy.mjs': 'export const LAZY_VALUE = 99\n',
+        'cond-async.test.mjs': `import { expect, test } from '@rstest/core'
+import { EAGER_VALUE } from './eager-helper.mjs'
+
+test('uses eager module without executing conditional dynamic import', async () => {
+  expect(EAGER_VALUE).toBe(42)
+  if (globalThis.__RUN_UNUSED_LAZY__) {
+    const mod = await import('./unused-lazy.mjs')
+    expect(mod.LAZY_VALUE).toBe(99)
+  }
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest(
+        'run --config rstest-fixtures/rstest.config.mjs',
+        {},
+        ({ url }) => url.endsWith('/api/v2/citestcycle') || url.endsWith('/api/v2/citestcov')
+      )
+      assert.strictEqual(exitCode, 0, testOutput)
+      const coveredFiles = payloads
+        .filter(({ url }) => url.endsWith('/api/v2/citestcov'))
+        .flatMap(({ payload }) => payload)
+        .flatMap(({ content }) => content.coverages || [])
+        .flatMap(c => (c.files || []).map(f => f.filename))
+      assert.ok(
+        coveredFiles.some(f => f.endsWith('rstest-fixtures/eager-helper.mjs')),
+        `Expected eager-helper.mjs in coverage: ${JSON.stringify(coveredFiles)}`
+      )
+      assert.ok(
+        !coveredFiles.some(f => f.endsWith('rstest-fixtures/unused-lazy.mjs')),
+        `Did not expect unexecuted unused-lazy.mjs in runtime coverage: ${JSON.stringify(coveredFiles)}`
+      )
+    })
+
+    it('preserves runtime context.skip() for Attempt to Fix tests', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        test_management: { enabled: true, attempt_to_fix_retries: 2 },
+      })
+      receiver.setTestManagementTests({
+        rstest: {
+          'rstest-fixtures/atf-skip.test.mjs': {
+            'atf runtime skip': { properties: { attempt_to_fix: true } },
+          },
+        },
+      })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/atf-skip.test.mjs'],
+}\n`,
+        'atf-skip.test.mjs': `import { expect, test } from '@rstest/core'
+
+test('atf runtime skip', (ctx) => {
+  ctx.skip()
+  expect(false).toBe(true)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { testSession, testSuites, tests } = assertCompleteSession(events, testOutput)
+      assert.notStrictEqual(testSession.meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(testSuites[0].meta[TEST_STATUS], 'skip', testOutput)
+      assert.strictEqual(tests.length, 1, testOutput)
+      assert.strictEqual(tests[0].meta[TEST_STATUS], 'skip', testOutput)
+      assert.strictEqual(tests[0].meta[TEST_FINAL_STATUS], 'skip', testOutput)
+      assert.strictEqual(tests[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], undefined, testOutput)
+    })
+
+    it('uses matching relative suite keys in worker and reporter for tests outside repository root', async () => {
+      const outsideDir = path.resolve(cwd, '..', `rstest-outside-${process.pid}`)
+      const outsideTestPath = path.join(outsideDir, 'shared.test.mjs')
+      const expectedRelativeSuite = path.relative(cwd, outsideTestPath).replaceAll(path.sep, '/')
+
+      try {
+        fs.mkdirSync(outsideDir, { recursive: true })
+        fs.writeFileSync(
+          outsideTestPath,
+          `import { expect, test } from '@rstest/core'
+test('disabled outside suite', () => {
+  expect(false).toBe(true)
+})
+test('passing outside suite', () => {
+  expect(true).toBe(true)
+})
+`,
+          'utf8'
+        )
+
+        receiver.setSettings({
+          itr_enabled: false,
+          test_management: { enabled: true, attempt_to_fix_retries: 0 },
+        })
+        receiver.setTestManagementTests({
+          rstest: {
+            [expectedRelativeSuite]: {
+              'disabled outside suite': { properties: { disabled: true } },
+            },
+          },
+        })
+
+        writeFixtureFiles(fixtureDir, {
+          'rstest.config.mjs': `export default {
+  include: [${JSON.stringify(expectedRelativeSuite)}],
+}\n`,
+        })
+
+        const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+        assert.strictEqual(exitCode, 0, testOutput)
+        const events = payloads.flatMap(({ payload }) => payload.events)
+        const { tests } = assertCompleteSession(events, testOutput)
+
+        const disabledTest = tests.find(t => t.meta[TEST_NAME] === 'disabled outside suite')
+        const passingTest = tests.find(t => t.meta[TEST_NAME] === 'passing outside suite')
+        assert.ok(disabledTest, testOutput)
+        assert.strictEqual(disabledTest.meta[TEST_SUITE], expectedRelativeSuite, testOutput)
+        assert.strictEqual(disabledTest.meta[TEST_STATUS], 'skip', testOutput)
+        assert.strictEqual(disabledTest.meta[TEST_MANAGEMENT_IS_DISABLED], 'true', testOutput)
+        assert.ok(passingTest, testOutput)
+        assert.strictEqual(passingTest.meta[TEST_STATUS], 'pass', testOutput)
+      } finally {
+        fs.rmSync(outsideDir, { recursive: true, force: true })
+      }
+    })
   })
 })

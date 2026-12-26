@@ -1307,10 +1307,11 @@ function getGitMetadata (ciMetadata) {
     ciWorkspacePath,
     headCommitSha,
     pullRequestBaseBranchSha,
+    cwd,
   } = ciMetadata
-  let gitRoot = probeRepositoryRoot()
+  let gitRoot = probeRepositoryRoot(cwd)
   if (gitRoot === undefined) {
-    if (!hasGitRepository()) {
+    if (!hasGitRepository(cwd)) {
       const tags = {
         [GIT_COMMIT_MESSAGE]: commitMessage || '',
         [GIT_BRANCH]: branch || '',
@@ -1333,7 +1334,7 @@ function getGitMetadata (ciMetadata) {
       }
       return tags
     }
-    gitRoot = ''
+    gitRoot = cwd || ''
   }
 
   // With stdio: 'pipe', errors in this command will not be output to the parent process,

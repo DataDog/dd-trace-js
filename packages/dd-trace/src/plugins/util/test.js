@@ -849,9 +849,10 @@ function checkShaDiscrepancies (
  * @param {string=} testFramework
  * @param {TestEnvironmentConfig=} config
  * @param {boolean=} shouldSkipGitMetadataExtraction
+ * @param {string=} cwd
  * @returns {TestEnvironmentMetadata}
  */
-function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadataExtraction = false) {
+function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadataExtraction = false, cwd) {
   const ciMetadata = getCIMetadata({ skipFilesystemReads: shouldSkipGitMetadataExtraction })
   const userProvidedGitMetadata = getUserProviderGitMetadata()
 
@@ -865,6 +866,7 @@ function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadat
       headCommitSha: ciMetadata[GIT_COMMIT_HEAD_SHA],
       pullRequestBaseBranchSha: userProvidedGitMetadata[GIT_PULL_REQUEST_BASE_BRANCH_SHA] ||
         ciMetadata[GIT_PULL_REQUEST_BASE_BRANCH_SHA],
+      cwd,
     })
 
     checkShaDiscrepancies(ciMetadata, userProvidedGitMetadata, {

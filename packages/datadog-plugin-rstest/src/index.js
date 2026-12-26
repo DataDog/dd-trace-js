@@ -110,15 +110,25 @@ class RstestPlugin extends CiPlugin {
 
     this.testFinishTimes = new WeakMap()
 
-    this.addSub('ci:rstest:session:configuration', ({ onDone }) => {
-      const testSessionSpanContext = this.testSessionSpan?.context()
-      const testModuleSpanContext = this.testModuleSpan?.context()
+    this.addSub('ci:rstest:session:configuration', ({
+      testSessionSpan: eventSessionSpan,
+      testModuleSpan: eventModuleSpan,
+      checkoutContext,
+      onDone,
+    }) => {
+      const testSessionSpan = eventSessionSpan || this.testSessionSpan
+      const testModuleSpan = eventModuleSpan || this.testModuleSpan
+      const testSessionSpanContext = testSessionSpan?.context()
+      const testModuleSpanContext = testModuleSpan?.context()
       onDone({
         testSessionId: testSessionSpanContext?.toTraceId(),
         testModuleId: testModuleSpanContext?.toSpanId(),
+        testSessionSpan,
+        testModuleSpan,
         testCommand: this.command,
-        repositoryRoot: this.repositoryRoot,
-        codeOwnersEntries: this.codeOwnersEntries,
+        repositoryRoot: checkoutContext?.repositoryRoot || this.repositoryRoot,
+        codeOwnersEntries: checkoutContext ? checkoutContext.codeOwnersEntries : this.codeOwnersEntries,
+        checkoutContext,
       })
     })
 
@@ -126,6 +136,9 @@ class RstestPlugin extends CiPlugin {
       const {
         codeOwnersEntries,
         repositoryRoot,
+        checkoutContext,
+        testSessionSpan: eventSessionSpan,
+        testModuleSpan: eventModuleSpan,
         requestErrorTags,
         testSuiteAbsolutePath,
         frameworkVersion,
@@ -145,9 +158,20 @@ class RstestPlugin extends CiPlugin {
 
       const testCommand = ctx.testCommand || this.command || 'rstest run'
       const { testSessionId, testModuleId } = ctx
-      this._setRepositoryRoot(repositoryRoot, codeOwnersEntries)
-      this.command = testCommand
-      this.frameworkVersion = frameworkVersion
+      const effectiveRepositoryRoot = checkoutContext?.repositoryRoot || repositoryRoot || this.repositoryRoot
+      const effectiveCodeOwnersEntries = checkoutContext
+        ? checkoutContext.codeOwnersEntries
+        : (codeOwnersEntries === undefined ? this.codeOwnersEntries : codeOwnersEntries)
+      const effectiveTestEnvMetadata = checkoutContext?.testEnvironmentMetadata || this.testEnvironmentMetadata
+      const effectiveFrameworkVersion = frameworkVersion || this.frameworkVersion
+      const effectiveSessionSpan = eventSessionSpan || this.testSessionSpan
+      const effectiveModuleSpan = eventModuleSpan || this.testModuleSpan
+
+      if (!checkoutContext) {
+        this._setRepositoryRoot(repositoryRoot, codeOwnersEntries)
+        this.command = testCommand
+        this.frameworkVersion = effectiveFrameworkVersion
+      }
 
       let testSessionSpanContext
       if (testSessionId && testModuleId) {
@@ -157,10 +181,10 @@ class RstestPlugin extends CiPlugin {
         testSessionSpanContext = this.tracer.extract('text_map', carrier)
       }
 
-      const trimmedCommand = DD_MAJOR < 6 ? this.command : 'rstest run'
-      const testSessionName = getTestSessionName(this.config, trimmedCommand, this.testEnvironmentMetadata)
+      const trimmedCommand = DD_MAJOR < 6 ? testCommand : 'rstest run'
+      const testSessionName = getTestSessionName(this.config, trimmedCommand, effectiveTestEnvMetadata)
       if (this.tracer._exporter?.addMetadataTags) {
-        const libraryCapabilitiesTags = this.getLibraryCapabilitiesTags(frameworkVersion, {
+        const libraryCapabilitiesTags = this.getLibraryCapabilitiesTags(effectiveFrameworkVersion, {
           disableTestImpactAnalysis,
           isBrowserOnlyRun,
         })
@@ -168,17 +192,17 @@ class RstestPlugin extends CiPlugin {
           [TEST_LEVELS_METADATA]: {
             [TEST_COMMAND]: testCommand,
             [TEST_SESSION_NAME]: testSessionName,
-            ...getTestLevelsMetadataTags(this.testEnvironmentMetadata),
+            ...getTestLevelsMetadataTags(effectiveTestEnvMetadata),
           },
           test: libraryCapabilitiesTags,
         })
       }
 
-      const testSuite = getTestSuitePath(testSuiteAbsolutePath, this.repositoryRoot)
+      const testSuite = getTestSuitePath(testSuiteAbsolutePath, effectiveRepositoryRoot)
       const testSuiteMetadata = {
         ...getTestSuiteCommonTags(
-          this.command,
-          this.frameworkVersion,
+          testCommand,
+          effectiveFrameworkVersion,
           testSuite,
           'rstest'
         ),
@@ -207,16 +231,16 @@ class RstestPlugin extends CiPlugin {
         isBrowserMode,
       }, false)
 
-      const codeOwners = this.getCodeOwners(testSuiteMetadata)
+      const codeOwners = this.getCodeOwners(testSuiteMetadata, effectiveCodeOwnersEntries)
       if (codeOwners) {
         testSuiteMetadata[TEST_CODE_OWNERS] = codeOwners
       }
 
       const spanOptions = {
-        childOf: testSessionSpanContext || this.testModuleSpan || this.testSessionSpan,
+        childOf: testSessionSpanContext || effectiveModuleSpan || effectiveSessionSpan,
         tags: {
           [COMPONENT]: this.constructor.id,
-          ...this.testEnvironmentMetadata,
+          ...effectiveTestEnvMetadata,
           ...testSuiteMetadata,
         },
       }
@@ -228,7 +252,15 @@ class RstestPlugin extends CiPlugin {
       this.telemetry.ciVisEvent(TELEMETRY_EVENT_CREATED, 'suite')
       const store = storage('legacy').getStore()
       ctx.parentStore = store
-      ctx.currentStore = { ...store, testSuiteSpan }
+      ctx.currentStore = {
+        ...store,
+        testSuiteSpan,
+        testSessionSpan: effectiveSessionSpan,
+        repositoryRoot: effectiveRepositoryRoot,
+        codeOwnersEntries: effectiveCodeOwnersEntries,
+        testEnvironmentMetadata: effectiveTestEnvMetadata,
+        frameworkVersion: effectiveFrameworkVersion,
+      }
       this.testSuiteSpan = testSuiteSpan
 
       return ctx.currentStore
@@ -255,6 +287,7 @@ class RstestPlugin extends CiPlugin {
       coverageFiles,
       coverageLibrary,
       testSuiteAbsolutePath,
+      repositoryRoot,
       finishTime,
       deferFlush,
       onDone,
@@ -269,7 +302,8 @@ class RstestPlugin extends CiPlugin {
           if (testSuiteAbsolutePath) {
             files.add(testSuiteAbsolutePath)
           }
-          const relativeFiles = [...files].map(filename => getTestSuitePath(filename, this.repositoryRoot))
+          const effectiveRepositoryRoot = repositoryRoot || this.repositoryRoot
+          const relativeFiles = [...files].map(filename => getTestSuitePath(filename, effectiveRepositoryRoot))
           const { _traceId, _spanId } = testSuiteSpan.context()
           this.tracer._exporter.exportCoverage({
             sessionId: _traceId,
@@ -314,9 +348,10 @@ class RstestPlugin extends CiPlugin {
         startTime,
       } = ctx
 
-      const testSuite = getTestSuitePath(testSuiteAbsolutePath, this.repositoryRoot)
       const store = ctx.currentStore || storage('legacy').getStore()
       const testSuiteSpan = store?.testSuiteSpan || this.testSuiteSpan
+      const effectiveRepositoryRoot = store?.repositoryRoot || this.repositoryRoot
+      const testSuite = getTestSuitePath(testSuiteAbsolutePath, effectiveRepositoryRoot)
 
       const extraTags = {
         ...requestErrorTags,
@@ -372,7 +407,13 @@ class RstestPlugin extends CiPlugin {
         testSuiteSpan,
         extraTags,
         undefined,
-        startTime
+        startTime,
+        {
+          testEnvironmentMetadata: store?.testEnvironmentMetadata || this.testEnvironmentMetadata,
+          codeOwnersEntries: store && 'codeOwnersEntries' in store ? store.codeOwnersEntries : this.codeOwnersEntries,
+          testSessionSpan: store?.testSessionSpan || this.testSessionSpan,
+          frameworkVersion: store?.frameworkVersion || this.frameworkVersion,
+        }
       )
 
       ctx.parentStore = store
@@ -464,6 +505,8 @@ class RstestPlugin extends CiPlugin {
     })
 
     this.addSub('ci:rstest:session:finish', ({
+      testSessionSpan: eventSessionSpan,
+      testModuleSpan: eventModuleSpan,
       status,
       error,
       testCodeCoverageLinesTotal,
@@ -480,28 +523,30 @@ class RstestPlugin extends CiPlugin {
       testSessionEmptyReason,
       onDone,
     }) => {
+      const testSessionSpan = eventSessionSpan || this.testSessionSpan
+      const testModuleSpan = eventModuleSpan || this.testModuleSpan
       if (requestErrorTags) {
         for (const [tag, value] of Object.entries(requestErrorTags)) {
-          this.testSessionSpan.setTag(tag, value)
-          this.testModuleSpan.setTag(tag, value)
+          testSessionSpan.setTag(tag, value)
+          testModuleSpan.setTag(tag, value)
         }
       }
-      this.testSessionSpan.setTag(TEST_STATUS, status)
-      this.testModuleSpan.setTag(TEST_STATUS, status)
+      testSessionSpan.setTag(TEST_STATUS, status)
+      testModuleSpan.setTag(TEST_STATUS, status)
       if (testSessionEmptyReason) {
         setExpectedEmptyTestSessionTags(
-          this.testSessionSpan,
-          this.testModuleSpan,
+          testSessionSpan,
+          testModuleSpan,
           testSessionEmptyReason
         )
       }
       if (error) {
-        this.testModuleSpan.setTag('error', error)
-        this.testSessionSpan.setTag('error', error)
+        testModuleSpan.setTag('error', error)
+        testSessionSpan.setTag('error', error)
       }
       addIntelligentTestRunnerSpanTags(
-        this.testSessionSpan,
-        this.testModuleSpan,
+        testSessionSpan,
+        testModuleSpan,
         {
           isSuitesSkipped,
           isSuitesSkippingEnabled,
@@ -514,19 +559,19 @@ class RstestPlugin extends CiPlugin {
         }
       )
       if (isEarlyFlakeDetectionEnabled) {
-        this.testSessionSpan.setTag(TEST_EARLY_FLAKE_ENABLED, 'true')
+        testSessionSpan.setTag(TEST_EARLY_FLAKE_ENABLED, 'true')
       }
       if (isEarlyFlakeDetectionFaulty) {
-        this.testSessionSpan.setTag(TEST_EARLY_FLAKE_ABORT_REASON, 'faulty')
+        testSessionSpan.setTag(TEST_EARLY_FLAKE_ABORT_REASON, 'faulty')
       }
       if (isTestManagementTestsEnabled) {
-        this.testSessionSpan.setTag(TEST_MANAGEMENT_ENABLED, 'true')
+        testSessionSpan.setTag(TEST_MANAGEMENT_ENABLED, 'true')
       }
-      this.testModuleSpan.finish()
+      testModuleSpan.finish()
       this.telemetry.ciVisEvent(TELEMETRY_EVENT_FINISHED, 'module')
-      this.testSessionSpan.finish()
+      testSessionSpan.finish()
       this.telemetry.ciVisEvent(TELEMETRY_EVENT_FINISHED, 'session')
-      finishAllTraceSpans(this.testSessionSpan)
+      finishAllTraceSpans(testSessionSpan)
       this.telemetry.count(TELEMETRY_TEST_SESSION, {
         provider: this.ciProviderName,
         autoInjected: !!this._tracerConfig.testOptimization.DD_CIVISIBILITY_AUTO_INSTRUMENTATION_PROVIDER,
@@ -534,8 +579,20 @@ class RstestPlugin extends CiPlugin {
       this.tracer._exporter.flush(onDone)
     })
 
-    this.addSub('ci:rstest:coverage-report', ({ rootDir, generatedFiles, onDone }) => {
-      this.handleCoverageReport(rootDir, onDone, generatedFiles)
+    this.addSub('ci:rstest:coverage-report', ({
+      rootDir,
+      generatedFiles,
+      isCoverageReportUploadEnabled,
+      testEnvironmentMetadata,
+      onDone,
+    }) => {
+      this.handleCoverageReport(
+        rootDir,
+        onDone,
+        generatedFiles,
+        isCoverageReportUploadEnabled,
+        testEnvironmentMetadata
+      )
     })
   }
 
@@ -572,17 +629,25 @@ class RstestPlugin extends CiPlugin {
    * @param {string} rootDir - The root directory where coverage reports are located.
    * @param {Function} [onDone] - Callback to signal completion.
    * @param {string[]} [generatedFiles] - Files written/updated during the active run.
+   * @param {boolean} [isCoverageReportUploadEnabled] - Run-scoped coverage upload flag.
+   * @param {Record<string, unknown>} [testEnvironmentMetadata] - Run-scoped checkout metadata.
    */
-  handleCoverageReport (rootDir, onDone, generatedFiles) {
+  handleCoverageReport (
+    rootDir,
+    onDone,
+    generatedFiles,
+    isCoverageReportUploadEnabled = this.libraryConfig?.isCoverageReportUploadEnabled,
+    testEnvironmentMetadata = this.testEnvironmentMetadata
+  ) {
     const done = onDone || (() => {})
-    if (!this.libraryConfig?.isCoverageReportUploadEnabled) {
+    if (!isCoverageReportUploadEnabled) {
       done()
       return
     }
     if (!Array.isArray(generatedFiles)) {
       this.uploadCoverageReports({
         rootDir,
-        testEnvironmentMetadata: this.testEnvironmentMetadata,
+        testEnvironmentMetadata,
         onDone: done,
       })
       return
@@ -608,7 +673,7 @@ class RstestPlugin extends CiPlugin {
       }
       const { filePath, fileDevice, fileInode, format } = coverageReports[reportIndex++]
       this.tracer._exporter.uploadCoverageReport(
-        { filePath, fileDevice, fileInode, format, testEnvironmentMetadata: this.testEnvironmentMetadata },
+        { filePath, fileDevice, fileInode, format, testEnvironmentMetadata },
         () => uploadNext()
       )
     }

@@ -207,12 +207,22 @@ function isDatadogBootstrapTarget (value) {
       return false
     }
   }
-  if (!path.isAbsolute(fsPath)) return false
+  if (!path.isAbsolute(fsPath)) {
+    if (!/^\.\.?[/\\]/.test(fsPath)) return false
+    fsPath = path.resolve(fsPath)
+  }
 
   const normalized = normalizeFilePath(fsPath)
   if (DATADOG_BOOTSTRAP_PATHS.has(normalized)) return true
-  const resolvedReal = normalizeFilePath(realpath(fsPath))
-  return DATADOG_BOOTSTRAP_PATHS.has(resolvedReal)
+  const resolvedReal = realpath(fsPath)
+  if (DATADOG_BOOTSTRAP_PATHS.has(normalizeFilePath(resolvedReal))) return true
+  if (resolvedReal === fsPath) {
+    const parentReal = realpath(path.dirname(fsPath))
+    if (parentReal !== path.dirname(fsPath)) {
+      return DATADOG_BOOTSTRAP_PATHS.has(normalizeFilePath(path.join(parentReal, path.basename(fsPath))))
+    }
+  }
+  return false
 }
 
 /**
@@ -636,6 +646,47 @@ function resolveSourceMapOriginalPath (originalSource, mapDir, repositoryRoot, s
  */
 
 /**
+ * Looks up registered source files for `testFilePath` within a pair of scoped/unscoped maps.
+ *
+ * @param {Map<string, Set<string>>} scopedMap
+ * @param {Map<string, Set<string>>} unscopedMap
+ * @param {string} key
+ * @param {string} realKey
+ * @param {string[]} scopes
+ * @returns {string[]}
+ */
+function lookupEntrySources (scopedMap, unscopedMap, key, realKey, scopes) {
+  for (const scopeKey of scopes) {
+    const scoped = scopedMap.get(`${scopeKey}\0${key}`) ||
+      scopedMap.get(`${scopeKey}\0${realKey}`)
+    if (scoped) {
+      return [...scoped]
+    }
+  }
+
+  const unscoped = unscopedMap.get(key) || unscopedMap.get(realKey)
+  if (unscoped) {
+    return [...unscoped]
+  }
+
+  if (scopes.length === 0 && scopedMap.size > 0) {
+    const suffix = `\0${key}`
+    const realSuffix = `\0${realKey}`
+    const merged = new Set()
+    for (const [entryKey, sources] of scopedMap) {
+      if (entryKey.endsWith(suffix) || entryKey.endsWith(realSuffix)) {
+        for (const file of sources) {
+          merged.add(file)
+        }
+      }
+    }
+    return [...merged]
+  }
+
+  return []
+}
+
+/**
  * Creates a cache that maps compiled Rstest bundle chunks + V8 executed offsets back to
  * original repository source files using `node:module`'s `SourceMap`.
  *
@@ -649,6 +700,10 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
   const staticSourcesByTestFile = new Map()
   /** @type {Map<string, Set<string>>} */
   const staticSourcesByScopedEntry = new Map()
+  /** @type {Map<string, Set<string>>} */
+  const asyncSourcesByTestFile = new Map()
+  /** @type {Map<string, Set<string>>} */
+  const asyncSourcesByScopedEntry = new Map()
 
   /**
    * Registers a compiled JS asset and its source map from Rspack compilation stats.
@@ -669,32 +724,12 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
   }
 
   /**
-   * Records static repository source files referenced by a test or setup entrypoint's compiled
-   * assets. Scoped by build environment / project when available so projects compiling the same
-   * setup or test file with different dependencies keep isolated static coverage.
+   * Extracts repository source file paths referenced by `assetDistPaths` into `sources`.
    *
-   * @param {string} testFilePath
    * @param {string[]} assetDistPaths
-   * @param {string} [scope]
+   * @param {Set<string>} sources
    */
-  function registerEntryAssets (testFilePath, assetDistPaths, scope) {
-    if (!testFilePath || !Array.isArray(assetDistPaths)) return
-    const key = normalizeFilePath(testFilePath)
-    const realKey = normalizeFilePath(realpath(testFilePath))
-    const scopeKey = typeof scope === 'string' && scope ? scope : ''
-    const targetMap = scopeKey ? staticSourcesByScopedEntry : staticSourcesByTestFile
-    const primaryKey = scopeKey ? `${scopeKey}\0${key}` : key
-    const secondaryKey = scopeKey ? `${scopeKey}\0${realKey}` : realKey
-
-    let sources = targetMap.get(primaryKey)
-    if (!sources) {
-      sources = new Set()
-      targetMap.set(primaryKey, sources)
-    }
-    if (secondaryKey !== primaryKey && !targetMap.has(secondaryKey)) {
-      targetMap.set(secondaryKey, sources)
-    }
-
+  function collectAssetSources (assetDistPaths, sources) {
     for (const distPath of assetDistPaths) {
       const asset = bundleAssets.get(normalizeFilePath(distPath))
       if (!asset) continue
@@ -714,50 +749,85 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
   }
 
   /**
+   * Records static repository source files referenced by a test or setup entrypoint's compiled
+   * assets. Scoped by build environment / project when available so projects compiling the same
+   * setup or test file with different dependencies keep isolated static coverage. Eager initial
+   * chunks and lazy async chunks are stored separately so runtime V8 coverage can include eager
+   * module-init files without attributing unexecuted dynamic `import()` chunks.
+   *
+   * @param {string} testFilePath
+   * @param {string[]} assetDistPaths
+   * @param {string} [scope]
+   * @param {string[]} [asyncDistPaths]
+   */
+  function registerEntryAssets (testFilePath, assetDistPaths, scope, asyncDistPaths) {
+    if (!testFilePath || !Array.isArray(assetDistPaths)) return
+    const key = normalizeFilePath(testFilePath)
+    const realKey = normalizeFilePath(realpath(testFilePath))
+    const scopeKey = typeof scope === 'string' && scope ? scope : ''
+    const primaryKey = scopeKey ? `${scopeKey}\0${key}` : key
+    const secondaryKey = scopeKey ? `${scopeKey}\0${realKey}` : realKey
+
+    const registerInto = (targetMap, paths) => {
+      let sources = targetMap.get(primaryKey)
+      if (!sources) {
+        sources = new Set()
+        targetMap.set(primaryKey, sources)
+      }
+      if (secondaryKey !== primaryKey && !targetMap.has(secondaryKey)) {
+        targetMap.set(secondaryKey, sources)
+      }
+      collectAssetSources(paths, sources)
+    }
+
+    registerInto(scopeKey ? staticSourcesByScopedEntry : staticSourcesByTestFile, assetDistPaths)
+    if (Array.isArray(asyncDistPaths) && asyncDistPaths.length > 0) {
+      registerInto(scopeKey ? asyncSourcesByScopedEntry : asyncSourcesByTestFile, asyncDistPaths)
+    }
+  }
+
+  /**
    * Returns static repository source files recorded for a test or setup entrypoint.
    * When `scope` (or an ordered fallback list of scopes) is provided, looks up only those
    * scopes before falling back to unscoped registrations (never another project's scope).
+   * Pass `{ includeAsync: false }` when runtime V8 coverage is available so unexecuted lazy
+   * async chunks are omitted while eager module-initialization sources are preserved.
    *
    * @param {string} testFilePath
    * @param {string | string[]} [scope]
+   * @param {{ includeAsync?: boolean }} [options]
    * @returns {string[]}
    */
-  function getStaticEntryFiles (testFilePath, scope) {
+  function getStaticEntryFiles (testFilePath, scope, options = {}) {
     if (!testFilePath) return []
+    const { includeAsync = true } = options
     const key = normalizeFilePath(testFilePath)
     const realKey = normalizeFilePath(realpath(testFilePath))
     const scopes = Array.isArray(scope)
       ? scope.filter(s => typeof s === 'string' && s)
       : (typeof scope === 'string' && scope ? [scope] : [])
 
-    for (const scopeKey of scopes) {
-      const scoped = staticSourcesByScopedEntry.get(`${scopeKey}\0${key}`) ||
-        staticSourcesByScopedEntry.get(`${scopeKey}\0${realKey}`)
-      if (scoped) {
-        return [...scoped]
-      }
+    const initialFiles = lookupEntrySources(
+      staticSourcesByScopedEntry,
+      staticSourcesByTestFile,
+      key,
+      realKey,
+      scopes
+    )
+    if (!includeAsync) {
+      return initialFiles
     }
-
-    const unscoped = staticSourcesByTestFile.get(key) || staticSourcesByTestFile.get(realKey)
-    if (unscoped) {
-      return [...unscoped]
+    const asyncFiles = lookupEntrySources(
+      asyncSourcesByScopedEntry,
+      asyncSourcesByTestFile,
+      key,
+      realKey,
+      scopes
+    )
+    if (asyncFiles.length === 0) {
+      return initialFiles
     }
-
-    if (scopes.length === 0 && staticSourcesByScopedEntry.size > 0) {
-      const suffix = `\0${key}`
-      const realSuffix = `\0${realKey}`
-      const merged = new Set()
-      for (const [entryKey, sources] of staticSourcesByScopedEntry) {
-        if (entryKey.endsWith(suffix) || entryKey.endsWith(realSuffix)) {
-          for (const file of sources) {
-            merged.add(file)
-          }
-        }
-      }
-      return [...merged]
-    }
-
-    return []
+    return [...new Set([...initialFiles, ...asyncFiles])]
   }
 
   /**

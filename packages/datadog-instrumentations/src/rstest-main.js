@@ -599,47 +599,59 @@ function isJsAssetFilename (file) {
     (file.endsWith('.js') || file.endsWith('.mjs') || file.endsWith('.cjs'))
 }
 
-/**
- * Collects all JS/MJS/CJS asset filenames reachable from a compiled Rspack entrypoint,
- * including transitively imported async chunks (while avoiding the shared runtime chunk's
- * cross-entrypoint async chunks).
- *
- * @param {object} entrypoint
- * @returns {string[]}
- */
-function collectEntrypointJsFiles (entrypoint) {
-  const files = new Set()
-  const visited = new Set()
-  const queue = [entrypoint]
-
-  while (queue.length > 0) {
-    const group = queue.shift()
-    if (!group || visited.has(group)) continue
-    visited.add(group)
-
-    if (typeof group.getFiles === 'function') {
-      for (const file of group.getFiles()) {
-        if (isJsAssetFilename(file)) files.add(file)
-      }
-    } else if (group.chunks) {
-      for (const chunk of group.chunks) {
-        if (!chunk?.files) continue
-        for (const file of chunk.files) {
-          if (isJsAssetFilename(file)) files.add(file)
-        }
+function addGroupJsFiles (group, target) {
+  if (typeof group.getFiles === 'function') {
+    for (const file of group.getFiles()) {
+      if (isJsAssetFilename(file)) target.add(file)
+    }
+  } else if (group.chunks) {
+    for (const chunk of group.chunks) {
+      if (!chunk?.files) continue
+      for (const file of chunk.files) {
+        if (isJsAssetFilename(file)) target.add(file)
       }
     }
+  }
+}
 
-    const children = typeof group.getChildren === 'function'
+/**
+ * Collects JS/MJS/CJS asset filenames reachable from a compiled Rspack entrypoint,
+ * separating initial (eagerly evaluated) entrypoint files from transitively imported
+ * async chunks (while avoiding the shared runtime chunk's cross-entrypoint async chunks).
+ *
+ * @param {object} entrypoint
+ * @returns {{ initialFiles: string[], asyncFiles: string[] }}
+ */
+function collectEntrypointJsFiles (entrypoint) {
+  const initialFiles = new Set()
+  const asyncFiles = new Set()
+
+  if (entrypoint) {
+    addGroupJsFiles(entrypoint, initialFiles)
+  }
+
+  const visited = new Set([entrypoint])
+  const queue = []
+  const enqueueChildren = (group) => {
+    const children = typeof group?.getChildren === 'function'
       ? group.getChildren()
-      : group.childrenIterable
+      : group?.childrenIterable
     if (children) {
       for (const child of children) {
         if (child && !visited.has(child)) {
+          visited.add(child)
           queue.push(child)
         }
       }
     }
+  }
+  enqueueChildren(entrypoint)
+
+  while (queue.length > 0) {
+    const group = queue.shift()
+    if (!group) continue
+    addGroupJsFiles(group, asyncFiles)
+    enqueueChildren(group)
   }
 
   const epChunk = typeof entrypoint?.getEntrypointChunk === 'function'
@@ -652,12 +664,19 @@ function collectEntrypointJsFiles (entrypoint) {
     for (const asyncChunk of epChunk.getAllAsyncChunks()) {
       if (!asyncChunk?.files) continue
       for (const file of asyncChunk.files) {
-        if (isJsAssetFilename(file)) files.add(file)
+        if (isJsAssetFilename(file)) asyncFiles.add(file)
       }
     }
   }
 
-  return [...files]
+  for (const file of initialFiles) {
+    asyncFiles.delete(file)
+  }
+
+  return {
+    initialFiles: [...initialFiles],
+    asyncFiles: [...asyncFiles],
+  }
 }
 
 /**
@@ -818,9 +837,16 @@ function createTestOptimizationPlugin ({
 
                 const envEntryKey = `${envName}\0${entryKey}`
                 const isFirstSeen = !runState.seenEntryKeys.has(envEntryKey)
+                const projectStatsKey = matchedProject || projectName || envName
+                let projectStats = runState.tiaProjectStats.get(projectStatsKey)
+                if (!projectStats) {
+                  projectStats = { project: matchedProject || null, candidates: 0, skipped: 0 }
+                  runState.tiaProjectStats.set(projectStatsKey, projectStats)
+                }
                 if (isFirstSeen) {
                   runState.seenEntryKeys.add(envEntryKey)
                   runState.totalShardCandidateFiles++
+                  projectStats.candidates++
                 }
 
                 const suitePath = getTestSuitePath(absPath, runState.repositoryRoot)
@@ -841,6 +867,7 @@ function createTestOptimizationPlugin ({
                       delete entry[entryKey]
                       if (isFirstSeen) {
                         runState.skippedSuitesList.push(suitePath)
+                        projectStats.skipped++
                       }
                       continue
                     }
@@ -895,9 +922,37 @@ function createTestOptimizationPlugin ({
             itrCorrelationId: runState.itrCorrelationId,
             frameworkVersion: runState.frameworkVersion,
             testCommand: runState.testCommand,
+            testSessionSpan: runState.testSessionSpan,
+            testModuleSpan: runState.testModuleSpan,
+            checkoutContext: runState.checkoutContext,
           })
 
+          const liveProjects = Array.isArray(context.projects) && context.projects.length > 0
+            ? context.projects
+            : projects
+          const hasBrowserProjects = liveProjects.some(p => p?.normalizedConfig?.browser?.enabled)
+          let hasUnmatchedAllSkippedProject = false
+
+          for (const stats of runState.tiaProjectStats.values()) {
+            if (stats.candidates > 0 && stats.skipped >= stats.candidates) {
+              const targetProject = stats.project
+              if (targetProject) {
+                if (!targetProject.normalizedConfig?.browser?.enabled) {
+                  if (targetProject.normalizedConfig) {
+                    targetProject.normalizedConfig.passWithNoTests = true
+                  }
+                  if (targetProject.runtimeConfig) {
+                    targetProject.runtimeConfig.passWithNoTests = true
+                  }
+                }
+              } else {
+                hasUnmatchedAllSkippedProject = true
+              }
+            }
+          }
+
           if (
+            !hasBrowserProjects &&
             runState.totalShardCandidateFiles > 0 &&
             runState.skippedSuitesList.length >= runState.totalShardCandidateFiles
           ) {
@@ -905,12 +960,15 @@ function createTestOptimizationPlugin ({
             if (context.normalizedConfig) {
               context.normalizedConfig.passWithNoTests = true
             }
-            for (const project of projects) {
-              if (project?.normalizedConfig) {
-                project.normalizedConfig.passWithNoTests = true
-              }
-              if (project?.runtimeConfig) {
-                project.runtimeConfig.passWithNoTests = true
+            if (hasUnmatchedAllSkippedProject) {
+              for (const project of liveProjects) {
+                if (project?.normalizedConfig?.browser?.enabled) continue
+                if (project?.normalizedConfig) {
+                  project.normalizedConfig.passWithNoTests = true
+                }
+                if (project?.runtimeConfig) {
+                  project.runtimeConfig.passWithNoTests = true
+                }
               }
             }
             // eslint-disable-next-line no-console
@@ -949,8 +1007,8 @@ function createTestOptimizationPlugin ({
               coverageResolver.registerAsset(distPath, code, rawMap)
             }
 
-            // Map each compiled test entrypoint to its emitted JS assets (for fallback when
-            // @rstest/coverage-v8 owns the V8 inspector session).
+            // Map each compiled test entrypoint to its emitted JS assets (keeping eager initial
+            // chunks separate from async chunks so runtime V8 coverage excludes unexecuted lazy imports).
             const entryOptions = compilation?.options?.entry
             const entrypoints = compilation?.entrypoints
             if (entryOptions && entrypoints && typeof entrypoints.entries === 'function') {
@@ -963,8 +1021,10 @@ function createTestOptimizationPlugin ({
                     : []
                 const testFilePath = imports[0]
                 if (typeof testFilePath !== 'string') continue
-                const distPaths = collectEntrypointJsFiles(entrypoint).map(f => path.join(outputPath, f))
-                coverageResolver.registerEntryAssets(testFilePath, distPaths, envScope)
+                const { initialFiles, asyncFiles } = collectEntrypointJsFiles(entrypoint)
+                const initialDistPaths = initialFiles.map(f => path.join(outputPath, f))
+                const asyncDistPaths = asyncFiles.map(f => path.join(outputPath, f))
+                coverageResolver.registerEntryAssets(testFilePath, initialDistPaths, envScope, asyncDistPaths)
               }
             }
           } catch (err) {
@@ -1274,7 +1334,7 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
   const runnerRetryErrors = Array.isArray(result.retryErrors) ? result.retryErrors : []
   const runnerErrors = Array.isArray(result.errors) ? result.errors : []
   const sourceErrors = runnerFailed
-    ? runnerErrors.filter(e => e && typeof e.retryCount === 'number')
+    ? [...runnerRetryErrors, ...runnerErrors.filter(e => e && typeof e.retryCount === 'number')]
     : runnerRetryErrors
 
   if (sourceErrors.length === 0) {
@@ -1317,7 +1377,7 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
     if (!err) continue
     if (typeof err.retryCount === 'number' && Number.isInteger(err.retryCount)) {
       indexedErrors.push(err)
-    } else if (!runnerFailed) {
+    } else {
       unindexedErrors.push(err)
     }
   }
@@ -1377,6 +1437,32 @@ function reconcileRunnerRetryAttempts (recordedAttempts, result, mode, runnerFai
         } else if (existing.status !== 'fail') {
           existing.status = 'fail'
           existing.error = err
+          mutated = true
+        }
+      }
+
+      if (!isShortCircuitStopped && unindexedErrors.length > 0) {
+        const totalCurrentCount = groups.reduce((acc, g) => acc + g.attempts.length, 0)
+        const expectedMinCount = groups.length +
+          (typeof result.retryCount === 'number' && result.retryCount > 0 ? result.retryCount : 0)
+        const remainingGap = Math.max(0, expectedMinCount - totalCurrentCount)
+        const toAdd = Math.min(remainingGap, unindexedErrors.length)
+        let nextIdx = 0
+        for (let i = 0; i < toAdd; i++) {
+          while (targetGroup.byRetry.has(nextIdx)) nextIdx++
+          const synthesized = {
+            startTime: targetGroup.attempts[0]?.startTime ?? firstRecordedStart,
+            finishTime: targetGroup.attempts[0]?.startTime ?? firstRecordedStart,
+            status: 'fail',
+            error: unindexedErrors[i],
+            retryIndex: nextIdx,
+            runnerRetryCount: nextIdx,
+            retryReason: getRetryReasonForAttempt(mode, nextIdx),
+          }
+          targetGroup.attempts.push(synthesized)
+          targetGroup.byRetry.set(nextIdx, synthesized)
+          if (nextIdx > targetGroup.maxRetry) targetGroup.maxRetry = nextIdx
+          nextIdx++
           mutated = true
         }
       }
@@ -1717,25 +1803,26 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
       ]
     }
 
-    const finalStatus = computeFinalStatus(reconciledAttempts, {
-      mode,
-      runnerFailed,
-      isQuarantined,
-      isDisabled: workerDisabled,
-      isAttemptToFix,
-      mustFail,
-    })
+    const isSkippedAttemptToFix = isAttemptToFix && normalizedResultStatus === 'skip' && !runnerFailed &&
+      reconciledAttempts.every(a => a.status === 'skip')
+    const finalStatus = isSkippedAttemptToFix
+      ? 'skip'
+      : computeFinalStatus(reconciledAttempts, {
+        mode,
+        runnerFailed,
+        isQuarantined,
+        isDisabled: workerDisabled,
+        isAttemptToFix,
+        mustFail,
+      })
     const allFailed = reconciledAttempts.every(a => a.status === 'fail')
     const hasRetries = reconciledAttempts.length > 1
     let atfPassed
-    if (isAttemptToFix) {
+    if (isAttemptToFix && finalStatus !== 'skip') {
       const rawAtfPassed = runnerReconciledFailure
         ? reconciledAttempts.every(a => a.status === 'pass')
         : (taskMeta.__ddTestOptAtfPassed ?? reconciledAttempts.every(a => a.status === 'pass'))
       atfPassed = Boolean(rawAtfPassed)
-    }
-
-    if (isAttemptToFix) {
       recordAttemptToFixExecution(suitePath, testName, atfPassed)
       logAttemptToFixTestExecution({
         testName,
@@ -1825,6 +1912,7 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
   // Emit failed prior attempts when Rstest reports native retry errors without worker records.
   const retryCount = typeof result.retryCount === 'number' && result.retryCount > 0 ? result.retryCount : 0
   const priorErrors = []
+  let terminalError = result.errors?.[0]
   if (retryCount > 0 && mappedStatus === 'pass' && Array.isArray(result.retryErrors) && result.retryErrors.length > 0) {
     const seen = new Set()
     for (const err of result.retryErrors) {
@@ -1834,17 +1922,43 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
         priorErrors.push(err)
       }
     }
-  } else if (retryCount > 0 && mappedStatus === 'fail' && Array.isArray(result.errors) && result.errors.length > 1) {
+  } else if (retryCount > 0 && mappedStatus === 'fail') {
+    const runnerRetryErrors = Array.isArray(result.retryErrors) ? result.retryErrors : []
+    const runnerErrors = Array.isArray(result.errors) ? result.errors : []
     const byIdx = new Map()
-    for (const err of result.errors) {
-      if (typeof err?.retryCount === 'number' && !byIdx.has(err.retryCount)) {
-        byIdx.set(err.retryCount, err)
+    const unindexedRetryErrors = []
+    for (const err of runnerRetryErrors) {
+      if (!err) continue
+      if (typeof err.retryCount === 'number' && Number.isInteger(err.retryCount)) {
+        if (!byIdx.has(err.retryCount)) byIdx.set(err.retryCount, err)
+      } else {
+        unindexedRetryErrors.push(err)
       }
     }
-    if (byIdx.size > 1) {
+    let maxResultErrorIdx = -1
+    for (const err of runnerErrors) {
+      if (!err) continue
+      if (typeof err.retryCount === 'number' && Number.isInteger(err.retryCount)) {
+        if (!byIdx.has(err.retryCount)) byIdx.set(err.retryCount, err)
+        if (err.retryCount > maxResultErrorIdx) {
+          maxResultErrorIdx = err.retryCount
+          terminalError = err
+        }
+      }
+    }
+    if (byIdx.size > 0) {
       const sorted = [...byIdx].sort((a, b) => a[0] - b[0])
-      for (let i = 0; i < sorted.length - 1; i++) {
-        priorErrors.push(sorted[i][1])
+      const terminalIdx = maxResultErrorIdx >= 0 ? maxResultErrorIdx : retryCount
+      for (const [idx, err] of sorted) {
+        if (idx < terminalIdx) {
+          priorErrors.push(err)
+        }
+      }
+    }
+    if (priorErrors.length < retryCount && unindexedRetryErrors.length > 0) {
+      const remaining = Math.min(retryCount - priorErrors.length, unindexedRetryErrors.length)
+      for (let i = 0; i < remaining; i++) {
+        priorErrors.push(unindexedRetryErrors[i])
       }
     }
   }
@@ -1926,7 +2040,7 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
       const isQuarantinedFailure = isQuarantined && !isAttemptToFix && !mustFail && finalStatus === 'skip'
       testErrorCh.publish({
         span,
-        error: normalizeRstestError(result.errors?.[0]),
+        error: normalizeRstestError(terminalError),
         hasFailedAllRetries: priorErrors.length > 0 ? true : undefined,
         attemptToFixPassed: fallbackAtfPassed,
         failureSuppressionReason: isQuarantinedFailure ? 'quarantine' : undefined,
@@ -2231,10 +2345,34 @@ function reconcileQuarantineExitCode (context, runState, payload) {
     }
   }
 
-  if (getContextExitCode(context) === 1) {
+  const exitCode = getContextExitCode(context)
+  if (exitCode !== 0 && exitCode !== 1) {
+    return
+  }
+
+  if (exitCode === 1) {
     context.exitCode?.reset?.()
     if (!context.embedded && runState.initialProcessExitCode !== 1 && process.exitCode === 1) {
       process.exitCode = 0
+    }
+  }
+
+  if (payload && typeof payload === 'object') {
+    if (payload.status === 'failed') {
+      payload.status = 'passed'
+    } else if (payload.status === 'fail') {
+      payload.status = 'pass'
+    } else if (
+      payload.status === undefined &&
+      payload.summary?.files &&
+      typeof payload.summary.files.failed === 'number' &&
+      payload.summary.files.failed > 0
+    ) {
+      const suppressedFiles = payload.summary.files.failed
+      payload.summary.files.failed = 0
+      if (typeof payload.summary.files.passed === 'number') {
+        payload.summary.files.passed += suppressedFiles
+      }
     }
   }
 }
@@ -2314,6 +2452,9 @@ function createDatadogRstestReporter (context, runState, options = {}) {
       const suiteStartCtx = {
         codeOwnersEntries: runState.codeOwnersEntries,
         repositoryRoot: runState.repositoryRoot,
+        checkoutContext: runState.checkoutContext,
+        testSessionSpan: runState.testSessionSpan,
+        testModuleSpan: runState.testModuleSpan,
         requestErrorTags: runState.requestErrorTags,
         testSuiteAbsolutePath,
         frameworkVersion: runState.frameworkVersion,
@@ -2382,17 +2523,23 @@ function createDatadogRstestReporter (context, runState, options = {}) {
         let coverageFiles
         if (runState.isCodeCoverageEnabled && !browserCtx.isBrowserMode) {
           const rawV8 = fileResult.meta?.__ddTestOptV8Coverage
+          const hasRuntimeV8 = Array.isArray(rawV8) && rawV8.length > 0
+          const staticOptions = { includeAsync: !hasRuntimeV8 }
           const activeProject = resolveProjectForReportedName(fileResult.project, context, projectsByName)
           const coverageScopes = getCoverageScopesForProject(activeProject, fileResult.project)
           const mergedFiles = new Set(
-            runState.coverageResolver.getStaticEntryFiles(testSuiteAbsolutePath, coverageScopes)
+            runState.coverageResolver.getStaticEntryFiles(testSuiteAbsolutePath, coverageScopes, staticOptions)
           )
           for (const setupPath of getProjectSetupEntryPaths(activeProject, context, runState)) {
-            for (const file of runState.coverageResolver.getStaticEntryFiles(setupPath, coverageScopes)) {
+            for (const file of runState.coverageResolver.getStaticEntryFiles(
+              setupPath,
+              coverageScopes,
+              staticOptions
+            )) {
               mergedFiles.add(file)
             }
           }
-          if (Array.isArray(rawV8)) {
+          if (hasRuntimeV8) {
             for (const file of runState.coverageResolver.resolveCoverageEntries(rawV8)) {
               mergedFiles.add(file)
             }
@@ -2406,6 +2553,7 @@ function createDatadogRstestReporter (context, runState, options = {}) {
           coverageFiles,
           coverageLibrary: 'v8',
           testSuiteAbsolutePath,
+          repositoryRoot: runState.repositoryRoot,
           finishTime: suiteFinishTime,
           deferFlush: !runState.isWatchMode,
         })
@@ -2427,6 +2575,8 @@ function createDatadogRstestReporter (context, runState, options = {}) {
           await publishAsync(coverageReportCh, {
             rootDir: getCoverageReportRootDir(context),
             generatedFiles,
+            isCoverageReportUploadEnabled: runState.isCoverageReportUploadEnabled,
+            testEnvironmentMetadata: runState.checkoutContext?.testEnvironmentMetadata,
           })
         }
         runState.reportedFiles.clear()
@@ -2586,25 +2736,46 @@ function instrumentRunTests (exports) {
     const isBrowserOnlyRun = projects.length > 0 && projects.every(p => p?.normalizedConfig?.browser?.enabled)
     const disableTestImpactAnalysis = isWatchMode || isBrowserOnlyRun
 
-    sessionStartCh.publish({
+    const sessionStartCtx = {
       command: testCommand,
       frameworkVersion,
-    })
+      checkoutDir: context.rootPath,
+      deferLibraryConfig: true,
+    }
+    sessionStartCh.publish(sessionStartCtx)
+
+    const runSessionSpan = sessionStartCtx.testSessionSpan
+    const runModuleSpan = sessionStartCtx.testModuleSpan
+    const runCheckoutContext = sessionStartCtx.checkoutContext
 
     const [libConfigRes, sessionConfigRes] = await Promise.all([
       publishAsync(libraryConfigCh, {
         frameworkVersion,
         disableTestImpactAnalysis,
+        isBrowserOnlyRun,
+        testSessionSpan: runSessionSpan,
+        testModuleSpan: runModuleSpan,
+        checkoutContext: runCheckoutContext,
       }),
-      publishAsync(sessionConfigCh),
+      publishAsync(sessionConfigCh, {
+        testSessionSpan: runSessionSpan,
+        testModuleSpan: runModuleSpan,
+        checkoutContext: runCheckoutContext,
+      }),
     ])
 
+    const testSessionSpan = sessionConfigRes?.testSessionSpan || runSessionSpan
+    const testModuleSpan = sessionConfigRes?.testModuleSpan || runModuleSpan
+    const checkoutContext = sessionConfigRes?.checkoutContext || runCheckoutContext
     const libraryConfig = libConfigRes?.libraryConfig || {}
-    const repositoryRoot = libConfigRes?.repositoryRoot ||
+    const repositoryRoot = checkoutContext?.repositoryRoot ||
+      libConfigRes?.repositoryRoot ||
       sessionConfigRes?.repositoryRoot ||
       context.rootPath ||
       process.cwd()
-    const codeOwnersEntries = libConfigRes?.codeOwnersEntries || sessionConfigRes?.codeOwnersEntries
+    const codeOwnersEntries = checkoutContext
+      ? checkoutContext.codeOwnersEntries
+      : (libConfigRes?.codeOwnersEntries || sessionConfigRes?.codeOwnersEntries)
     const requestErrorTags = { ...libConfigRes?.requestErrorTags }
 
     const isCodeCoverageEnabled = Boolean(
@@ -2617,15 +2788,22 @@ function instrumentRunTests (exports) {
     const isTestManagementTestsEnabled = Boolean(libraryConfig.isTestManagementEnabled) && !isBrowserOnlyRun
     const isFlakyTestRetriesEnabled = Boolean(libraryConfig.isFlakyTestRetriesEnabled) && !isBrowserOnlyRun
 
+    const runChannelContext = {
+      checkoutContext,
+      testSessionSpan,
+      testModuleSpan,
+    }
     const [skippableRes, knownRes, modifiedRes, tmRes] = await Promise.all([
-      isSuitesSkippingEnabled ? publishAsync(skippableSuitesCh) : Promise.resolve(),
+      isSuitesSkippingEnabled
+        ? publishAsync(skippableSuitesCh, { ...runChannelContext, libraryConfig })
+        : Promise.resolve(),
       ((libraryConfig.isEarlyFlakeDetectionEnabled && !isBrowserOnlyRun) ||
         libraryConfig.isKnownTestsEnabled ||
         isImpactedTestsEnabled)
-        ? publishAsync(knownTestsCh)
+        ? publishAsync(knownTestsCh, runChannelContext)
         : Promise.resolve(),
-      isImpactedTestsEnabled ? publishAsync(modifiedFilesCh) : Promise.resolve(),
-      isTestManagementTestsEnabled ? publishAsync(testManagementTestsCh) : Promise.resolve(),
+      isImpactedTestsEnabled ? publishAsync(modifiedFilesCh, runChannelContext) : Promise.resolve(),
+      isTestManagementTestsEnabled ? publishAsync(testManagementTestsCh, runChannelContext) : Promise.resolve(),
     ])
 
     const hasKnownTestsData = Boolean(knownRes?.knownTests) && !knownRes?.err
@@ -2649,6 +2827,9 @@ function instrumentRunTests (exports) {
       testCommand,
       repositoryRoot,
       codeOwnersEntries,
+      checkoutContext,
+      testSessionSpan,
+      testModuleSpan,
       testSessionId: sessionConfigRes?.testSessionId,
       testModuleId: sessionConfigRes?.testModuleId,
       requestErrorTags,
@@ -2678,6 +2859,7 @@ function instrumentRunTests (exports) {
       reportedFiles: new Set(),
       reportedSuitePaths: new Set(),
       seenEntryKeys: new Set(),
+      tiaProjectStats: new Map(),
       selectedShardSuites: new Set(),
       selectedEntriesByProject: new Map(),
       skippedSuitesList: [],
@@ -2989,6 +3171,8 @@ function instrumentRunTests (exports) {
           await publishAsync(coverageReportCh, {
             rootDir: getCoverageReportRootDir(context),
             generatedFiles,
+            isCoverageReportUploadEnabled: runState.isCoverageReportUploadEnabled,
+            testEnvironmentMetadata: runState.checkoutContext?.testEnvironmentMetadata,
           })
         }
 
@@ -3003,6 +3187,8 @@ function instrumentRunTests (exports) {
         }
 
         await publishAsync(sessionFinishCh, {
+          testSessionSpan: runState.testSessionSpan,
+          testModuleSpan: runState.testModuleSpan,
           status: sessionStatus,
           error: runError ? normalizeRstestError(runError) : undefined,
           testCodeCoverageLinesTotal: runState.coverageLinesPct,
@@ -3027,7 +3213,8 @@ function instrumentRunTests (exports) {
     let keepAliveForWatch = false
     let closeWatchWrapperDepth = 0
 
-    // Register main-process Datadog reporter.
+    // Register main-process Datadog reporter ahead of built-in reporters (such as Rstest's
+    // programmatic result reporter) so quarantine reconciliation runs before results are captured.
     const reporter = createDatadogRstestReporter(context, runState, {
       tempConfig,
       workerConfigPayload,
@@ -3048,7 +3235,7 @@ function instrumentRunTests (exports) {
     if (!Array.isArray(context.reporters)) {
       context.reporters = []
     }
-    context.reporters.push(reporter)
+    context.reporters.unshift(reporter)
 
     let runError
     enterWorkerEnvIsolation()
