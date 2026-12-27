@@ -2750,5 +2750,90 @@ describe('CI Visibility Exporter', () => {
       assert.strictEqual(repoBRetriedAfterUpload, true)
       assert.strictEqual(scopeB.isDone(), true)
     })
+
+    it('settles Git readiness for a second clone coalesced onto the same settings fetch', async () => {
+      const getConfig = require('../../../src/config')
+      const originalFsCache = getConfig().DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE
+      getConfig().DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE = true
+      try {
+        const uploads = []
+        sendGitMetadataRequest = (_url, _evp, repositoryUrl, cb, sha, gitRoot, onHistoryReady) => {
+          uploads.push({ repositoryUrl, sha, gitRoot, cb, onHistoryReady })
+        }
+        const exporter = new CiVisibilityExporter({
+          url,
+          env: 'test',
+          testOptimization: {
+            DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+            DD_CIVISIBILITY_ITR_ENABLED: true,
+          },
+        })
+        exporter._resolveCanUseCiVisProtocol(true)
+
+        const sharedRepo = `https://github.com/example/shared-repo-${Date.now()}.git`
+        const sharedSha = 'c'.repeat(40)
+        const cloneAConfig = {
+          repositoryUrl: sharedRepo,
+          sha: sharedSha,
+          branch: 'main',
+          gitRoot: '/tmp/shared-clone-a',
+        }
+        const cloneBConfig = {
+          repositoryUrl: sharedRepo,
+          sha: sharedSha,
+          branch: 'main',
+          gitRoot: '/tmp/shared-clone-b',
+          isAlternateCheckout: true,
+        }
+
+        const settingsScope = nock(url)
+          .post('/api/v2/libraries/tests/services/setting')
+          .delay(25)
+          .reply(200, { data: { attributes: { require_git: false, tests_skipping: true } } })
+        const skippableScope = nock(url)
+          .post('/api/v2/ci/tests/skippable')
+          .reply(200, {
+            meta: { correlation_id: 'corr-shared' },
+            data: [{ type: 'suite', attributes: { suite: 'shared-suite.test.js' } }],
+          })
+
+        const cfgAPromise = new Promise((resolve, reject) => {
+          exporter.getLibraryConfiguration(cloneAConfig, (err, cfg) => err ? reject(err) : resolve(cfg))
+        })
+        const cfgBPromise = new Promise((resolve, reject) => {
+          exporter.getLibraryConfiguration(cloneBConfig, (err, cfg) => err ? reject(err) : resolve(cfg))
+        })
+
+        const [cfgA, cfgB] = await Promise.all([cfgAPromise, cfgBPromise])
+        assert.strictEqual(cfgA.isSuitesSkippingEnabled, true)
+        assert.strictEqual(cfgB.isSuitesSkippingEnabled, true)
+        assert.strictEqual(settingsScope.isDone(), true)
+        // Both clones must have had Git upload started so neither hangs getSkippableSuites.
+        assert.strictEqual(uploads.length, 2)
+        assert.deepStrictEqual(
+          uploads.map(u => u.gitRoot).sort(),
+          ['/tmp/shared-clone-a', '/tmp/shared-clone-b']
+        )
+
+        const skipAPromise = new Promise((resolve, reject) => {
+          exporter.getSkippableSuites(cloneAConfig, (err, suites) => err ? reject(err) : resolve(suites))
+        })
+        const skipBPromise = new Promise((resolve, reject) => {
+          exporter.getSkippableSuites(cloneBConfig, (err, suites) => err ? reject(err) : resolve(suites))
+        })
+
+        for (const upload of uploads) {
+          upload.onHistoryReady()
+          upload.cb(null)
+        }
+
+        const [suitesA, suitesB] = await Promise.all([skipAPromise, skipBPromise])
+        assert.deepStrictEqual(suitesA, ['shared-suite.test.js'])
+        assert.deepStrictEqual(suitesB, ['shared-suite.test.js'])
+        assert.strictEqual(skippableScope.isDone(), true)
+      } finally {
+        getConfig().DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE = originalFsCache
+      }
+    })
   })
 })

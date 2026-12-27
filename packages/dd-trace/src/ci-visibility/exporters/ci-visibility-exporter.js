@@ -598,14 +598,22 @@ class CiVisibilityExporter extends BufferingExporter {
           return callback(err, {})
         }
         if (liveFetchOwner === this) {
-          // Live fetch (including coalesced calls on this exporter): the git upload was already
-          // started and resolves the checkout's git upload promise itself. Do not call `_resolveGit()`.
+          // Live fetch (including coalesced calls on this exporter): ensure this checkout's
+          // Git upload state is started/settled if it coalesced onto another clone's settings fetch.
           if (!configuration.isAlternateCheckout) {
             writeSettingsToCache(libraryConfig)
           }
           const filteredConfig = this.filterConfiguration(libraryConfig)
           this.#setLibraryConfigForCheckout(configuration, filteredConfig)
           this._recordDynamicAtrTelemetry(filteredConfig)
+          const gitUploadState = this.#getGitUploadState(
+            repositoryUrl,
+            configuration.sha,
+            configuration.gitRoot
+          )
+          if (gitUploadState.timeoutId === undefined && !gitUploadState.settled) {
+            this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
+          }
           return callback(null, filteredConfig)
         }
         // Filesystem cache hit (or coalesced onto another exporter's live fetch):
@@ -1211,13 +1219,13 @@ class CiVisibilityExporter extends BufferingExporter {
   }
 
   // By the time addMetadataTags is called, the agent info request might not have finished
-  addMetadataTags (tags) {
+  addMetadataTags (tags, sessionId) {
     if (this._writer?.addMetadataTags) {
-      this._writer.addMetadataTags(tags)
+      this._writer.addMetadataTags(tags, sessionId)
     } else {
       this._canUseCiVisProtocolPromise.then(() => {
         if (this._writer?.addMetadataTags) {
-          this._writer.addMetadataTags(tags)
+          this._writer.addMetadataTags(tags, sessionId)
         }
       })
     }

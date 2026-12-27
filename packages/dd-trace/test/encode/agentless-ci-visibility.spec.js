@@ -740,7 +740,7 @@ describe('agentless-ci-visibility-encode', () => {
       })
     })
 
-    it('flushes buffered events and keeps checkout-varying test_levels tags event-local', () => {
+    it('flushes buffered events on conflicting test_levels and preserves test.command and test_session.name', () => {
       const flushedPayloads = []
       const realFlushingWriter = {
         flush () {
@@ -753,8 +753,8 @@ describe('agentless-ci-visibility-encode', () => {
 
       localEncoder.addMetadataTags({
         test_levels: {
-          'test.command': 'rstest run',
-          'test_session.name': 'session-a',
+          'test.command': 'mocha test.js',
+          'test_session.name': 'package-a',
           'ci.provider.name': 'github',
           'git.repository_url': 'https://github.com/example/repo-a.git',
           'git.commit.sha': 'a'.repeat(40),
@@ -766,8 +766,8 @@ describe('agentless-ci-visibility-encode', () => {
         type: 'test',
         meta: {
           'test.name': 'run-a-buffered',
-          'test.command': 'rstest run',
-          'test_session.name': 'session-a',
+          'test.command': 'mocha test.js',
+          'test_session.name': 'package-a',
           'ci.provider.name': 'github',
           'git.repository_url': 'https://github.com/example/repo-a.git',
           'git.commit.sha': 'a'.repeat(40),
@@ -775,11 +775,11 @@ describe('agentless-ci-visibility-encode', () => {
         },
       }])
 
-      // Overlapping run B switches checkout metadata while run A's event is still buffered.
+      // Run B switches test.command, test_session.name, and checkout while run A's event is buffered.
       localEncoder.addMetadataTags({
         test_levels: {
           'test.command': 'rstest run',
-          'test_session.name': 'session-b',
+          'test_session.name': 'package-b',
           'ci.provider.name': 'github',
           'git.repository_url': 'https://github.com/example/repo-b.git',
           'git.commit.sha': 'b'.repeat(40),
@@ -787,6 +787,8 @@ describe('agentless-ci-visibility-encode', () => {
       })
 
       assert.strictEqual(flushedPayloads.length, 1)
+      assert.strictEqual(flushedPayloads[0].metadata.test_levels['test.command'], 'mocha test.js')
+      assert.strictEqual(flushedPayloads[0].metadata.test_levels['test_session.name'], 'package-a')
       assert.strictEqual(
         flushedPayloads[0].metadata.test_levels['git.repository_url'],
         'https://github.com/example/repo-a.git'
@@ -795,53 +797,181 @@ describe('agentless-ci-visibility-encode', () => {
       assert.strictEqual(flushedPayloads[0].metadata.test_levels['git.tag'], 'v1.0.0')
       assert.strictEqual(flushedPayloads[0].events[0].content.meta['test.name'], 'run-a-buffered')
 
-      // Subsequent interleaved events from both checkouts keep checkout-varying tags event-local.
-      localEncoder.encode([
-        {
-          ...trace[0],
-          type: 'test',
-          meta: {
-            'test.name': 'run-b-interleaved',
-            'test.command': 'rstest run',
-            'test_session.name': 'session-b',
-            'ci.provider.name': 'github',
-            'git.repository_url': 'https://github.com/example/repo-b.git',
-            'git.commit.sha': 'b'.repeat(40),
-          },
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: {
+          'test.name': 'run-b',
+          'test.command': 'rstest run',
+          'test_session.name': 'package-b',
+          'ci.provider.name': 'github',
+          'git.repository_url': 'https://github.com/example/repo-b.git',
+          'git.commit.sha': 'b'.repeat(40),
         },
-        {
-          ...trace[0],
-          type: 'test',
-          meta: {
-            'test.name': 'run-a-interleaved',
-            'test.command': 'rstest run',
-            'test_session.name': 'session-a',
-            'ci.provider.name': 'github',
-            'git.repository_url': 'https://github.com/example/repo-a.git',
-            'git.commit.sha': 'a'.repeat(40),
-            'git.tag': 'v1.0.0',
-          },
-        },
-      ])
+      }])
 
       const secondDecoded = msgpack.decode(localEncoder.makePayload(), { useBigInt64: true })
       assert.deepStrictEqual(secondDecoded.metadata.test_levels, {
         'test.command': 'rstest run',
+        'test_session.name': 'package-b',
         'ci.provider.name': 'github',
-      })
-      assert.deepStrictEqual(secondDecoded.events[0].content.meta, {
-        'test.name': 'run-b-interleaved',
-        'test_session.name': 'session-b',
         'git.repository_url': 'https://github.com/example/repo-b.git',
         'git.commit.sha': 'b'.repeat(40),
       })
-      assert.deepStrictEqual(secondDecoded.events[1].content.meta, {
-        'test.name': 'run-a-interleaved',
-        'test_session.name': 'session-a',
-        'git.repository_url': 'https://github.com/example/repo-a.git',
-        'git.commit.sha': 'a'.repeat(40),
-        'git.tag': 'v1.0.0',
+      assert.strictEqual(secondDecoded.metadata.test_levels['git.tag'], undefined)
+    })
+
+    it('flushes buffered events before clearing or changing test capability metadata', () => {
+      const flushedPayloads = []
+      const realFlushingWriter = {
+        flush () {
+          if (localEncoder.count() > 0) {
+            flushedPayloads.push(msgpack.decode(localEncoder.makePayload(), { useBigInt64: true }))
+          }
+        },
+      }
+      const localEncoder = new AgentlessCiVisibilityEncoder(realFlushingWriter, { tags: {} })
+
+      localEncoder.addMetadataTags({
+        test: {
+          '_dd.library_capabilities.auto_test_retries': '1',
+          '_dd.library_capabilities.early_flake_detection': '1',
+          '_dd.library_capabilities.impacted_tests': '1',
+        },
       })
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: { 'test.name': 'node-test' },
+      }])
+
+      localEncoder.addMetadataTags({
+        test: {
+          '_dd.library_capabilities.auto_test_retries': undefined,
+          '_dd.library_capabilities.early_flake_detection': undefined,
+          '_dd.library_capabilities.impacted_tests': '1',
+        },
+      })
+
+      assert.strictEqual(flushedPayloads.length, 1)
+      assert.deepStrictEqual(flushedPayloads[0].metadata.test, {
+        '_dd.library_capabilities.auto_test_retries': '1',
+        '_dd.library_capabilities.early_flake_detection': '1',
+        '_dd.library_capabilities.impacted_tests': '1',
+      })
+      assert.strictEqual(flushedPayloads[0].events[0].content.meta['test.name'], 'node-test')
+
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: { 'test.name': 'browser-test' },
+      }])
+
+      const browserPayload = msgpack.decode(localEncoder.makePayload(), { useBigInt64: true })
+      assert.deepStrictEqual(browserPayload.metadata.test, {
+        '_dd.library_capabilities.impacted_tests': '1',
+      })
+      assert.strictEqual(browserPayload.events[0].content.meta['test.name'], 'browser-test')
+    })
+
+    it('isolates test_levels and test capability metadata per session across interleaved overlapping runs', () => {
+      const flushedPayloads = []
+      const realFlushingWriter = {
+        flush () {
+          if (localEncoder.count() > 0) {
+            flushedPayloads.push(msgpack.decode(localEncoder.makePayload(), { useBigInt64: true }))
+          }
+        },
+      }
+      const localEncoder = new AgentlessCiVisibilityEncoder(realFlushingWriter, { tags: {} })
+
+      const sessionA = '1001'
+      const sessionB = '2002'
+
+      localEncoder.addMetadataTags({
+        test_levels: {
+          'test.command': 'rstest run --node',
+          'test_session.name': 'session-node',
+          'git.repository_url': 'https://github.com/example/repo-a.git',
+          'git.commit.sha': 'a'.repeat(40),
+          'git.tag': 'v1.0.0',
+        },
+        test: {
+          '_dd.library_capabilities.auto_test_retries': '1',
+          '_dd.library_capabilities.impacted_tests': '1',
+        },
+      }, sessionA)
+
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: {
+          test_session_id: sessionA,
+          'test.name': 'node-1',
+        },
+      }])
+
+      localEncoder.addMetadataTags({
+        test_levels: {
+          'test.command': 'rstest run --browser',
+          'test_session.name': 'session-browser',
+          'git.repository_url': 'https://github.com/example/repo-b.git',
+          'git.commit.sha': 'b'.repeat(40),
+        },
+        test: {
+          '_dd.library_capabilities.auto_test_retries': undefined,
+          '_dd.library_capabilities.impacted_tests': '1',
+        },
+      }, sessionB)
+
+      // Adding metadata for sessionB must not corrupt sessionA's buffered event.
+      assert.strictEqual(flushedPayloads.length, 0)
+
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: {
+          test_session_id: sessionB,
+          'test.name': 'browser-1',
+        },
+      }])
+
+      // Encoding sessionB flushes sessionA first under sessionA's metadata.
+      assert.strictEqual(flushedPayloads.length, 1)
+      assert.strictEqual(flushedPayloads[0].metadata.test_levels['test.command'], 'rstest run --node')
+      assert.strictEqual(flushedPayloads[0].metadata.test_levels['git.tag'], 'v1.0.0')
+      assert.deepStrictEqual(flushedPayloads[0].metadata.test, {
+        '_dd.library_capabilities.auto_test_retries': '1',
+        '_dd.library_capabilities.impacted_tests': '1',
+      })
+      assert.strictEqual(flushedPayloads[0].events[0].content.meta['test.name'], 'node-1')
+
+      // Interleaving back to sessionA flushes sessionB under sessionB's metadata and restores sessionA.
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: {
+          test_session_id: sessionA,
+          'test.name': 'node-2',
+        },
+      }])
+
+      assert.strictEqual(flushedPayloads.length, 2)
+      assert.strictEqual(flushedPayloads[1].metadata.test_levels['test.command'], 'rstest run --browser')
+      assert.strictEqual(flushedPayloads[1].metadata.test_levels['git.tag'], undefined)
+      assert.deepStrictEqual(flushedPayloads[1].metadata.test, {
+        '_dd.library_capabilities.impacted_tests': '1',
+      })
+      assert.strictEqual(flushedPayloads[1].events[0].content.meta['test.name'], 'browser-1')
+
+      const finalPayload = msgpack.decode(localEncoder.makePayload(), { useBigInt64: true })
+      assert.strictEqual(finalPayload.metadata.test_levels['test.command'], 'rstest run --node')
+      assert.strictEqual(finalPayload.metadata.test_levels['git.tag'], 'v1.0.0')
+      assert.deepStrictEqual(finalPayload.metadata.test, {
+        '_dd.library_capabilities.auto_test_retries': '1',
+        '_dd.library_capabilities.impacted_tests': '1',
+      })
+      assert.strictEqual(finalPayload.events[0].content.meta['test.name'], 'node-2')
     })
   })
 

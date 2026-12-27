@@ -3977,7 +3977,7 @@ test('timed-out body unblocked in list afterEach emits one failure span', { time
       ).version
       const isPreV1 = Number.parseInt(installedVersion.split('.')[0], 10) < 1
       const expectedNullTitle = isPreV1 ? 'case undefined' : 'case null'
-      const expectedMissingTitle = isPreV1 ? 'missing undefined' : 'missing $label'
+      const expectedMissingTitle = 'missing undefined'
 
       receiver.setSettings({
         itr_enabled: false,
@@ -4051,7 +4051,7 @@ test.each([{}, { label: 'present' }])('missing $label', ({ label }) => {
   include: ['rstest-fixtures/efd-fixture.test.mjs'],
 }\n`,
         'efd-fixture.test.mjs': `import fs from 'node:fs'
-import { expect, test } from '@rstest/core'
+import { afterEach, describe, expect, test } from '@rstest/core'
 
 const events = []
 const record = (ev) => {
@@ -4081,14 +4081,25 @@ const withTransientFixture = test.extend({
     record('dependent-setup-' + String(resource))
     await use('dep-' + String(resource))
   },
+  teardownTool: async ({}, use) => {
+    record('teardown-tool-setup')
+    await use('tool-ok')
+    record('teardown-tool-cleanup')
+  },
 })
 
 test('known stable test', () => {
   expect(true).toBe(true)
 })
 
-withTransientFixture('new test with transient fixture failure', ({ dependent }) => {
-  expect(dependent).toBe('dep-ready')
+describe('fixture teardown scope', () => {
+  afterEach(({ teardownTool }) => {
+    record('after-each-' + String(teardownTool))
+  })
+
+  withTransientFixture('new test with transient fixture failure', ({ dependent }) => {
+    expect(dependent).toBe('dep-ready')
+  })
 })
 `,
       })
@@ -4099,7 +4110,9 @@ withTransientFixture('new test with transient fixture failure', ({ dependent }) 
       const { testSession, tests } = assertCompleteSession(events, testOutput)
       assert.strictEqual(testSession.meta[TEST_STATUS], 'pass', testOutput)
 
-      const efdRuns = tests.filter(t => t.meta[TEST_NAME] === 'new test with transient fixture failure')
+      const efdRuns = tests.filter(
+        t => t.meta[TEST_NAME] === 'fixture teardown scope new test with transient fixture failure'
+      )
       assert.strictEqual(efdRuns.length, 3, `Expected 3 EFD attempts, got ${efdRuns.length}:\n${testOutput}`)
       assert.strictEqual(efdRuns[0].meta[TEST_STATUS], 'fail', testOutput)
       assert.strictEqual(efdRuns[0].meta[ERROR_MESSAGE], 'transient fixture boom', testOutput)
@@ -4122,6 +4135,16 @@ withTransientFixture('new test with transient fixture failure', ({ dependent }) 
         fixtureEvents.filter(e => e === 'outer-cleanup').length,
         3,
         `Already-started outer fixture must clean up on every attempt: ${JSON.stringify(fixtureEvents)}`
+      )
+      assert.strictEqual(
+        fixtureEvents.filter(e => e === 'after-each-tool-ok').length,
+        3,
+        `Independent afterEach teardown fixture must initialize on every attempt: ${JSON.stringify(fixtureEvents)}`
+      )
+      assert.strictEqual(
+        fixtureEvents.filter(e => e === 'teardown-tool-cleanup').length,
+        3,
+        `Independent afterEach teardown fixture must clean up on every attempt: ${JSON.stringify(fixtureEvents)}`
       )
     })
 

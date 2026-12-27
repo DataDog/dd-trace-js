@@ -331,7 +331,8 @@ module.exports = class CiPlugin extends Plugin {
             ...libraryCapabilitiesTags,
           },
         }
-        this.tracer._exporter.addMetadataTags(metadataTags)
+        const sessionId = targetSessionSpan?.context?.()?.toTraceId?.()
+        this.tracer._exporter.addMetadataTags(metadataTags, sessionId)
         onDone({
           codeOwnersEntries,
           err,
@@ -422,10 +423,6 @@ module.exports = class CiPlugin extends Plugin {
           ...getTestLevelsMetadataTags(testEnvironmentMetadata),
         },
       }
-      // tracer might not be initialized correctly
-      if (this.tracer._exporter.addMetadataTags) {
-        this.tracer._exporter.addMetadataTags(metadataTags)
-      }
 
       const testSessionSpan = this.tracer.startSpan(`${this.constructor.id}.test_session`, {
         childOf,
@@ -437,6 +434,11 @@ module.exports = class CiPlugin extends Plugin {
         },
         integrationName: this.constructor.id,
       })
+      // tracer might not be initialized correctly
+      if (this.tracer._exporter.addMetadataTags) {
+        const sessionId = testSessionSpan?.context?.()?.toTraceId?.()
+        this.tracer._exporter.addMetadataTags(metadataTags, sessionId)
+      }
       for (const { tag, value } of this._pendingRequestErrorTags) {
         testSessionSpan.setTag(tag, value)
       }

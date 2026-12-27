@@ -663,6 +663,8 @@ function beginAttemptIfNeeded (planState, contextArg, task, taskMeta) {
     suppressed: false,
     shortCircuit,
     skipBody: false,
+    skipPendingSetupFixtures: false,
+    failedFixtureNames: null,
     skipHooks: Boolean(shortCircuit),
     hasOnTestFailedHook: false,
   }
@@ -916,6 +918,7 @@ function createWrappedTestFn (originalFn, planState, wrapperOptions = {}) {
     // If a per-test `beforeEach` already failed and suppressed this attempt (e.g. quarantine
     // or EFD continuation), skip the test body without recording a duplicate attempt.
     if (attempt.skipBody) {
+      attempt.skipPendingSetupFixtures = false
       ensurePlanMeta(planState, taskMeta)
       if (isFails) {
         throw new Error('__dd_rstest_fails_pass__')
@@ -1351,7 +1354,7 @@ function formatParameterizedTestName (template, param, index) {
       if (usesLegacyFormatName) {
         title += String(found && current !== null ? current : undefined)
       } else {
-        title += found ? String(current) : full
+        title += String(found ? current : undefined)
       }
     }
     start = placeholders.lastIndex
@@ -1663,7 +1666,107 @@ function wrapParameterizedMethod (origMethod, origFn, api, config, suiteStack, f
   }
 }
 
-function handleFixtureError (planState, ownerAttempt, task, taskMeta, err, isCleanup) {
+function extractFixtureDeps (fn) {
+  if (typeof fn !== 'function') return null
+  const source = fn.toString()
+    .replaceAll(/\/\*[\s\S]*?\*\//g, '')
+    .replaceAll(/\/\/[^\n]*/g, '')
+    .trim()
+  const arrowSingleParam = /^(?:async\s+)?([$A-Z_a-z][$\w]*)\s*=>/.exec(source)
+  if (arrowSingleParam) return null
+  const parenStart = source.indexOf('(')
+  if (parenStart === -1) return null
+  let depth = 0
+  let parenEnd = -1
+  for (let i = parenStart; i < source.length; i++) {
+    const ch = source[i]
+    if (ch === '(') depth++
+    else if (ch === ')') {
+      depth--
+      if (depth === 0) {
+        parenEnd = i
+        break
+      }
+    }
+  }
+  if (parenEnd === -1) return null
+  const params = source.slice(parenStart + 1, parenEnd).trim()
+  if (!params) return []
+  if (!params.startsWith('{')) return null
+  let braceDepth = 0
+  let braceEnd = -1
+  for (let i = 0; i < params.length; i++) {
+    const ch = params[i]
+    if (ch === '{') braceDepth++
+    else if (ch === '}') {
+      braceDepth--
+      if (braceDepth === 0) {
+        braceEnd = i
+        break
+      }
+    }
+  }
+  if (braceEnd === -1) return null
+  const inner = params.slice(1, braceEnd).trim()
+  if (!inner) return []
+  const deps = []
+  let tokenStart = 0
+  let nestedDepth = 0
+  for (let i = 0; i <= inner.length; i++) {
+    const ch = i < inner.length ? inner[i] : ','
+    if (ch === '{' || ch === '[' || ch === '(') {
+      nestedDepth++
+      continue
+    }
+    if (ch === '}' || ch === ']' || ch === ')') {
+      nestedDepth--
+      continue
+    }
+    if (ch === ',' && nestedDepth === 0) {
+      const entry = inner.slice(tokenStart, i).trim()
+      tokenStart = i + 1
+      if (!entry) continue
+      if (entry.startsWith('...')) return null
+      const colonIdx = entry.indexOf(':')
+      const eqIdx = entry.indexOf('=')
+      let keyEnd = entry.length
+      if (colonIdx !== -1 && colonIdx < keyEnd) keyEnd = colonIdx
+      if (eqIdx !== -1 && eqIdx < keyEnd) keyEnd = eqIdx
+      const rawKey = entry.slice(0, keyEnd).trim()
+      const unquoted = (
+        (rawKey.startsWith('\'') && rawKey.endsWith('\'')) ||
+        (rawKey.startsWith('"') && rawKey.endsWith('"'))
+      )
+        ? rawKey.slice(1, -1)
+        : rawKey
+      if (unquoted) deps.push(unquoted)
+    }
+  }
+  return deps
+}
+
+function shouldBypassFixtureSetup (ownerAttempt, fixtureDeps, fixtureName) {
+  if (!ownerAttempt) return false
+  if (ownerAttempt.shortCircuit || ownerAttempt.skipHooks) return true
+  const dependsOnFailedFixture = Boolean(
+    ownerAttempt.failedFixtureNames &&
+    Array.isArray(fixtureDeps) &&
+    fixtureDeps.some(dep => ownerAttempt.failedFixtureNames.has(dep))
+  )
+  const bypassForUnparsedSetup = fixtureDeps === null && Boolean(ownerAttempt.skipPendingSetupFixtures)
+  if (dependsOnFailedFixture || bypassForUnparsedSetup) {
+    if (fixtureName) {
+      if (!ownerAttempt.failedFixtureNames) {
+        ownerAttempt.failedFixtureNames = new Set()
+      }
+      ownerAttempt.failedFixtureNames.add(fixtureName)
+    }
+    return true
+  }
+  return false
+}
+
+function handleFixtureError (planState, ownerAttempt, task, taskMeta, err, isCleanup, fixtureName) {
   if (isSkipError(err) || !planState) {
     throw err
   }
@@ -1700,6 +1803,12 @@ function handleFixtureError (planState, ownerAttempt, task, taskMeta, err, isCle
   if (attempt.record) {
     ensurePlanMeta(planState, taskMeta)
     if (attempt.suppressed && attempt.skipBody) {
+      if (fixtureName) {
+        if (!attempt.failedFixtureNames) {
+          attempt.failedFixtureNames = new Set()
+        }
+        attempt.failedFixtureNames.add(fixtureName)
+      }
       return true
     }
     throw err
@@ -1737,6 +1846,13 @@ function handleFixtureError (planState, ownerAttempt, task, taskMeta, err, isCle
     )
     if (shouldSuppressInWorker) {
       attempt.skipBody = true
+      attempt.skipPendingSetupFixtures = true
+      if (fixtureName) {
+        if (!attempt.failedFixtureNames) {
+          attempt.failedFixtureNames = new Set()
+        }
+        attempt.failedFixtureNames.add(fixtureName)
+      }
       planState.skipBodyForCurrentAttempt = true
       return true
     }
@@ -1744,15 +1860,16 @@ function handleFixtureError (planState, ownerAttempt, task, taskMeta, err, isCle
   throw err
 }
 
-function wrapUseFixtureFn (fn) {
+function wrapUseFixtureFn (fn, fixtureName) {
   if (typeof fn !== 'function' || fn[WRAPPED_SYMBOL]) return fn
+  const fixtureDeps = extractFixtureDeps(fn)
   const wrapped = function (...args) {
     const contextArg = getContextArg(args, 0)
     const task = getActiveTask(args, 0)
     const taskMeta = task && task.meta && typeof task.meta === 'object' ? task.meta : null
     const planState = getPlanState(taskMeta)
     const ownerAttempt = planState ? beginAttemptIfNeeded(planState, contextArg, task, taskMeta) : null
-    if (ownerAttempt?.shortCircuit || ownerAttempt?.skipHooks || ownerAttempt?.skipBody) {
+    if (shouldBypassFixtureSetup(ownerAttempt, fixtureDeps, fixtureName)) {
       const use = args[1]
       if (typeof use === 'function') {
         return use()
@@ -1771,7 +1888,7 @@ function wrapUseFixtureFn (fn) {
       }
     }
     const onFixtureError = (err) => {
-      const suppressed = handleFixtureError(planState, ownerAttempt, task, taskMeta, err, useCalled)
+      const suppressed = handleFixtureError(planState, ownerAttempt, task, taskMeta, err, useCalled, fixtureName)
       if (suppressed && !useCalled && typeof baseArgs[1] === 'function') {
         return baseArgs[1]()
       }
@@ -1791,15 +1908,16 @@ function wrapUseFixtureFn (fn) {
   return preserveFnSignature(wrapped, fn)
 }
 
-function wrapNamedFixtureFn (fn) {
+function wrapNamedFixtureFn (fn, fixtureName) {
   if (typeof fn !== 'function' || fn[WRAPPED_SYMBOL]) return fn
+  const fixtureDeps = extractFixtureDeps(fn)
   const wrapped = function (...args) {
     const contextArg = getContextArg(args, 0)
     const task = getActiveTask(args, 0)
     const taskMeta = task && task.meta && typeof task.meta === 'object' ? task.meta : null
     const planState = getPlanState(taskMeta)
     const ownerAttempt = planState ? beginAttemptIfNeeded(planState, contextArg, task, taskMeta) : null
-    if (ownerAttempt?.shortCircuit || ownerAttempt?.skipHooks || ownerAttempt?.skipBody) {
+    if (shouldBypassFixtureSetup(ownerAttempt, fixtureDeps, fixtureName)) {
       return
     }
     const baseArgs = wrapContextArgs(args, 0)
@@ -1819,12 +1937,12 @@ function wrapNamedFixtureFn (fn) {
             try {
               cleanupRes = cleanupFn.apply(this, cleanupArgs)
             } catch (err) {
-              return handleFixtureError(planState, ownerAttempt, task, taskMeta, err, true)
+              return handleFixtureError(planState, ownerAttempt, task, taskMeta, err, true, fixtureName)
             }
             if (cleanupRes && typeof cleanupRes.then === 'function') {
               return cleanupRes.then(
                 undefined,
-                (err) => handleFixtureError(planState, ownerAttempt, task, taskMeta, err, true)
+                (err) => handleFixtureError(planState, ownerAttempt, task, taskMeta, err, true, fixtureName)
               )
             }
             return cleanupRes
@@ -1833,7 +1951,7 @@ function wrapNamedFixtureFn (fn) {
       }
     }
     const onFixtureError = (err) => {
-      handleFixtureError(planState, ownerAttempt, task, taskMeta, err, false)
+      handleFixtureError(planState, ownerAttempt, task, taskMeta, err, false, fixtureName)
     }
     let result
     try {
@@ -1852,7 +1970,7 @@ function wrapNamedFixtureFn (fn) {
 
 function wrapExtendFixtureArgs (modArgs) {
   if (modArgs.length === 2 && typeof modArgs[0] === 'string' && typeof modArgs[1] === 'function') {
-    return [modArgs[0], wrapNamedFixtureFn(modArgs[1])]
+    return [modArgs[0], wrapNamedFixtureFn(modArgs[1], modArgs[0])]
   }
   if (modArgs.length === 1 && modArgs[0] && typeof modArgs[0] === 'object' && !Array.isArray(modArgs[0])) {
     const fixtures = modArgs[0]
@@ -1860,14 +1978,14 @@ function wrapExtendFixtureArgs (modArgs) {
     for (const key of Object.keys(fixtures)) {
       const value = fixtures[key]
       if (typeof value === 'function') {
-        wrappedFixtures[key] = wrapUseFixtureFn(value)
+        wrappedFixtures[key] = wrapUseFixtureFn(value, key)
       } else if (
         Array.isArray(value) &&
         typeof value[0] === 'function' &&
         value[1]?.scope !== 'file' &&
         value[1]?.scope !== 'worker'
       ) {
-        wrappedFixtures[key] = [wrapUseFixtureFn(value[0]), ...value.slice(1)]
+        wrappedFixtures[key] = [wrapUseFixtureFn(value[0], key), ...value.slice(1)]
       } else {
         wrappedFixtures[key] = value
       }

@@ -188,6 +188,7 @@ class RstestPlugin extends CiPlugin {
           disableTestImpactAnalysis,
           isBrowserOnlyRun,
         })
+        const metadataSessionId = testSessionId || effectiveSessionSpan?.context?.()?.toTraceId?.()
         this.tracer._exporter.addMetadataTags({
           [TEST_LEVELS_METADATA]: {
             [TEST_COMMAND]: testCommand,
@@ -195,7 +196,7 @@ class RstestPlugin extends CiPlugin {
             ...getTestLevelsMetadataTags(effectiveTestEnvMetadata),
           },
           test: libraryCapabilitiesTags,
-        })
+        }, metadataSessionId)
       }
 
       const testSuite = getTestSuitePath(testSuiteAbsolutePath, effectiveRepositoryRoot)
