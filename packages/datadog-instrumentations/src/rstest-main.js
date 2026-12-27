@@ -1823,9 +1823,7 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
     const mode = optMeta.mode || 'normal'
     let reconciledAttempts = reconcileRunnerRetryAttempts(recordedAttempts, result, mode, runnerFailed)
     const lastRecorded = reconciledAttempts.at(-1)
-    let runnerReconciledFailure = false
     if (runnerFailed && lastRecorded && lastRecorded.status !== 'fail') {
-      runnerReconciledFailure = true
       reconciledAttempts = [
         ...reconciledAttempts.slice(0, -1),
         {
@@ -1852,10 +1850,8 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
     const hasRetries = reconciledAttempts.length > 1
     let atfPassed
     if (isAttemptToFix && finalStatus !== 'skip') {
-      const rawAtfPassed = runnerReconciledFailure
-        ? reconciledAttempts.every(a => a.status === 'pass')
-        : (taskMeta.__ddTestOptAtfPassed ?? reconciledAttempts.every(a => a.status === 'pass'))
-      atfPassed = Boolean(rawAtfPassed)
+      const allReconciledPassed = reconciledAttempts.every(a => a.status === 'pass')
+      atfPassed = Boolean(allReconciledPassed && taskMeta.__ddTestOptAtfPassed !== false)
       recordAttemptToFixExecution(suitePath, testName, atfPassed)
       logAttemptToFixTestExecution({
         testName,

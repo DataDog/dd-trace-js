@@ -204,9 +204,11 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
   #cachedTestLevelsSource
   #cachedTestLevelsLookup
   #globalMetadataTags = {}
+  #globalClearedMetadataKeys = new Map()
   #clearedMetadataKeys = new Map()
   #sessionMetadata = new Map()
   #activeSessionId
+  #sessionMetadataApplied = false
 
   constructor (writer, { tags }) {
     super(writer, INTAKE_SOFT_LIMIT)
@@ -308,25 +310,79 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
         } else {
           this.#clearedMetadataKeys.delete(target)
         }
-      } else if (target in this.#globalMetadataTags) {
-        this.metadataTags[target] = { ...this.#globalMetadataTags[target] }
-        this.#clearedMetadataKeys.delete(target)
       } else {
-        delete this.metadataTags[target]
-        this.#clearedMetadataKeys.delete(target)
+        if (target in this.#globalMetadataTags) {
+          this.metadataTags[target] = { ...this.#globalMetadataTags[target] }
+        } else {
+          delete this.metadataTags[target]
+        }
+        const globalCleared = this.#globalClearedMetadataKeys.get(target)
+        if (globalCleared && globalCleared.size > 0) {
+          this.#clearedMetadataKeys.set(target, new Set(globalCleared))
+        } else {
+          this.#clearedMetadataKeys.delete(target)
+        }
       }
     }
     this.#activeSessionId = sessionId
+    this.#sessionMetadataApplied = true
+  }
+
+  #globalDiffersFromActive () {
+    const targets = new Set([
+      ...Object.keys(this.metadataTags),
+      ...Object.keys(this.#globalMetadataTags),
+    ])
+    for (const target of targets) {
+      if (!mapsEqual(this.metadataTags[target], this.#globalMetadataTags[target])) {
+        return true
+      }
+    }
+    return false
+  }
+
+  #applyGlobalMetadata () {
+    const targets = new Set([
+      ...Object.keys(this.metadataTags),
+      ...Object.keys(this.#globalMetadataTags),
+      ...this.#clearedMetadataKeys.keys(),
+      ...this.#globalClearedMetadataKeys.keys(),
+    ])
+    for (const target of targets) {
+      if (target === '*') continue
+      if (target in this.#globalMetadataTags) {
+        this.metadataTags[target] = { ...this.#globalMetadataTags[target] }
+      } else {
+        delete this.metadataTags[target]
+      }
+      const globalCleared = this.#globalClearedMetadataKeys.get(target)
+      if (globalCleared && globalCleared.size > 0) {
+        this.#clearedMetadataKeys.set(target, new Set(globalCleared))
+      } else {
+        this.#clearedMetadataKeys.delete(target)
+      }
+    }
+    this.#activeSessionId = undefined
+    this.#sessionMetadataApplied = false
   }
 
   encode (trace) {
     const sessionId = this.#getTraceSessionId(trace)
     if (sessionId !== undefined && this.#sessionMetadata.has(sessionId)) {
       const sessionEntry = this.#sessionMetadata.get(sessionId)
-      if (this.#activeSessionId !== sessionId || this.#sessionDiffersFromActive(sessionEntry)) {
+      const metadataChanged = this.#sessionDiffersFromActive(sessionEntry)
+      if (metadataChanged) {
         this.#flushIfBuffered()
+      }
+      if (this.#activeSessionId !== sessionId || metadataChanged) {
         this.#applySessionEntry(sessionEntry, sessionId)
       }
+    } else if (this.#sessionMetadataApplied) {
+      const metadataChanged = this.#globalDiffersFromActive()
+      if (metadataChanged) {
+        this.#flushIfBuffered()
+      }
+      this.#applyGlobalMetadata()
     }
     const result = super.encode(trace)
     if (sessionId !== undefined && this.#traceContainsSessionEnd(trace)) {
@@ -459,11 +515,14 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
      */
     const plannedTargets = []
     for (const { target, cleaned, clearedKeys } of normalizedTargets) {
-      const existing = this.metadataTags[target]
-      const next = mergeTargetMetadata(target, existing, cleaned, clearedKeys)
+      const existingActive = this.metadataTags[target]
+      const existingGlobal = this.#sessionMetadataApplied
+        ? this.#globalMetadataTags[target]
+        : (this.#globalMetadataTags[target] ?? existingActive)
+      const next = mergeTargetMetadata(target, existingGlobal, cleaned, clearedKeys)
       if (!hasConflict && hasTargetMetadataConflict(
         target,
-        existing,
+        existingActive,
         next,
         this.#clearedMetadataKeys.get(target),
         cleaned,
@@ -489,9 +548,15 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     }
 
     for (const { target, next, cleaned, clearedKeys } of plannedTargets) {
-      this.metadataTags[target] = next
       this.#globalMetadataTags[target] = { ...next }
-      this.#updateClearedKeys(this.#clearedMetadataKeys, target, cleaned, clearedKeys)
+      this.#updateClearedKeys(this.#globalClearedMetadataKeys, target, cleaned, clearedKeys)
+      this.metadataTags[target] = next
+      const globalCleared = this.#globalClearedMetadataKeys.get(target)
+      if (globalCleared && globalCleared.size > 0) {
+        this.#clearedMetadataKeys.set(target, new Set(globalCleared))
+      } else {
+        this.#clearedMetadataKeys.delete(target)
+      }
     }
 
     if (plannedTargets.length > 0) {

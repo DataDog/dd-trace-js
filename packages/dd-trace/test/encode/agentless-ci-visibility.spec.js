@@ -973,6 +973,135 @@ describe('agentless-ci-visibility-encode', () => {
       })
       assert.strictEqual(finalPayload.events[0].content.meta['test.name'], 'node-2')
     })
+
+    it('restores global metadata (including cleared capability keys) for unregistered events after a session', () => {
+      const flushedPayloads = []
+      const realFlushingWriter = {
+        flush () {
+          if (localEncoder.count() > 0) {
+            flushedPayloads.push(msgpack.decode(localEncoder.makePayload(), { useBigInt64: true }))
+          }
+        },
+      }
+      const localEncoder = new AgentlessCiVisibilityEncoder(realFlushingWriter, { tags: {} })
+
+      localEncoder.addMetadataTags({
+        test_levels: {
+          'test.command': 'manual-runner',
+        },
+        test: {
+          '_dd.library_capabilities.auto_test_retries': '1',
+          '_dd.library_capabilities.impacted_tests': '1',
+        },
+      })
+      localEncoder.addMetadataTags({
+        test: {
+          '_dd.library_capabilities.auto_test_retries': undefined,
+        },
+      })
+
+      const sessionA = trace[0].trace_id.toString(10)
+      localEncoder.addMetadataTags({
+        test_levels: {
+          'test.command': 'rstest run',
+        },
+        test: {
+          '_dd.library_capabilities.auto_test_retries': '1',
+          '_dd.library_capabilities.impacted_tests': '1',
+        },
+      }, sessionA)
+
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: {
+          test_session_id: sessionA,
+          'test.name': 'rstest-case',
+        },
+      }])
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test_session_end',
+        meta: {},
+      }])
+
+      // Unregistered / manual test event must restore global metadata instead of inheriting sessionA's.
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: {
+          'test.name': 'manual-case',
+        },
+      }])
+
+      assert.strictEqual(flushedPayloads.length, 1)
+      assert.strictEqual(flushedPayloads[0].metadata.test_levels['test.command'], 'rstest run')
+      assert.strictEqual(
+        flushedPayloads[0].metadata.test['_dd.library_capabilities.auto_test_retries'],
+        '1'
+      )
+
+      // Re-enabling a previously cleared global capability key must still flush the buffered manual event first.
+      localEncoder.addMetadataTags({
+        test: {
+          '_dd.library_capabilities.auto_test_retries': '1',
+        },
+      })
+
+      assert.strictEqual(flushedPayloads.length, 2)
+      assert.strictEqual(flushedPayloads[1].metadata.test_levels['test.command'], 'manual-runner')
+      assert.deepStrictEqual(flushedPayloads[1].metadata.test, {
+        '_dd.library_capabilities.impacted_tests': '1',
+      })
+      assert.strictEqual(flushedPayloads[1].events[0].content.meta['test.name'], 'manual-case')
+    })
+
+    it('keeps batching when unscoped metadata matches the active session metadata', () => {
+      const flushedPayloads = []
+      const realFlushingWriter = {
+        flush () {
+          if (localEncoder.count() > 0) {
+            flushedPayloads.push(msgpack.decode(localEncoder.makePayload(), { useBigInt64: true }))
+          }
+        },
+      }
+      const localEncoder = new AgentlessCiVisibilityEncoder(realFlushingWriter, { tags: {} })
+
+      const sessionA = '4004'
+      const sharedLevels = {
+        'test.command': 'vitest run',
+        'test_session.name': 'vitest-session',
+      }
+      const sharedCaps = {
+        '_dd.library_capabilities.auto_test_retries': '1',
+      }
+      localEncoder.addMetadataTags({ test_levels: sharedLevels, test: sharedCaps }, sessionA)
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: {
+          test_session_id: sessionA,
+          'test.name': 'suite-1-test',
+        },
+      }])
+
+      // Unscoped write with identical effective test_levels (like Vitest no-worker-init suite start).
+      localEncoder.addMetadataTags({ test_levels: sharedLevels })
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: {
+          test_session_id: sessionA,
+          'test.name': 'suite-2-test',
+        },
+      }])
+
+      assert.strictEqual(flushedPayloads.length, 0)
+      const payload = msgpack.decode(localEncoder.makePayload(), { useBigInt64: true })
+      assert.strictEqual(payload.events.length, 2)
+      assert.deepStrictEqual(payload.metadata.test_levels, sharedLevels)
+      assert.deepStrictEqual(payload.metadata.test, sharedCaps)
+    })
   })
 
   it('does not pin previous _stringBytes buffers in the cache after a resize', () => {

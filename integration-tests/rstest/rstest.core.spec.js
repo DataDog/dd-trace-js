@@ -4081,6 +4081,11 @@ const withTransientFixture = test.extend({
     record('dependent-setup-' + String(resource))
     await use('dep-' + String(resource))
   },
+  bodyOnlyTool: async ({}, use) => {
+    record('body-only-setup')
+    await use('body-ok')
+    record('body-only-cleanup')
+  },
   teardownTool: async ({}, use) => {
     record('teardown-tool-setup')
     await use('tool-ok')
@@ -4097,8 +4102,9 @@ describe('fixture teardown scope', () => {
     record('after-each-' + String(teardownTool))
   })
 
-  withTransientFixture('new test with transient fixture failure', ({ dependent }) => {
+  withTransientFixture('new test with transient fixture failure', ({ dependent, bodyOnlyTool }) => {
     expect(dependent).toBe('dep-ready')
+    expect(bodyOnlyTool).toBe('body-ok')
   })
 })
 `,
@@ -4130,6 +4136,11 @@ describe('fixture teardown scope', () => {
         fixtureEvents.filter(e => e === 'dependent-setup-ready').length,
         2,
         `Dependent fixture should run on passing repeats: ${JSON.stringify(fixtureEvents)}`
+      )
+      assert.strictEqual(
+        fixtureEvents.filter(e => e === 'body-only-setup').length,
+        2,
+        `Body-only fixture must not run on suppressed failed setup attempt: ${JSON.stringify(fixtureEvents)}`
       )
       assert.strictEqual(
         fixtureEvents.filter(e => e === 'outer-cleanup').length,

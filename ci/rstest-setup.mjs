@@ -47,6 +47,7 @@ let usesLegacyFormatName = false
 let compiledOutputRoots = []
 let nextPlanId = 0
 const planStatesById = new Map()
+const fixtureDepsByName = new Map()
 
 function isRstestPreV1 (frameworkVersion) {
   if (typeof frameworkVersion !== 'string' || !frameworkVersion) return false
@@ -374,6 +375,10 @@ function buildTestArgs (originalArgs, parsed, newOptions, newFn) {
 
 function getSuiteContextInfo (suiteStack) {
   const parentNames = []
+  const afterEachScopes = []
+  if (suiteStack.rootAfterEachFixtures) {
+    afterEachScopes.push(suiteStack.rootAfterEachFixtures)
+  }
   let retry
   let repeats
   let mustFail = false
@@ -385,10 +390,15 @@ function getSuiteContextInfo (suiteStack) {
     if (typeof entry.repeats === 'number') repeats = entry.repeats
     if (entry.annotations?.mustFail) mustFail = true
     if (entry.annotations?.noAutoRetry) noAutoRetry = true
+    if (!entry.afterEachFixtures) {
+      entry.afterEachFixtures = new Set()
+    }
+    afterEachScopes.push(entry.afterEachFixtures)
   }
 
   return {
     parentNames,
+    afterEachScopes,
     retry,
     repeats,
     annotations: mustFail || noAutoRetry ? { mustFail, noAutoRetry } : undefined,
@@ -571,6 +581,10 @@ function recordFailedAttemptFromRunner (planState, attempt, task, taskMeta, runn
       attempt.record.status = 'fail'
       attempt.record.error = firstErr ? serializeError(firstErr) : serializeError(new Error('Test failed'))
       attempt.record.finishTime = Math.round(INIT_WALL_MS + getMonotonicMs())
+      planState.lastAttemptPassed = false
+      if (taskMeta && planState.plan.mode === 'atf') {
+        taskMeta.__ddTestOptAtfPassed = false
+      }
       if (errorCount !== undefined) {
         attempt.record.errorCount = errorCount
         attempt.record.errorOffset = 0
@@ -1157,6 +1171,7 @@ function createTestPlan ({ api, config, testPath, suitePath, testName, options, 
       isModified,
       annotations,
       isFails,
+      afterEachScopes: suiteInfo.afterEachScopes,
       efdPolicy: config.earlyFlakeDetectionRetryPolicy,
       overrideRetry: 0,
       overrideRepeats: efdSchedulingCount,
@@ -1745,7 +1760,34 @@ function extractFixtureDeps (fn) {
   return deps
 }
 
-function shouldBypassFixtureSetup (ownerAttempt, fixtureDeps, fixtureName) {
+function isFixtureNeededByTeardown (planState, fixtureName) {
+  if (!fixtureName || !Array.isArray(planState?.plan?.afterEachScopes)) return false
+  const directTeardown = new Set()
+  for (const scope of planState.plan.afterEachScopes) {
+    for (const name of scope) {
+      if (name === fixtureName) return true
+      directTeardown.add(name)
+    }
+  }
+  if (directTeardown.size === 0) return false
+  const visited = new Set(directTeardown)
+  const queue = [...directTeardown]
+  while (queue.length > 0) {
+    const current = queue.shift()
+    const deps = fixtureDepsByName.get(current)
+    if (!deps) continue
+    for (const dep of deps) {
+      if (dep === fixtureName) return true
+      if (!visited.has(dep)) {
+        visited.add(dep)
+        queue.push(dep)
+      }
+    }
+  }
+  return false
+}
+
+function shouldBypassFixtureSetup (planState, ownerAttempt, fixtureDeps, fixtureName) {
   if (!ownerAttempt) return false
   if (ownerAttempt.shortCircuit || ownerAttempt.skipHooks) return true
   const dependsOnFailedFixture = Boolean(
@@ -1753,8 +1795,7 @@ function shouldBypassFixtureSetup (ownerAttempt, fixtureDeps, fixtureName) {
     Array.isArray(fixtureDeps) &&
     fixtureDeps.some(dep => ownerAttempt.failedFixtureNames.has(dep))
   )
-  const bypassForUnparsedSetup = fixtureDeps === null && Boolean(ownerAttempt.skipPendingSetupFixtures)
-  if (dependsOnFailedFixture || bypassForUnparsedSetup) {
+  if (dependsOnFailedFixture) {
     if (fixtureName) {
       if (!ownerAttempt.failedFixtureNames) {
         ownerAttempt.failedFixtureNames = new Set()
@@ -1763,7 +1804,7 @@ function shouldBypassFixtureSetup (ownerAttempt, fixtureDeps, fixtureName) {
     }
     return true
   }
-  return false
+  return Boolean(ownerAttempt.skipPendingSetupFixtures && !isFixtureNeededByTeardown(planState, fixtureName))
 }
 
 function handleFixtureError (planState, ownerAttempt, task, taskMeta, err, isCleanup, fixtureName) {
@@ -1863,13 +1904,16 @@ function handleFixtureError (planState, ownerAttempt, task, taskMeta, err, isCle
 function wrapUseFixtureFn (fn, fixtureName) {
   if (typeof fn !== 'function' || fn[WRAPPED_SYMBOL]) return fn
   const fixtureDeps = extractFixtureDeps(fn)
+  if (fixtureName && Array.isArray(fixtureDeps)) {
+    fixtureDepsByName.set(fixtureName, new Set(fixtureDeps))
+  }
   const wrapped = function (...args) {
     const contextArg = getContextArg(args, 0)
     const task = getActiveTask(args, 0)
     const taskMeta = task && task.meta && typeof task.meta === 'object' ? task.meta : null
     const planState = getPlanState(taskMeta)
     const ownerAttempt = planState ? beginAttemptIfNeeded(planState, contextArg, task, taskMeta) : null
-    if (shouldBypassFixtureSetup(ownerAttempt, fixtureDeps, fixtureName)) {
+    if (shouldBypassFixtureSetup(planState, ownerAttempt, fixtureDeps, fixtureName)) {
       const use = args[1]
       if (typeof use === 'function') {
         return use()
@@ -1911,13 +1955,16 @@ function wrapUseFixtureFn (fn, fixtureName) {
 function wrapNamedFixtureFn (fn, fixtureName) {
   if (typeof fn !== 'function' || fn[WRAPPED_SYMBOL]) return fn
   const fixtureDeps = extractFixtureDeps(fn)
+  if (fixtureName && Array.isArray(fixtureDeps)) {
+    fixtureDepsByName.set(fixtureName, new Set(fixtureDeps))
+  }
   const wrapped = function (...args) {
     const contextArg = getContextArg(args, 0)
     const task = getActiveTask(args, 0)
     const taskMeta = task && task.meta && typeof task.meta === 'object' ? task.meta : null
     const planState = getPlanState(taskMeta)
     const ownerAttempt = planState ? beginAttemptIfNeeded(planState, contextArg, task, taskMeta) : null
-    if (shouldBypassFixtureSetup(ownerAttempt, fixtureDeps, fixtureName)) {
+    if (shouldBypassFixtureSetup(planState, ownerAttempt, fixtureDeps, fixtureName)) {
       return
     }
     const baseArgs = wrapContextArgs(args, 0)
@@ -2484,13 +2531,30 @@ function wrapAfterEachCallback (fn) {
   return preserveFnSignature(wrappedCallback, fn)
 }
 
-function wrapLifecycleHook (origHook, isBeforeEach) {
+function wrapLifecycleHook (origHook, isBeforeEach, afterEachTracking = null) {
   if (typeof origHook !== 'function' || origHook[WRAPPED_SYMBOL]) return origHook
   const wrappedHookRegistrar = function (fn, ...rest) {
     if (typeof fn !== 'function') {
       return origHook.call(this, fn, ...rest)
     }
     if (!isBeforeEach) {
+      if (afterEachTracking) {
+        const deps = extractFixtureDeps(fn)
+        if (Array.isArray(deps) && deps.length > 0) {
+          const { suiteStack, rootAfterEachFixtures } = afterEachTracking
+          let targetSet = rootAfterEachFixtures
+          if (suiteStack.length > 0) {
+            const top = suiteStack.at(-1)
+            if (!top.afterEachFixtures) {
+              top.afterEachFixtures = new Set()
+            }
+            targetSet = top.afterEachFixtures
+          }
+          for (const dep of deps) {
+            targetSet.add(dep)
+          }
+        }
+      }
       return origHook.call(this, wrapAfterEachCallback(fn), ...rest)
     }
     const wrappedCallback = function (...args) {
@@ -2574,6 +2638,8 @@ async function installSetup () {
   // Install test / describe / hook wrappers synchronously BEFORE any `await` so even
   // under `sequence.setupFiles: 'parallel'` user setup files see wrapped APIs immediately.
   const suiteStack = []
+  const rootAfterEachFixtures = new Set()
+  suiteStack.rootAfterEachFixtures = rootAfterEachFixtures
   for (const container of containers) {
     for (const key of ['test', 'it']) {
       const orig = container[key]
@@ -2598,7 +2664,11 @@ async function installSetup () {
     for (const key of ['beforeEach', 'afterEach', 'onTestFinished']) {
       const orig = container[key]
       if (typeof orig === 'function' && !orig[WRAPPED_SYMBOL]) {
-        const wrapped = wrapLifecycleHook(orig, key === 'beforeEach')
+        const wrapped = wrapLifecycleHook(
+          orig,
+          key === 'beforeEach',
+          key === 'afterEach' ? { suiteStack, rootAfterEachFixtures } : null
+        )
         container[key] = wrapped
         if (globalThis[key] === orig) {
           globalThis[key] = wrapped

@@ -301,6 +301,7 @@ class CiVisibilityExporter extends BufferingExporter {
     /**
      * @type {{
      *   timeoutId: ReturnType<typeof setTimeout> | null | undefined,
+     *   started: boolean,
      *   settled: boolean,
      *   historyReadyPromise: Promise<void>,
      *   resolveHistoryReady: () => void,
@@ -310,6 +311,7 @@ class CiVisibilityExporter extends BufferingExporter {
      */
     const state = {
       timeoutId: undefined,
+      started: false,
       settled: false,
       historyReadyPromise: undefined,
       resolveHistoryReady: undefined,
@@ -611,7 +613,8 @@ class CiVisibilityExporter extends BufferingExporter {
             configuration.sha,
             configuration.gitRoot
           )
-          if (gitUploadState.timeoutId === undefined && !gitUploadState.settled) {
+          if (!gitUploadState.started && !gitUploadState.settled) {
+            gitUploadState.started = true
             this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
           }
           return callback(null, filteredConfig)
@@ -721,10 +724,11 @@ class CiVisibilityExporter extends BufferingExporter {
           testLevel: configuration.testLevel,
           isCoverageReportUploadEnabled: configuration.isCoverageReportUploadEnabled,
         }))
+    const gitUploadState = this.#getGitUploadState(repositoryUrl, configuration.sha, configuration.gitRoot)
     if (!canUseCachedSkippableSuites && (filteredConfig.requireGit || isFilesystemCache)) {
+      gitUploadState.started = true
       this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
     } else {
-      const gitUploadState = this.#getGitUploadState(repositoryUrl, configuration.sha, configuration.gitRoot)
       gitUploadState.resolve()
     }
     callback(null, filteredConfig)
@@ -742,6 +746,7 @@ class CiVisibilityExporter extends BufferingExporter {
    */
   _fetchLibraryConfigurationFromBackend (configuration, repositoryUrl, cacheKey, done) {
     const gitUploadState = this.#getGitUploadState(repositoryUrl, configuration.sha, configuration.gitRoot)
+    gitUploadState.started = true
     this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
     getLibraryConfigurationRequest(configuration, (err, libraryConfig) => {
       // Mirror the original live path: keep the phase-1 config on `_libraryConfig` even
@@ -869,6 +874,7 @@ class CiVisibilityExporter extends BufferingExporter {
 
   sendGitMetadata (repositoryUrl, sha, gitRoot = process.cwd()) {
     const gitUploadState = this.#getGitUploadState(repositoryUrl, sha, gitRoot)
+    gitUploadState.started = true
     if (!this._config.testOptimization.DD_CIVISIBILITY_GIT_UPLOAD_ENABLED) {
       gitUploadState.resolve()
       return

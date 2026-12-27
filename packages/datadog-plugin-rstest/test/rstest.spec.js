@@ -2314,6 +2314,30 @@ describe('datadog-plugin-rstest utilities', () => {
                     ],
                   },
                 },
+                {
+                  name: 'atf post-body assertion fail',
+                  testPath: '/repo/tm.test.ts',
+                  status: 'failed',
+                  errors: [{ message: 'expected 1 assertion, got 0' }],
+                  meta: {
+                    __ddTestOptMeta: {
+                      mode: 'atf',
+                      isDisabled: false,
+                      isQuarantined: false,
+                      isAttemptToFix: true,
+                    },
+                    __ddTestOptAtfPassed: true,
+                    __ddTestOptAttempts: [
+                      { status: 'pass', startTime: 120, finishTime: 125 },
+                      {
+                        status: 'fail',
+                        startTime: 130,
+                        finishTime: 135,
+                        error: { message: 'expected 1 assertion, got 0' },
+                      },
+                    ],
+                  },
+                },
               ],
             }
             reporter.onTestFileResult(fileResult)
@@ -2345,6 +2369,14 @@ describe('datadog-plugin-rstest utilities', () => {
         assert.strictEqual(byName.get('atf quarantined fail').finalStatus, 'fail')
         assert.strictEqual(byName.get('atf quarantined fail').attemptToFixPassed, false)
         assert.strictEqual(byName.get('atf quarantined fail').failureSuppressionReason, undefined)
+
+        const postBodyFailTests = harness.recorded.tests.filter(
+          t => t.ctx.testName === 'atf post-body assertion fail'
+        )
+        assert.strictEqual(postBodyFailTests.length, 2)
+        assert.strictEqual(postBodyFailTests[1].outcome, 'fail')
+        assert.strictEqual(postBodyFailTests[1].finalStatus, 'fail')
+        assert.strictEqual(postBodyFailTests[1].attemptToFixPassed, false)
       } finally {
         harness.cleanup()
       }
