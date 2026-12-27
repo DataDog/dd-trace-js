@@ -48,6 +48,7 @@ const { validateGitCommitSha } = require('./user-provided-git')
 /** @typedef {NonNullable<ReturnType<string['match']>>} RegExpMatch */
 
 const legacyStorage = storage('legacy')
+const checkoutIdentityByMetadata = new WeakMap()
 
 const GIT_REV_LIST_MAX_BUFFER = 12 * 1024 * 1024 // 12MB
 const GIT_DIFF_MAX_BUFFER = 50 * 1024 * 1024 // 50MB
@@ -1286,6 +1287,57 @@ function getRepositoryRoot (cwd) {
 }
 
 /**
+ * Reads the local checkout's current HEAD commit SHA and branch name without contacting any remote.
+ *
+ * @param {string} [cwd]
+ * @returns {{ sha: string, branch: string } | null}
+ */
+function getLocalCheckoutIdentity (cwd) {
+  const output = sanitizedExec(
+    ['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD'],
+    null,
+    null,
+    null,
+    false,
+    { uncached: true, localOnly: true, expectedFailure: true, cwd }
+  )
+  if (!output) return null
+  const [sha = '', rawBranch = ''] = output.split(/\r?\n/)
+  const trimmedSha = sha.trim()
+  if (!trimmedSha) return null
+  const trimmedBranch = rawBranch.trim()
+  return {
+    sha: trimmedSha,
+    branch: trimmedBranch === 'HEAD' ? '' : trimmedBranch,
+  }
+}
+
+/**
+ * Returns the local checkout identity recorded when `metadata` was extracted, if any.
+ *
+ * @param {object | null | undefined} metadata
+ * @returns {{ sha: string, branch: string } | undefined}
+ */
+function getRecordedCheckoutIdentity (metadata) {
+  if (!metadata || typeof metadata !== 'object') return
+  return checkoutIdentityByMetadata.get(metadata)
+}
+
+/**
+ * Propagates a recorded local checkout identity from `source` to `target`.
+ *
+ * @param {object | null | undefined} target
+ * @param {object | null | undefined} source
+ */
+function recordCheckoutIdentity (target, source) {
+  if (!target || typeof target !== 'object' || !source || typeof source !== 'object') return
+  const identity = checkoutIdentityByMetadata.get(source)
+  if (identity) {
+    checkoutIdentityByMetadata.set(target, identity)
+  }
+}
+
+/**
  * Read mutable checkout metadata without the cache shared by CI jobs.
  * @param {string[]} flags
  * @param {boolean} [shouldTrim]
@@ -1356,10 +1408,12 @@ function getGitMetadata (ciMetadata) {
     ...commitMessageParts
   ] = rawHeadMetadata.split('\0')
 
+  const rawLocalBranch = branch ? '' : readCheckout(['rev-parse', '--abbrev-ref', 'HEAD'], true, gitRoot)
+  const localCommitSha = gitCommitSha.trim()
   const tags = {
     [GIT_COMMIT_MESSAGE]: commitMessage || commitMessageParts.join('\0'),
-    [GIT_BRANCH]: branch || readCheckout(['rev-parse', '--abbrev-ref', 'HEAD'], true, gitRoot),
-    [GIT_COMMIT_SHA]: commitSHA || gitCommitSha.trim(),
+    [GIT_BRANCH]: branch || rawLocalBranch,
+    [GIT_COMMIT_SHA]: commitSHA || localCommitSha,
     [CI_WORKSPACE_PATH]: ciWorkspacePath || gitRoot,
   }
 
@@ -1485,6 +1539,13 @@ function getGitMetadata (ciMetadata) {
     if (value) {
       tags[entries[i]] = value
     }
+  }
+
+  if (localCommitSha) {
+    checkoutIdentityByMetadata.set(tags, {
+      sha: localCommitSha,
+      branch: rawLocalBranch === 'HEAD' ? '' : rawLocalBranch,
+    })
   }
 
   return tags
@@ -1665,6 +1726,9 @@ module.exports = {
   hasLocalGitObjectAsync,
   fetchHeadCommitSha,
   fetchHeadCommitShaAsync,
+  getLocalCheckoutIdentity,
+  getRecordedCheckoutIdentity,
   getRepositoryRoot,
   hasGitRepository,
+  recordCheckoutIdentity,
 }

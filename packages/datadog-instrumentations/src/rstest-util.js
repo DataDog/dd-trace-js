@@ -585,45 +585,79 @@ function isRepositorySourceFile (filePath, repositoryRoot, excludedPaths) {
 }
 
 /**
+ * Checks whether `filePath` lies inside `rootDir`.
+ *
+ * @param {string} filePath
+ * @param {string} rootDir
+ */
+function isPathWithinRoot (filePath, rootDir) {
+  if (!filePath || !rootDir) return false
+  const relative = path.relative(rootDir, filePath)
+  return Boolean(relative && !relative.startsWith('..') && !path.isAbsolute(relative))
+}
+
+/**
  * Strips known bundler/file URL schemes and query strings from a source-map path segment.
  *
  * @param {string} rawPath
- * @returns {{ value: string, hasScheme: boolean }}
+ * @returns {{ value: string, hasScheme: boolean, isBundlerScheme: boolean, hasNamespace: boolean }}
  */
 function stripSourceMapScheme (rawPath) {
   let cleaned = rawPath
   let hasScheme = false
+  let isBundlerScheme = false
+  let hasNamespace = false
   if (cleaned.startsWith('file://')) {
     cleaned = toFilesystemPath(cleaned)
     hasScheme = true
   } else {
-    const bundlerPrefix = /^(?:webpack|rspack):\/\/(?:@[^/]+\/[^/]+\/(?=\.\.?\/|\/)|[^/]*\/)/.exec(cleaned)
+    const bundlerPrefix = /^(?:webpack|rspack):\/\/(@[^/]+\/[^/]+(?=\/(?:\.\.?\/|\/))|[^/]*)\//.exec(cleaned)
     if (bundlerPrefix) {
       cleaned = cleaned.slice(bundlerPrefix[0].length)
       hasScheme = true
+      isBundlerScheme = true
+      hasNamespace = bundlerPrefix[1].length > 0
     }
   }
   const queryIndex = cleaned.indexOf('?')
   if (queryIndex !== -1) {
     cleaned = cleaned.slice(0, queryIndex)
   }
-  return { value: cleaned, hasScheme }
+  return { value: cleaned, hasScheme, isBundlerScheme, hasNamespace }
 }
 
 /**
- * Resolves a source-map `originalSource` entry (honoring optional `sourceRoot`) to an
- * absolute path on disk.
+ * Resolves a source-map `originalSource` entry (honoring optional `sourceRoot` and owning
+ * bundler `compilerContext`) to an absolute path on disk.
  *
  * @param {string} originalSource
  * @param {string} mapDir
  * @param {string} repositoryRoot
  * @param {string} [sourceRoot]
+ * @param {string} [compilerContext]
  */
-function resolveSourceMapOriginalPath (originalSource, mapDir, repositoryRoot, sourceRoot) {
+function resolveSourceMapOriginalPath (originalSource, mapDir, repositoryRoot, sourceRoot, compilerContext) {
   if (!originalSource) return ''
-  const { value: cleaned, hasScheme } = stripSourceMapScheme(originalSource)
+  const { value: cleaned, hasScheme, isBundlerScheme, hasNamespace } = stripSourceMapScheme(originalSource)
   if (!cleaned) return ''
   if (path.isAbsolute(cleaned)) return path.normalize(cleaned)
+
+  if (isBundlerScheme) {
+    const contextDir = compilerContext || repositoryRoot
+    if (hasNamespace) {
+      return path.resolve(contextDir || mapDir, cleaned)
+    }
+    if (cleaned.startsWith('./') && contextDir) {
+      return path.resolve(contextDir, cleaned)
+    }
+    if (compilerContext) {
+      const fromContext = path.resolve(compilerContext, cleaned)
+      if (!mapDir || isPathWithinRoot(fromContext, repositoryRoot)) {
+        return fromContext
+      }
+    }
+    return path.resolve(mapDir || repositoryRoot, cleaned)
+  }
 
   const baseDir = mapDir || repositoryRoot
   if (!hasScheme && typeof sourceRoot === 'string' && sourceRoot) {
@@ -642,6 +676,7 @@ function resolveSourceMapOriginalPath (originalSource, mapDir, repositoryRoot, s
  *   code: string,
  *   rawMap: string,
  *   mapDir: string,
+ *   compilerContext?: string,
  *   sourceRoot?: string,
  *   lineOffsets?: number[],
  *   sourceMap?: SourceMap | null,
@@ -714,8 +749,9 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
    * @param {string} distPath
    * @param {string} code
    * @param {string|null} rawMap
+   * @param {string} [compilerContext]
    */
-  function registerAsset (distPath, code, rawMap) {
+  function registerAsset (distPath, code, rawMap, compilerContext) {
     if (!distPath || typeof code !== 'string') return
     const effectiveRawMap = rawMap || extractInlineSourceMap(code)
     if (!effectiveRawMap) return
@@ -723,6 +759,7 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
       code,
       rawMap: effectiveRawMap,
       mapDir: path.dirname(distPath),
+      compilerContext: typeof compilerContext === 'string' && compilerContext ? compilerContext : undefined,
     })
   }
 
@@ -741,7 +778,13 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
         const sourceRoot = typeof parsed.sourceRoot === 'string' ? parsed.sourceRoot : ''
         if (Array.isArray(parsed.sources)) {
           for (const originalSource of parsed.sources) {
-            const resolved = resolveSourceMapOriginalPath(originalSource, asset.mapDir, repositoryRoot, sourceRoot)
+            const resolved = resolveSourceMapOriginalPath(
+              originalSource,
+              asset.mapDir,
+              repositoryRoot,
+              sourceRoot,
+              asset.compilerContext
+            )
             if (isRepositorySourceFile(resolved, repositoryRoot, excludedPaths)) {
               sources.add(resolved)
             }
@@ -887,7 +930,8 @@ function createSourceMapCoverageResolver (repositoryRoot, excludedPaths) {
           originalSource,
           asset.mapDir,
           repositoryRoot,
-          asset.sourceRoot
+          asset.sourceRoot,
+          asset.compilerContext
         )
         if (isRepositorySourceFile(resolved, repositoryRoot, excludedPaths)) {
           coveredFiles.add(resolved)

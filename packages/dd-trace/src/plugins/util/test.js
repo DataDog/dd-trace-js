@@ -101,6 +101,7 @@ const {
   getCountsAsync,
   hasLocalGitObject,
   hasLocalGitObjectAsync,
+  recordCheckoutIdentity,
 } = require('./git')
 
 /**
@@ -927,7 +928,9 @@ function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadat
   if (config && config.service) {
     metadata['service.name'] = config.service
   }
-  return removeInvalidMetadata(metadata)
+  const cleanedMetadata = removeInvalidMetadata(metadata)
+  recordCheckoutIdentity?.(cleanedMetadata, gitMetadata)
+  return cleanedMetadata
 }
 
 /** @returns {Record<string, string>} */

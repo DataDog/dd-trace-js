@@ -992,6 +992,23 @@ function createTestOptimizationPlugin ({
             const assets = compilation?.assets
             if (!outputPath || !assets) return
             const envScope = environment?.name || compilation?.name || undefined
+            const liveProjects = Array.isArray(context.projects) && context.projects.length > 0
+              ? context.projects
+              : projects
+            const matchedProject = envScope
+              ? (
+                  liveProjects.find(p => p && (p.environmentName === envScope || p.name === envScope)) ||
+                  projects.find(p => p && (p.environmentName === envScope || p.name === envScope))
+                )
+              : (liveProjects.length === 1 ? liveProjects[0] : undefined)
+            const compilerContext =
+              (typeof compilation?.compiler?.context === 'string' && compilation.compiler.context) ||
+              (typeof compilation?.options?.context === 'string' && compilation.options.context) ||
+              (typeof environment?.config?.root === 'string' && environment.config.root) ||
+              matchedProject?.rootPath ||
+              matchedProject?.normalizedConfig?.root ||
+              context?.rootPath ||
+              undefined
 
             const assetNames = Object.keys(assets)
             for (const assetName of assetNames) {
@@ -1011,7 +1028,7 @@ function createTestOptimizationPlugin ({
               }
 
               const distPath = path.join(outputPath, assetName)
-              coverageResolver.registerAsset(distPath, code, rawMap)
+              coverageResolver.registerAsset(distPath, code, rawMap, compilerContext)
             }
 
             // Map each compiled test entrypoint to its emitted JS assets (keeping eager initial

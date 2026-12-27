@@ -54,7 +54,11 @@ const REPOSITORY_METADATA_KEYS = [
 ]
 
 const Plugin = require('./plugin')
-const { getRepositoryRoot } = require('./util/git')
+const {
+  getLocalCheckoutIdentity,
+  getRecordedCheckoutIdentity,
+  getRepositoryRoot,
+} = require('./util/git')
 const { getUserProviderGitMetadata, validateGitCommitSha } = require('./util/user-provided-git')
 const {
   getTestEnvironmentMetadata,
@@ -1094,8 +1098,14 @@ module.exports = class CiPlugin extends Plugin {
    * @param {Record<string, unknown>} testEnvironmentMetadata
    * @param {string} repositoryRoot
    * @param {Array<{ pattern: string, owners: string[] }>|null} codeOwnersEntries
+   * @param {{ isAlternateCheckout?: boolean }} [options]
    */
-  _buildCheckoutContext (testEnvironmentMetadata, repositoryRoot, codeOwnersEntries) {
+  _buildCheckoutContext (
+    testEnvironmentMetadata,
+    repositoryRoot,
+    codeOwnersEntries,
+    { isAlternateCheckout = false } = {}
+  ) {
     const {
       [GIT_REPOSITORY_URL]: repositoryUrl,
       [GIT_COMMIT_SHA]: sha,
@@ -1112,6 +1122,7 @@ module.exports = class CiPlugin extends Plugin {
       [GIT_COMMIT_HEAD_SHA]: commitHeadSha,
       [GIT_COMMIT_HEAD_MESSAGE]: commitHeadMessage,
     } = testEnvironmentMetadata
+    const isCustomOrAlternate = isCustomCheckout === 'true' || isAlternateCheckout
 
     return {
       testEnvironmentMetadata,
@@ -1132,11 +1143,11 @@ module.exports = class CiPlugin extends Plugin {
         commitMessage,
         tag,
         pullRequestBaseSha,
-        // Only an explicit PR head can override the selected commit in a custom checkout.
-        commitHeadSha: isCustomCheckout === 'true'
+        // Only an explicit PR head can override the selected commit in a custom or alternate checkout.
+        commitHeadSha: isCustomOrAlternate
           ? getUserProviderGitMetadata()[GIT_COMMIT_HEAD_SHA]
           : commitHeadSha,
-        commitHeadMessage: isCustomCheckout === 'true' ? undefined : commitHeadMessage,
+        commitHeadMessage: isCustomOrAlternate ? undefined : commitHeadMessage,
       },
     }
   }
@@ -1164,25 +1175,36 @@ module.exports = class CiPlugin extends Plugin {
       return defaultContext
     }
 
+    if (hostGitRoot && targetGitRoot && sameCheckoutPath(hostGitRoot, targetGitRoot)) {
+      const currentIdentity = getLocalCheckoutIdentity?.(targetGitRoot)
+      const hostIdentity = getRecordedCheckoutIdentity?.(this.testEnvironmentMetadata) || {
+        sha: this.testEnvironmentMetadata[GIT_COMMIT_SHA] || '',
+        branch: this.testEnvironmentMetadata[GIT_BRANCH] || '',
+      }
+      if (
+        (currentIdentity &&
+          currentIdentity.sha === hostIdentity.sha &&
+          currentIdentity.branch === hostIdentity.branch) ||
+        (!currentIdentity && !hostIdentity.sha && !hostIdentity.branch)
+      ) {
+        return defaultContext
+      }
+    }
+
     const testEnvironmentMetadata = getTestEnvironmentMetadata(
       this.constructor.id,
       this.config,
       false,
       checkoutDir
     )
-    if (
-      hostGitRoot &&
-      targetGitRoot &&
-      sameCheckoutPath(hostGitRoot, targetGitRoot) &&
-      testEnvironmentMetadata[GIT_COMMIT_SHA] === this.testEnvironmentMetadata[GIT_COMMIT_SHA] &&
-      testEnvironmentMetadata[GIT_BRANCH] === this.testEnvironmentMetadata[GIT_BRANCH]
-    ) {
-      return defaultContext
-    }
-
     const repositoryRoot = testEnvironmentMetadata[GIT_CHECKOUT_ROOT] || targetGitRoot || path.resolve(checkoutDir)
     const codeOwnersEntries = getCodeOwnersFileEntries(repositoryRoot, { fallbackToCwd: false })
-    const checkoutContext = this._buildCheckoutContext(testEnvironmentMetadata, repositoryRoot, codeOwnersEntries)
+    const checkoutContext = this._buildCheckoutContext(
+      testEnvironmentMetadata,
+      repositoryRoot,
+      codeOwnersEntries,
+      { isAlternateCheckout: true }
+    )
     return {
       ...checkoutContext,
       isAlternateCheckout: true,

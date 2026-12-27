@@ -1432,5 +1432,6 @@ describe('selected checkout context', () => {
     assert.strictEqual(refreshedCtx.testEnvironmentMetadata[GIT_COMMIT_SHA], secondSha)
     assert.strictEqual(refreshedCtx.testConfiguration.sha, secondSha)
     assert.strictEqual(refreshedCtx.testConfiguration.isAlternateCheckout, true)
+    assert.strictEqual(refreshedCtx.testConfiguration.commitHeadSha, undefined)
   })
 })

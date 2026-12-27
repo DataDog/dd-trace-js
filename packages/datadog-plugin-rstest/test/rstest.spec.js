@@ -3787,7 +3787,7 @@ describe('datadog-plugin-rstest utilities', () => {
       }
     })
 
-    it('resolves namespaced webpack:// and rspack:// source-map paths in static and V8 coverage', () => {
+    it('resolves compiler-relative bundler source maps from project context and keeps bundle-relative paths', () => {
       const repoRoot = '/repo'
       const distFile = '/repo/dist/suite.js'
       const testFile = '/repo/tests/suite.test.ts'
@@ -3795,33 +3795,71 @@ describe('datadog-plugin-rstest utilities', () => {
         version: 3,
         file: 'suite.js',
         sources: [
-          'webpack://app/../src/lib.ts',
-          'rspack://my-service/./src/helper.ts?query=1',
-          'webpack://@scope/pkg/../src/scoped.ts',
+          'webpack://app/./src/helper.ts',
+          'rspack://my-service/./src/service.ts?query=1',
+          'webpack://@scope/pkg/./src/scoped.ts',
           'webpack://@scope/src/direct.ts',
+          '../src/bundle-relative.ts',
         ],
-        mappings: 'AAAA;ACAA;ACAA;ACAA',
+        mappings: 'AAAA;ACAA;ACAA;ACAA;ACAA',
       })
-      const code = 'const a = 1\nconst b = 2\nconst c = 3\nconst d = 4\n'
+      const code = 'const a = 1\nconst b = 2\nconst c = 3\nconst d = 4\nconst e = 5\n'
       const resolver = createSourceMapCoverageResolver(repoRoot)
       resolver.registerAsset(distFile, code, rawMap)
       resolver.registerEntryAssets(testFile, [distFile])
 
       const expected = [
-        '/repo/dist/src/direct.ts',
-        '/repo/dist/src/helper.ts',
-        '/repo/src/lib.ts',
+        '/repo/src/bundle-relative.ts',
+        '/repo/src/direct.ts',
+        '/repo/src/helper.ts',
         '/repo/src/scoped.ts',
+        '/repo/src/service.ts',
       ]
       assert.deepStrictEqual(resolver.getStaticEntryFiles(testFile).sort(), expected)
 
       const v8Resolved = resolver.resolveCoverageEntries([
         {
           url: `file://${distFile}`,
-          offsets: [0, 12, 24, 36],
+          offsets: [0, 12, 24, 36, 48],
         },
       ])
       assert.deepStrictEqual(v8Resolved.sort(), expected)
+
+      // Owning sub-project compilerContext resolves ./ and ../ entries relative to the project root,
+      // while plain relative entries still resolve relative to the emitted bundle directory.
+      const subProjectRoot = '/repo/packages/web'
+      const subDistFile = '/repo/packages/web/dist/sub.js'
+      const subTestFile = '/repo/packages/web/tests/sub.test.ts'
+      const subRawMap = JSON.stringify({
+        version: 3,
+        file: 'sub.js',
+        sources: [
+          'webpack://web/./src/widget.ts',
+          'webpack://@org/web/../shared/util.ts',
+          'webpack:///./src/unscoped.ts',
+          '../src/from-dist.ts',
+        ],
+        mappings: 'AAAA;ACAA;ACAA;ACAA',
+      })
+      const subCode = 'const a = 1\nconst b = 2\nconst c = 3\nconst d = 4\n'
+      resolver.registerAsset(subDistFile, subCode, subRawMap, subProjectRoot)
+      resolver.registerEntryAssets(subTestFile, [subDistFile])
+
+      const expectedSub = [
+        '/repo/packages/shared/util.ts',
+        '/repo/packages/web/src/from-dist.ts',
+        '/repo/packages/web/src/unscoped.ts',
+        '/repo/packages/web/src/widget.ts',
+      ]
+      assert.deepStrictEqual(resolver.getStaticEntryFiles(subTestFile).sort(), expectedSub)
+
+      const subV8Resolved = resolver.resolveCoverageEntries([
+        {
+          url: `file://${subDistFile}`,
+          offsets: [0, 12, 24, 36],
+        },
+      ])
+      assert.deepStrictEqual(subV8Resolved.sort(), expectedSub)
     })
   })
 })

@@ -657,8 +657,7 @@ class CiVisibilityExporter extends BufferingExporter {
           const gitUploadState = this.#getGitUploadState(
             repositoryUrl,
             configuration.sha,
-            configuration.gitRoot,
-            { resetFailed: true }
+            configuration.gitRoot
           )
           if (!gitUploadState.started && !gitUploadState.settled) {
             gitUploadState.started = true

@@ -2900,5 +2900,79 @@ describe('CI Visibility Exporter', () => {
       assert.strictEqual(recoveredConfig.isSuitesSkippingEnabled, true)
       assert.strictEqual(secondScope.isDone(), true)
     })
+
+    it('does not restart a failed ERR_GIT_COMMIT_UNAVAILABLE upload within the same settings fetch', async () => {
+      const uploads = []
+      sendGitMetadataRequest = (_url, _evp, repositoryUrl, cb, sha, gitRoot, onHistoryReady) => {
+        uploads.push({ repositoryUrl, sha, gitRoot, cb, onHistoryReady })
+      }
+      const exporter = new CiVisibilityExporter({
+        url,
+        env: 'test',
+        testOptimization: {
+          DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+          DD_CIVISIBILITY_ITR_ENABLED: true,
+        },
+      })
+      exporter._resolveCanUseCiVisProtocol(true)
+
+      const checkoutConfig = {
+        repositoryUrl: `https://github.com/example/single-upload-${Date.now()}.git`,
+        sha: 'e'.repeat(40),
+        branch: 'main',
+        gitRoot: '/tmp/single-upload-checkout',
+      }
+
+      const settingsScope = nock(url)
+        .post('/api/v2/libraries/tests/services/setting')
+        .delay(25)
+        .reply(200, { data: { attributes: { require_git: false, tests_skipping: true } } })
+      const skippableScope = nock(url)
+        .post('/api/v2/ci/tests/skippable')
+        .reply(200, {
+          meta: { correlation_id: 'corr-unavailable' },
+          data: [{ type: 'suite', attributes: { suite: 'fast-suite.test.js' } }],
+        })
+
+      const cfgPromise = new Promise((resolve, reject) => {
+        exporter.getLibraryConfiguration(checkoutConfig, (err, cfg) => err ? reject(err) : resolve(cfg))
+      })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(uploads.length, 1)
+
+      // Fail the upload with ERR_GIT_COMMIT_UNAVAILABLE before settings returns require_git: false.
+      const unavailableErr = Object.assign(new Error('commit unavailable'), { code: 'ERR_GIT_COMMIT_UNAVAILABLE' })
+      uploads[0].onHistoryReady()
+      uploads[0].cb(unavailableErr)
+
+      const cfg = await cfgPromise
+      assert.strictEqual(cfg.requireGit, false)
+      assert.strictEqual(cfg.isSuitesSkippingEnabled, true)
+      assert.strictEqual(settingsScope.isDone(), true)
+      // Must NOT have started a second Git upload during the same settings fetch.
+      assert.strictEqual(uploads.length, 1)
+
+      // Skippable suites must proceed immediately using the settled ERR_GIT_COMMIT_UNAVAILABLE state.
+      const suites = await new Promise((resolve, reject) => {
+        exporter.getSkippableSuites(checkoutConfig, (err, res) => err ? reject(err) : resolve(res))
+      })
+      assert.deepStrictEqual(suites, ['fast-suite.test.js'])
+      assert.strictEqual(skippableScope.isDone(), true)
+      assert.strictEqual(uploads.length, 1)
+
+      // A subsequent settings fetch still retries the previously failed Git upload.
+      const retryScope = nock(url)
+        .post('/api/v2/libraries/tests/services/setting')
+        .reply(200, { data: { attributes: { require_git: false, tests_skipping: true } } })
+      const nextCfgPromise = new Promise((resolve, reject) => {
+        exporter.getLibraryConfiguration(checkoutConfig, (err, nextCfg) => err ? reject(err) : resolve(nextCfg))
+      })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(uploads.length, 2)
+      uploads[1].onHistoryReady()
+      uploads[1].cb(null)
+      await nextCfgPromise
+      assert.strictEqual(retryScope.isDone(), true)
+    })
   })
 })
