@@ -9,6 +9,7 @@ const PACKAGE_MANAGER_REGEX = /bin[/\\](?:npm|yarn|pnpm)/
 const DEFAULT_FLUSH_INTERVAL = 10_000
 const JEST_FLUSH_INTERVAL = 0
 const VITEST_NO_WORKER_INIT_ACTIVE_ENV = 'DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE'
+const RSTEST_WORKER_ENV = 'DD_RSTEST_WORKER'
 const EXPORTER_MAP = {
   jest: exporters.JEST_WORKER,
   cucumber: exporters.CUCUMBER_WORKER,
@@ -158,11 +159,15 @@ function shouldSkipVitestWorkerInit () {
     isVitestNoWorkerInitActive()
 }
 
+function readInternalEnv (name) {
+  // eslint-disable-next-line eslint-rules/eslint-process-env
+  return process.env[name]
+}
+
 function shouldSkipRstestWorkerInit () {
-  return Boolean(getValueFromEnvSources('DD_RSTEST_WORKER'))
+  return Boolean(readInternalEnv(RSTEST_WORKER_ENV))
 }
 
 function isVitestNoWorkerInitActive () {
-  // eslint-disable-next-line eslint-rules/eslint-process-env
-  return isTrue(process.env[VITEST_NO_WORKER_INIT_ACTIVE_ENV])
+  return isTrue(readInternalEnv(VITEST_NO_WORKER_INIT_ACTIVE_ENV))
 }

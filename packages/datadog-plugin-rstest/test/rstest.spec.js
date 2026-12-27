@@ -49,10 +49,12 @@ const {
   stripFlagsFromExecArgv,
   stripFlagsFromNodeOptions,
   testErrorCh,
+  testFinishTimeCh,
   testManagementTestsCh,
   testPassCh,
   testSkipCh,
   testStartCh,
+  testSuiteErrorCh,
   testSuiteFinishCh,
   testSuiteStartCh,
   toFilesystemPath,
@@ -3431,6 +3433,357 @@ describe('datadog-plugin-rstest utilities', () => {
         assert.strictEqual(harness.recorded.tests[1].error.message, 'distinct terminal error')
       } finally {
         harness.cleanup()
+      }
+    })
+  })
+
+  describe('RstestPlugin diagnostic channel handlers', () => {
+    function createPluginHarness (exporterOverrides = {}) {
+      let spanSeq = 0
+      const startedSpans = []
+      const uploadedReports = []
+      const flushCalls = []
+      const metadataTags = []
+      const coveragePayloads = []
+
+      const makeSpan = (name, options) => {
+        const id = String(++spanSeq)
+        const tags = { ...(options?.tags || {}) }
+        const span = {
+          name,
+          tags,
+          finished: false,
+          finishTime: undefined,
+          setTag (key, value) { tags[key] = value },
+          finish (time) {
+            span.finished = true
+            span.finishTime = time
+          },
+          context () {
+            return {
+              _traceId: id,
+              _spanId: id,
+              _trace: { startTime: 0, ticks: 0, origin: '', started: [] },
+              getTag (key) { return tags[key] },
+              getTags () { return tags },
+              toTraceId () { return id },
+              toSpanId () { return id },
+            }
+          },
+        }
+        startedSpans.push(span)
+        return span
+      }
+
+      const fakeTracer = {
+        _exporter: {
+          addMetadataTags (tags, sessionId) { metadataTags.push({ tags, sessionId }) },
+          exportCoverage (payload) { coveragePayloads.push(payload) },
+          flush (cb) {
+            flushCalls.push(true)
+            cb?.()
+          },
+          uploadCoverageReport (payload, cb) {
+            uploadedReports.push(payload)
+            cb?.()
+          },
+          ...exporterOverrides,
+        },
+        startSpan: makeSpan,
+        extract () { return { _trace: { startTime: 0, ticks: 0, origin: '', started: [] } } },
+      }
+
+      const plugin = new RstestPlugin(fakeTracer, {
+        testOptimization: {},
+        tracing: {},
+      })
+      plugin.configure({ enabled: true }, false)
+      plugin.testEnvironmentMetadata = { 'test.framework': 'rstest' }
+      plugin.repositoryRoot = '/repo'
+      plugin.codeOwnersEntries = null
+      plugin.testConfiguration = { gitRoot: '/repo' }
+
+      return {
+        plugin,
+        startedSpans,
+        uploadedReports,
+        flushCalls,
+        metadataTags,
+        coveragePayloads,
+        cleanup () {
+          plugin.configure({ enabled: false }, false)
+        },
+      }
+    }
+
+    it('handles suite errors, test finish-time/pass/skip/error channels, and faulty EFD session finish', () => {
+      const harness = createPluginHarness()
+      try {
+        const sessionSpan = harness.plugin.tracer.startSpan('rstest.test_session')
+        const moduleSpan = harness.plugin.tracer.startSpan('rstest.test_module')
+        harness.plugin.testSessionSpan = sessionSpan
+        harness.plugin.testModuleSpan = moduleSpan
+
+        const suiteCtx = {
+          testSuiteAbsolutePath: '/repo/sample.test.ts',
+          frameworkVersion: '1.0.0',
+          testSessionSpan: sessionSpan,
+          testModuleSpan: moduleSpan,
+          isUnskippable: true,
+          isForcedToRun: true,
+          isCodeCoverageEnabled: true,
+          coverageLibrary: 'v8',
+          itrCorrelationId: 'corr-1',
+          isBrowserMode: true,
+          browserDriver: 'playwright',
+          browserName: 'chromium',
+          browserProjectName: 'web',
+          startTime: 100,
+        }
+        testSuiteStartCh.runStores(suiteCtx, () => {
+          const suiteSpan = suiteCtx.currentStore.testSuiteSpan
+
+          const suiteErr = new Error('suite setup crashed')
+          testSuiteErrorCh.runStores({ error: suiteErr, currentStore: suiteCtx.currentStore }, () => {})
+          assert.strictEqual(suiteSpan.tags.error, suiteErr)
+          assert.strictEqual(suiteSpan.tags['test.status'], 'fail')
+          // No-op when error or span is missing.
+          testSuiteErrorCh.runStores({ currentStore: {} }, () => {})
+
+          // Passing test using recorded finish time and EFD/ATF tags.
+          const passCtx = {
+            testName: 'passes with metadata',
+            testSuiteAbsolutePath: '/repo/sample.test.ts',
+            currentStore: suiteCtx.currentStore,
+            isRetry: true,
+            isRetryReasonEfd: true,
+            isNew: true,
+            hasDynamicName: true,
+            annotations: { mustFail: true, noAutoRetry: true },
+            isAttemptToFix: true,
+            isQuarantined: true,
+            isDisabled: true,
+            isModified: true,
+            isBrowserMode: true,
+            browserDriver: 'playwright',
+            browserName: 'chromium',
+            browserProjectName: 'web',
+            startTime: 105,
+          }
+          testStartCh.runStores(passCtx, () => {
+            const passSpan = passCtx.currentStore.span
+            testFinishTimeCh.publish({ span: passSpan, finishTime: 125 })
+            testFinishTimeCh.publish({ span: null, finishTime: 130 })
+            testPassCh.publish({
+              span: passSpan,
+              efdAbortReason: 'slow',
+              attemptToFixPassed: true,
+              finalStatus: 'pass',
+            })
+            assert.strictEqual(passSpan.finished, true)
+            assert.strictEqual(passSpan.finishTime, 125)
+            assert.strictEqual(passSpan.tags['test.status'], 'pass')
+            assert.strictEqual(passSpan.tags['test.early_flake.abort_reason'], 'slow')
+            assert.strictEqual(passSpan.tags['test.test_management.attempt_to_fix_passed'], 'true')
+            assert.strictEqual(passSpan.tags['test.final_status'], 'pass')
+            testPassCh.publish({ span: null })
+          })
+
+          // Skipped test using recorded finish time.
+          const skipCtx = {
+            testName: 'skipped test',
+            testSuiteAbsolutePath: '/repo/sample.test.ts',
+            currentStore: suiteCtx.currentStore,
+            isRetry: true,
+            isRetryReasonAtr: true,
+          }
+          testStartCh.runStores(skipCtx, () => {
+            const skipSpan = skipCtx.currentStore.span
+            testFinishTimeCh.publish({ span: skipSpan, finishTime: 140 })
+            testSkipCh.publish({
+              span: skipSpan,
+              skipReason: 'Disabled by Datadog Test Management',
+              finalStatus: 'skip',
+            })
+            assert.strictEqual(skipSpan.finished, true)
+            assert.strictEqual(skipSpan.finishTime, 140)
+            assert.strictEqual(skipSpan.tags['test.status'], 'skip')
+            assert.strictEqual(skipSpan.tags['test.skip_reason'], 'Disabled by Datadog Test Management')
+            assert.strictEqual(skipSpan.tags['test.final_status'], 'skip')
+            testSkipCh.publish({ span: null })
+          })
+
+          // Failing test with full retry/suppression metadata.
+          const errCtx = {
+            testName: 'failing test',
+            testSuiteAbsolutePath: '/repo/sample.test.ts',
+            currentStore: suiteCtx.currentStore,
+            isRetry: true,
+            isRetryReasonAttemptToFix: true,
+          }
+          testStartCh.runStores(errCtx, () => {
+            const errSpan = errCtx.currentStore.span
+            const testErr = new Error('boom')
+            testFinishTimeCh.publish({ span: errSpan, finishTime: 160 })
+            testErrorCh.publish({
+              span: errSpan,
+              error: testErr,
+              efdAbortReason: 'faulty',
+              hasFailedAllRetries: true,
+              attemptToFixPassed: false,
+              failureSuppressionReason: 'quarantine',
+              finalStatus: 'fail',
+            })
+            assert.strictEqual(errSpan.finished, true)
+            assert.strictEqual(errSpan.finishTime, 160)
+            assert.strictEqual(errSpan.tags['test.status'], 'fail')
+            assert.strictEqual(errSpan.tags.error, testErr)
+            assert.strictEqual(errSpan.tags['test.early_flake.abort_reason'], 'faulty')
+            assert.strictEqual(errSpan.tags['test.has_failed_all_retries'], 'true')
+            assert.strictEqual(errSpan.tags['test.test_management.attempt_to_fix_passed'], 'false')
+            assert.strictEqual(errSpan.tags['test.failure_suppression_reason'], 'quarantine')
+            assert.strictEqual(errSpan.tags['test.final_status'], 'fail')
+            testErrorCh.publish({ span: null })
+          })
+
+          // External retry reason fallback when isRetry is set with no specific reason flag.
+          const extRetryCtx = {
+            testName: 'external retry test',
+            testSuiteAbsolutePath: '/repo/sample.test.ts',
+            currentStore: suiteCtx.currentStore,
+            isRetry: true,
+          }
+          testStartCh.runStores(extRetryCtx, () => {
+            const extSpan = extRetryCtx.currentStore.span
+            assert.strictEqual(extSpan.tags['test.retry_reason'], 'external')
+            testPassCh.publish({ span: extSpan, finishTime: 165 })
+          })
+
+          // Suite finish with empty coverageFiles triggers TELEMETRY_CODE_COVERAGE_EMPTY and flush.
+          let suiteDone = false
+          testSuiteFinishCh.publish({
+            testSuiteSpan: suiteSpan,
+            status: 'fail',
+            coverageFiles: [],
+            coverageLibrary: 'v8',
+            testSuiteAbsolutePath: '/repo/sample.test.ts',
+            repositoryRoot: '/repo',
+            finishTime: 170,
+            deferFlush: false,
+            onDone: () => { suiteDone = true },
+          })
+          assert.strictEqual(suiteDone, true)
+          assert.strictEqual(harness.coveragePayloads.length, 1)
+        })
+
+        // Session finish with faulty EFD, requestErrorTags, empty reason, and session error.
+        let sessionDone = false
+        const sessionErr = new Error('session error')
+        sessionFinishCh.publish({
+          testSessionSpan: sessionSpan,
+          testModuleSpan: moduleSpan,
+          status: 'fail',
+          error: sessionErr,
+          isEarlyFlakeDetectionEnabled: true,
+          isEarlyFlakeDetectionFaulty: true,
+          isTestManagementTestsEnabled: true,
+          requestErrorTags: { 'test.custom_error': 'true' },
+          testSessionEmptyReason: 'no_tests',
+          onDone: () => { sessionDone = true },
+        })
+        assert.strictEqual(sessionDone, true)
+        assert.strictEqual(sessionSpan.tags['test.early_flake.enabled'], 'true')
+        assert.strictEqual(sessionSpan.tags['test.early_flake.abort_reason'], 'faulty')
+        assert.strictEqual(sessionSpan.tags['test.test_management.enabled'], 'true')
+        assert.strictEqual(sessionSpan.tags['test.custom_error'], 'true')
+        assert.strictEqual(sessionSpan.tags.error, sessionErr)
+        assert.strictEqual(moduleSpan.tags.error, sessionErr)
+      } finally {
+        harness.cleanup()
+      }
+    })
+
+    it('handles ci:rstest:coverage-report across disabled, fallback, empty, unmatched, and matched reports', () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-rstest-cov-handler-'))
+      const harness = createPluginHarness()
+      try {
+        const covDir = path.join(tmpRoot, 'coverage')
+        fs.mkdirSync(covDir, { recursive: true })
+        const lcovPath = path.join(covDir, 'lcov.info')
+        const coberturaPath = path.join(covDir, 'cobertura-coverage.xml')
+        fs.writeFileSync(lcovPath, 'TN:\nSF:src/a.js\nDA:1,1\nend_of_record\n')
+        fs.writeFileSync(coberturaPath, '<?xml version="1.0"?><coverage></coverage>\n')
+
+        // Disabled upload (and omitted onDone fallback) does nothing.
+        coverageReportCh.publish({
+          rootDir: tmpRoot,
+          generatedFiles: [lcovPath],
+          isCoverageReportUploadEnabled: false,
+        })
+        assert.strictEqual(harness.uploadedReports.length, 0)
+
+        // Non-array generatedFiles delegates to base CiPlugin#uploadCoverageReports.
+        const delegatedCalls = []
+        const originalUploadCoverageReports = harness.plugin.uploadCoverageReports
+        harness.plugin.uploadCoverageReports = (args) => {
+          delegatedCalls.push(args)
+          args.onDone?.()
+        }
+        let fallbackDone = false
+        coverageReportCh.publish({
+          rootDir: tmpRoot,
+          generatedFiles: undefined,
+          isCoverageReportUploadEnabled: true,
+          testEnvironmentMetadata: { 'git.commit.sha': 'abc' },
+          onDone: () => { fallbackDone = true },
+        })
+        harness.plugin.uploadCoverageReports = originalUploadCoverageReports
+        assert.strictEqual(fallbackDone, true)
+        assert.strictEqual(delegatedCalls.length, 1)
+        assert.strictEqual(delegatedCalls[0].rootDir, tmpRoot)
+
+        // Empty generatedFiles completes immediately without uploading.
+        let emptyDone = false
+        coverageReportCh.publish({
+          rootDir: tmpRoot,
+          generatedFiles: [],
+          isCoverageReportUploadEnabled: true,
+          onDone: () => { emptyDone = true },
+        })
+        assert.strictEqual(emptyDone, true)
+        assert.strictEqual(harness.uploadedReports.length, 0)
+
+        // Unmatched generatedFiles filters out stale reports and skips upload.
+        let unmatchedDone = false
+        coverageReportCh.publish({
+          rootDir: tmpRoot,
+          generatedFiles: [path.join(tmpRoot, 'coverage', 'nonexistent.info')],
+          isCoverageReportUploadEnabled: true,
+          onDone: () => { unmatchedDone = true },
+        })
+        assert.strictEqual(unmatchedDone, true)
+        assert.strictEqual(harness.uploadedReports.length, 0)
+
+        // Matching discovered reports upload sequentially with run-scoped metadata.
+        let matchedDone = false
+        const scopedMeta = { 'git.commit.sha': 'def456' }
+        coverageReportCh.publish({
+          rootDir: tmpRoot,
+          generatedFiles: [realpath(lcovPath), realpath(coberturaPath)],
+          isCoverageReportUploadEnabled: true,
+          testEnvironmentMetadata: scopedMeta,
+          onDone: () => { matchedDone = true },
+        })
+        assert.strictEqual(matchedDone, true)
+        assert.strictEqual(harness.uploadedReports.length, 2)
+        assert.deepStrictEqual(
+          harness.uploadedReports.map(r => r.filePath).sort(),
+          [realpath(lcovPath), realpath(coberturaPath)].sort()
+        )
+        assert.strictEqual(harness.uploadedReports[0].testEnvironmentMetadata, scopedMeta)
+      } finally {
+        harness.cleanup()
+        fs.rmSync(tmpRoot, { recursive: true, force: true })
       }
     })
   })

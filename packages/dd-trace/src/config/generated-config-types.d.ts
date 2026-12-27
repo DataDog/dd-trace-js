@@ -163,7 +163,6 @@ export interface GeneratedConfig {
   DD_PROFILING_V8_PROFILER_BUG_WORKAROUND: boolean;
   DD_PROFILING_WALLTIME_ENABLED: boolean | undefined;
   DD_ROOT_JS_SESSION_ID: string | undefined;
-  DD_RSTEST_WORKER: string | undefined;
   DD_RUNTIME_METRICS_FLUSH_INTERVAL: number;
   DD_SPAN_SAMPLING_RULES_FILE: string | undefined;
   DD_TELEMETRY_FORWARDER_PATH: string | undefined;
@@ -905,7 +904,6 @@ export interface GeneratedEnvVarConfig {
   DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: number;
   DD_REMOTE_CONFIGURATION_ENABLED: boolean;
   DD_ROOT_JS_SESSION_ID: string | undefined;
-  DD_RSTEST_WORKER: string | undefined;
   DD_RUNTIME_METRICS_ENABLED: boolean;
   DD_RUNTIME_METRICS_EVENT_LOOP_ENABLED: boolean;
   DD_RUNTIME_METRICS_FLUSH_INTERVAL: number;

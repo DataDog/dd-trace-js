@@ -2035,13 +2035,6 @@
         "default": "5.0"
       }
     ],
-    "DD_RSTEST_WORKER": [
-      {
-        "implementation": "A",
-        "type": "string",
-        "default": null
-      }
-    ],
     "DD_RUNTIME_METRICS_ENABLED": [
       {
         "implementation": "A",

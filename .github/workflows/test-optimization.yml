@@ -751,7 +751,7 @@ jobs:
         with:
           version: ${{ matrix.version }}
       - uses: ./.github/actions/install
-      - run: npm run test:unit:plugins
+      - run: npm run test:unit:plugins:ci
         env:
           PLUGINS: rstest
       - run: npm run test:integration:rstest:coverage

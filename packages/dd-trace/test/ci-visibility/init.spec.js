@@ -294,6 +294,7 @@ describe('Test Optimization initialization', () => {
     for (const extraEnv of [
       { DD_CIVISIBILITY_ENABLED: 'false' },
       { DD_AGENTLESS_ENABLED: 'true', DD_API_KEY: '', DATADOG_API_KEY: '' },
+      { DD_RSTEST_WORKER: '1' },
     ]) {
       const result = spawnSync(process.execPath, ['-e', script], {
         encoding: 'utf8',
@@ -305,6 +306,38 @@ describe('Test Optimization initialization', () => {
       })
 
       assert.strictEqual(result.status, 0, result.stderr)
+    }
+  })
+
+  it('skips initialization in Rstest workers without registering DD_RSTEST_WORKER in supported configs', () => {
+    const originalRstestWorker = process.env.DD_RSTEST_WORKER
+    const tracer = { init: sinon.stub(), use: sinon.stub() }
+    process.env.DD_RSTEST_WORKER = '1'
+
+    try {
+      const exported = proxyquire('../../../../ci/init', {
+        '../packages/dd-trace': tracer,
+        '../packages/dd-trace/src/config/helper': {
+          getEnvironmentVariable: () => undefined,
+          getValueFromEnvSources: (name, skipDefault) => {
+            if (name === 'DD_RSTEST_WORKER') {
+              throw new Error('DD_RSTEST_WORKER should be read as an internal env var')
+            }
+            return skipDefault
+          },
+        },
+        '../packages/dd-trace/src/log': { debug: sinon.stub() },
+      })
+
+      sinon.assert.notCalled(tracer.init)
+      assert.notStrictEqual(exported, tracer)
+      assertNoopTracerInterface(exported)
+    } finally {
+      if (originalRstestWorker === undefined) {
+        delete process.env.DD_RSTEST_WORKER
+      } else {
+        process.env.DD_RSTEST_WORKER = originalRstestWorker
+      }
     }
   })
 })
