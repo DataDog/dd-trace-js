@@ -47,7 +47,6 @@ let usesLegacyFormatName = false
 let compiledOutputRoots = []
 let nextPlanId = 0
 const planStatesById = new Map()
-const fixtureDepsByName = new Map()
 
 function isRstestPreV1 (frameworkVersion) {
   if (typeof frameworkVersion !== 'string' || !frameworkVersion) return false
@@ -1084,7 +1083,18 @@ function getEffectiveProjectDefaults (api, config, testPath) {
   return { retry, repeats }
 }
 
-function createTestPlan ({ api, config, testPath, suitePath, testName, options, fn, suiteInfo, isFails }) {
+function createTestPlan ({
+  api,
+  config,
+  testPath,
+  suitePath,
+  testName,
+  options,
+  fn,
+  suiteInfo,
+  isFails,
+  fixtureDeps,
+}) {
   const annotations = readAnnotations(fn, suiteInfo.annotations)
   const tmInfo = lookupTestManagement(config, suitePath, testName)
   const isAttemptToFix = Boolean(
@@ -1172,6 +1182,7 @@ function createTestPlan ({ api, config, testPath, suitePath, testName, options, 
       annotations,
       isFails,
       afterEachScopes: suiteInfo.afterEachScopes,
+      fixtureDeps,
       efdPolicy: config.earlyFlakeDetectionRetryPolicy,
       overrideRetry: 0,
       overrideRepeats: efdSchedulingCount,
@@ -1526,6 +1537,7 @@ function createParameterizedRegistrar ({
         fn: parsed.fn,
         suiteInfo,
         isFails: Boolean(flags.isFails),
+        fixtureDeps: flags.fixtureDeps,
       })
 
       if (plan.mode === 'disabled') {
@@ -1760,21 +1772,31 @@ function extractFixtureDeps (fn) {
   return deps
 }
 
-function isFixtureNeededByTeardown (planState, fixtureName) {
-  if (!fixtureName || !Array.isArray(planState?.plan?.afterEachScopes)) return false
+function isFixtureNeededByTeardown (planState, ownerAttempt, fixtureName) {
+  if (!fixtureName) return false
   const directTeardown = new Set()
-  for (const scope of planState.plan.afterEachScopes) {
-    for (const name of scope) {
+  if (Array.isArray(planState?.plan?.afterEachScopes)) {
+    for (const scope of planState.plan.afterEachScopes) {
+      for (const name of scope) {
+        if (name === fixtureName) return true
+        directTeardown.add(name)
+      }
+    }
+  }
+  if (ownerAttempt?.returnedCleanupFixtures) {
+    for (const name of ownerAttempt.returnedCleanupFixtures) {
       if (name === fixtureName) return true
       directTeardown.add(name)
     }
   }
   if (directTeardown.size === 0) return false
+  const fixtureDepsMap = planState?.plan?.fixtureDeps
+  if (!fixtureDepsMap) return false
   const visited = new Set(directTeardown)
   const queue = [...directTeardown]
   while (queue.length > 0) {
     const current = queue.shift()
-    const deps = fixtureDepsByName.get(current)
+    const deps = fixtureDepsMap.get(current)
     if (!deps) continue
     for (const dep of deps) {
       if (dep === fixtureName) return true
@@ -1804,7 +1826,9 @@ function shouldBypassFixtureSetup (planState, ownerAttempt, fixtureDeps, fixture
     }
     return true
   }
-  return Boolean(ownerAttempt.skipPendingSetupFixtures && !isFixtureNeededByTeardown(planState, fixtureName))
+  return Boolean(
+    ownerAttempt.skipPendingSetupFixtures && !isFixtureNeededByTeardown(planState, ownerAttempt, fixtureName)
+  )
 }
 
 function handleFixtureError (planState, ownerAttempt, task, taskMeta, err, isCleanup, fixtureName) {
@@ -1901,12 +1925,19 @@ function handleFixtureError (planState, ownerAttempt, task, taskMeta, err, isCle
   throw err
 }
 
-function wrapUseFixtureFn (fn, fixtureName) {
+function recordFixtureDeps (fixtureDepsMap, fixtureName, fixtureDeps) {
+  if (!fixtureDepsMap || !fixtureName) return
+  if (Array.isArray(fixtureDeps)) {
+    fixtureDepsMap.set(fixtureName, new Set(fixtureDeps))
+  } else {
+    fixtureDepsMap.delete(fixtureName)
+  }
+}
+
+function wrapUseFixtureFn (fn, fixtureName, fixtureDepsMap = null) {
   if (typeof fn !== 'function' || fn[WRAPPED_SYMBOL]) return fn
   const fixtureDeps = extractFixtureDeps(fn)
-  if (fixtureName && Array.isArray(fixtureDeps)) {
-    fixtureDepsByName.set(fixtureName, new Set(fixtureDeps))
-  }
+  recordFixtureDeps(fixtureDepsMap, fixtureName, fixtureDeps)
   const wrapped = function (...args) {
     const contextArg = getContextArg(args, 0)
     const task = getActiveTask(args, 0)
@@ -1952,12 +1983,10 @@ function wrapUseFixtureFn (fn, fixtureName) {
   return preserveFnSignature(wrapped, fn)
 }
 
-function wrapNamedFixtureFn (fn, fixtureName) {
+function wrapNamedFixtureFn (fn, fixtureName, fixtureDepsMap = null) {
   if (typeof fn !== 'function' || fn[WRAPPED_SYMBOL]) return fn
   const fixtureDeps = extractFixtureDeps(fn)
-  if (fixtureName && Array.isArray(fixtureDeps)) {
-    fixtureDepsByName.set(fixtureName, new Set(fixtureDeps))
-  }
+  recordFixtureDeps(fixtureDepsMap, fixtureName, fixtureDeps)
   const wrapped = function (...args) {
     const contextArg = getContextArg(args, 0)
     const task = getActiveTask(args, 0)
@@ -2015,9 +2044,9 @@ function wrapNamedFixtureFn (fn, fixtureName) {
   return preserveFnSignature(wrapped, fn)
 }
 
-function wrapExtendFixtureArgs (modArgs) {
+function wrapExtendFixtureArgs (modArgs, fixtureDepsMap = null) {
   if (modArgs.length === 2 && typeof modArgs[0] === 'string' && typeof modArgs[1] === 'function') {
-    return [modArgs[0], wrapNamedFixtureFn(modArgs[1], modArgs[0])]
+    return [modArgs[0], wrapNamedFixtureFn(modArgs[1], modArgs[0], fixtureDepsMap)]
   }
   if (modArgs.length === 1 && modArgs[0] && typeof modArgs[0] === 'object' && !Array.isArray(modArgs[0])) {
     const fixtures = modArgs[0]
@@ -2025,15 +2054,16 @@ function wrapExtendFixtureArgs (modArgs) {
     for (const key of Object.keys(fixtures)) {
       const value = fixtures[key]
       if (typeof value === 'function') {
-        wrappedFixtures[key] = wrapUseFixtureFn(value, key)
+        wrappedFixtures[key] = wrapUseFixtureFn(value, key, fixtureDepsMap)
       } else if (
         Array.isArray(value) &&
         typeof value[0] === 'function' &&
         value[1]?.scope !== 'file' &&
         value[1]?.scope !== 'worker'
       ) {
-        wrappedFixtures[key] = [wrapUseFixtureFn(value[0], key), ...value.slice(1)]
+        wrappedFixtures[key] = [wrapUseFixtureFn(value[0], key, fixtureDepsMap), ...value.slice(1)]
       } else {
+        if (fixtureDepsMap) fixtureDepsMap.delete(key)
         wrappedFixtures[key] = value
       }
     }
@@ -2071,6 +2101,7 @@ function wrapTestCallable (origFn, api, config, suiteStack, flags = {}, callRece
       fn: parsed.fn,
       suiteInfo,
       isFails: Boolean(flags.isFails),
+      fixtureDeps: flags.fixtureDeps,
     })
 
     if (plan.mode === 'disabled') {
@@ -2116,8 +2147,12 @@ function wrapTestCallable (origFn, api, config, suiteStack, flags = {}, callRece
       }
       if (prop === 'extend') {
         return (...modArgs) => {
-          const derived = value.apply(origFn, wrapExtendFixtureArgs(modArgs))
-          return wrapTestCallable(derived, api, config, suiteStack, flags, derived)
+          const nextFixtureDeps = new Map(flags.fixtureDeps || undefined)
+          const derived = value.apply(origFn, wrapExtendFixtureArgs(modArgs, nextFixtureDeps))
+          return wrapTestCallable(derived, api, config, suiteStack, {
+            ...flags,
+            fixtureDeps: nextFixtureDeps,
+          }, derived)
         }
       }
       if (prop === 'runIf' || prop === 'skipIf') {
@@ -2594,13 +2629,28 @@ function wrapLifecycleHook (origHook, isBeforeEach, afterEachTracking = null) {
       } catch (err) {
         return handleBeforeEachError(planState, ownerAttempt, task, taskMeta, err)
       }
+      const recordReturnedCleanup = (cleanupFn) => {
+        if (typeof cleanupFn !== 'function') return cleanupFn
+        if (ownerAttempt) {
+          const cleanupDeps = extractFixtureDeps(cleanupFn)
+          if (Array.isArray(cleanupDeps) && cleanupDeps.length > 0) {
+            if (!ownerAttempt.returnedCleanupFixtures) {
+              ownerAttempt.returnedCleanupFixtures = new Set()
+            }
+            for (const dep of cleanupDeps) {
+              ownerAttempt.returnedCleanupFixtures.add(dep)
+            }
+          }
+        }
+        return wrapAfterEachCallback(cleanupFn)
+      }
       if (result && typeof result.then === 'function') {
         return result.then(
-          resolved => (typeof resolved === 'function' ? wrapAfterEachCallback(resolved) : resolved),
+          resolved => recordReturnedCleanup(resolved),
           err => handleBeforeEachError(planState, ownerAttempt, task, taskMeta, err)
         )
       }
-      return typeof result === 'function' ? wrapAfterEachCallback(result) : result
+      return recordReturnedCleanup(result)
     }
     return origHook.call(this, preserveFnSignature(wrappedCallback, fn), ...rest)
   }

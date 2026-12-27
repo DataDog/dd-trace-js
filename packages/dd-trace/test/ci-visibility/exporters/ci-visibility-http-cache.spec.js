@@ -753,4 +753,39 @@ describe('CI Visibility Exporter Test Optimization HTTP cache', () => {
     assert.deepStrictEqual(tmTests, otherTmResponse.data.attributes.modules)
     assert.strictEqual(scope.isDone(), true)
   })
+
+  it('matches symlinked gitRoot paths against the canonicalized HTTP cache cwd', async () => {
+    const symlinkParent = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-js-exporter-http-cache-link-'))
+    const symlinkRoot = path.join(symlinkParent, 'repo-link')
+    try {
+      try {
+        fs.symlinkSync(tmpRoot, symlinkRoot, 'dir')
+      } catch (err) {
+        if (err && (err.code === 'EPERM' || err.code === 'EACCES')) return
+        throw err
+      }
+
+      const settingsScope = nock(url)
+        .post('/api/v2/libraries/tests/services/setting')
+        .reply(500, {})
+
+      const exporter = new CiVisibilityExporter({
+        url,
+        testOptimization: ALL_FEATURE_GATES_ENABLED,
+      })
+      exporter._resolveCanUseCiVisProtocol(true)
+
+      const resolved = await new Promise((resolve, reject) => {
+        exporter.getLibraryConfiguration({
+          repositoryUrl: 'https://github.com/example/host-repo.git',
+          sha: 'a'.repeat(40),
+          gitRoot: symlinkRoot,
+        }, (err, cfg) => err ? reject(err) : resolve(cfg))
+      })
+      assert.strictEqual(resolved.isCodeCoverageEnabled, true)
+      assert.strictEqual(settingsScope.isDone(), false)
+    } finally {
+      fs.rmSync(symlinkParent, { recursive: true, force: true })
+    }
+  })
 })

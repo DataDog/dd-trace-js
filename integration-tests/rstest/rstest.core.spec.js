@@ -4051,7 +4051,7 @@ test.each([{}, { label: 'present' }])('missing $label', ({ label }) => {
   include: ['rstest-fixtures/efd-fixture.test.mjs'],
 }\n`,
         'efd-fixture.test.mjs': `import fs from 'node:fs'
-import { afterEach, describe, expect, test } from '@rstest/core'
+import { afterEach, beforeEach, describe, expect, test } from '@rstest/core'
 
 const events = []
 const record = (ev) => {
@@ -4086,10 +4086,23 @@ const withTransientFixture = test.extend({
     await use('body-ok')
     record('body-only-cleanup')
   },
-  teardownTool: async ({}, use) => {
-    record('teardown-tool-setup')
-    await use('tool-ok')
+  teardownDep: async ({}, use) => {
+    record('teardown-dep-setup')
+    await use('dep-ok')
+    record('teardown-dep-cleanup')
+  },
+  teardownTool: async ({ teardownDep }, use) => {
+    record('teardown-tool-setup-' + String(teardownDep))
+    await use('tool-' + String(teardownDep))
     record('teardown-tool-cleanup')
+  },
+})
+
+// A sibling test.extend defining the same fixture name without teardownDep must not
+// clobber withTransientFixture's transitive teardown dependencies.
+test.extend({
+  teardownTool: async ({}, use) => {
+    await use('other-tool')
   },
 })
 
@@ -4102,9 +4115,57 @@ describe('fixture teardown scope', () => {
     record('after-each-' + String(teardownTool))
   })
 
-  withTransientFixture('new test with transient fixture failure', ({ dependent, bodyOnlyTool }) => {
-    expect(dependent).toBe('dep-ready')
-    expect(bodyOnlyTool).toBe('body-ok')
+  withTransientFixture(
+    'new test with transient fixture failure',
+    ({ dependent, bodyOnlyTool }) => {
+      expect(dependent).toBe('dep-ready')
+      expect(bodyOnlyTool).toBe('body-ok')
+    }
+  )
+})
+
+let hookFixtureCalls = 0
+const withHookTransientFixture = test.extend({
+  hookResource: async ({}, use) => {
+    hookFixtureCalls++
+    record('hook-resource-setup-' + hookFixtureCalls)
+    if (hookFixtureCalls === 1) {
+      throw new Error('transient hook fixture boom')
+    }
+    await use('hook-ready')
+  },
+  syncCleanupTool: async ({}, use) => {
+    record('sync-cleanup-tool-setup')
+    await use('sync-ok')
+    record('sync-cleanup-tool-cleanup')
+  },
+  asyncCleanupTool: async ({}, use) => {
+    record('async-cleanup-tool-setup')
+    await use('async-ok')
+    record('async-cleanup-tool-cleanup')
+  },
+})
+
+describe('beforeEach returned cleanup fixture scope', () => {
+  beforeEach(() => {
+    return ({ syncCleanupTool }) => {
+      record('before-each-sync-cleanup-' + String(syncCleanupTool))
+    }
+  })
+
+  beforeEach(async () => {
+    await Promise.resolve()
+    return ({ asyncCleanupTool }) => {
+      record('before-each-async-cleanup-' + String(asyncCleanupTool))
+    }
+  })
+
+  beforeEach(({ hookResource }) => {
+    record('before-each-hook-resource-' + String(hookResource))
+  })
+
+  withHookTransientFixture('new test with beforeEach cleanup fixtures', () => {
+    expect(true).toBe(true)
   })
 })
 `,
@@ -4148,7 +4209,12 @@ describe('fixture teardown scope', () => {
         `Already-started outer fixture must clean up on every attempt: ${JSON.stringify(fixtureEvents)}`
       )
       assert.strictEqual(
-        fixtureEvents.filter(e => e === 'after-each-tool-ok').length,
+        fixtureEvents.filter(e => e === 'teardown-dep-setup').length,
+        3,
+        `Transitive teardown dep must stay scoped to owning extend: ${JSON.stringify(fixtureEvents)}`
+      )
+      assert.strictEqual(
+        fixtureEvents.filter(e => e === 'after-each-tool-dep-ok').length,
         3,
         `Independent afterEach teardown fixture must initialize on every attempt: ${JSON.stringify(fixtureEvents)}`
       )
@@ -4156,6 +4222,16 @@ describe('fixture teardown scope', () => {
         fixtureEvents.filter(e => e === 'teardown-tool-cleanup').length,
         3,
         `Independent afterEach teardown fixture must clean up on every attempt: ${JSON.stringify(fixtureEvents)}`
+      )
+      assert.strictEqual(
+        fixtureEvents.filter(e => e === 'before-each-sync-cleanup-sync-ok').length,
+        3,
+        `Sync beforeEach returned cleanup fixture must initialize on every attempt: ${JSON.stringify(fixtureEvents)}`
+      )
+      assert.strictEqual(
+        fixtureEvents.filter(e => e === 'before-each-async-cleanup-async-ok').length,
+        3,
+        `Async beforeEach returned cleanup fixture must initialize on every attempt: ${JSON.stringify(fixtureEvents)}`
       )
     })
 

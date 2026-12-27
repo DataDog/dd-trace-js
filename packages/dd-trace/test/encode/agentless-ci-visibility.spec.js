@@ -1102,6 +1102,120 @@ describe('agentless-ci-visibility-encode', () => {
       assert.deepStrictEqual(payload.metadata.test_levels, sharedLevels)
       assert.deepStrictEqual(payload.metadata.test, sharedCaps)
     })
+
+    it('keeps buffered unregistered test events on global metadata when a new session registers', () => {
+      const flushedPayloads = []
+      const realFlushingWriter = {
+        flush () {
+          if (localEncoder.count() > 0) {
+            flushedPayloads.push(msgpack.decode(localEncoder.makePayload(), { useBigInt64: true }))
+          }
+        },
+      }
+      const localEncoder = new AgentlessCiVisibilityEncoder(realFlushingWriter, { tags: {} })
+
+      // Global metadata has no test_levels entry; encode an unregistered manual test event first.
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: {
+          'test.name': 'manual-test',
+        },
+      }])
+
+      // Registering the next session must defer applying its metadata until its first event arrives.
+      const sessionB = '5005'
+      localEncoder.addMetadataTags({
+        test_levels: {
+          'test.command': 'rstest run',
+        },
+        test: {
+          '_dd.library_capabilities.auto_test_retries': '1',
+        },
+      }, sessionB)
+
+      assert.strictEqual(flushedPayloads.length, 0)
+
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: {
+          test_session_id: sessionB,
+          'test.name': 'rstest-case',
+        },
+      }])
+
+      assert.strictEqual(flushedPayloads.length, 1)
+      assert.strictEqual(flushedPayloads[0].metadata.test_levels, undefined)
+      assert.strictEqual(flushedPayloads[0].metadata.test, undefined)
+      assert.strictEqual(flushedPayloads[0].events[0].content.meta['test.name'], 'manual-test')
+
+      const sessionPayload = msgpack.decode(localEncoder.makePayload(), { useBigInt64: true })
+      assert.strictEqual(sessionPayload.metadata.test_levels['test.command'], 'rstest run')
+      assert.deepStrictEqual(sessionPayload.metadata.test, {
+        '_dd.library_capabilities.auto_test_retries': '1',
+      })
+      assert.strictEqual(sessionPayload.events[0].content.meta['test.name'], 'rstest-case')
+    })
+
+    it('preserves active session metadata when non-test APM spans are encoded', () => {
+      const flushedPayloads = []
+      const realFlushingWriter = {
+        flush () {
+          if (localEncoder.count() > 0) {
+            flushedPayloads.push(msgpack.decode(localEncoder.makePayload(), { useBigInt64: true }))
+          }
+        },
+      }
+      const localEncoder = new AgentlessCiVisibilityEncoder(realFlushingWriter, { tags: {} })
+
+      const sessionA = '6006'
+      localEncoder.addMetadataTags({
+        test_levels: {
+          'test.command': 'vitest run',
+          'test_session.name': 'my-test-session-name',
+        },
+      }, sessionA)
+
+      // Early non-test APM span (e.g. vitest-early-span) encoded before capabilities arrive.
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'custom',
+        name: 'vitest.early.span',
+        meta: {},
+      }])
+
+      localEncoder.addMetadataTags({
+        test: {
+          '_dd.library_capabilities.auto_test_retries': '1',
+        },
+      }, sessionA)
+
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'test',
+        meta: {
+          test_session_id: sessionA,
+          'test.name': 'vitest-case',
+        },
+      }])
+
+      // Another non-test APM span encoded while the session is active must not wipe metadata.test.
+      localEncoder.encode([{
+        ...trace[0],
+        type: 'http',
+        name: 'http.request',
+        meta: {},
+      }])
+
+      assert.strictEqual(flushedPayloads.length, 0)
+      const payload = msgpack.decode(localEncoder.makePayload(), { useBigInt64: true })
+      assert.strictEqual(payload.events.length, 3)
+      assert.strictEqual(payload.metadata.test_levels['test.command'], 'vitest run')
+      assert.deepStrictEqual(payload.metadata.test, {
+        '_dd.library_capabilities.auto_test_retries': '1',
+      })
+    })
   })
 
   it('does not pin previous _stringBytes buffers in the cache after a resize', () => {

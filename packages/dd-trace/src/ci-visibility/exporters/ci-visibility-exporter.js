@@ -1,5 +1,6 @@
 'use strict'
 
+const fs = require('node:fs')
 const { hostname: getHostname } = require('node:os')
 const path = require('node:path')
 const URL = require('url').URL
@@ -216,14 +217,36 @@ function hasExplicitCheckoutIdentity (configuration) {
   return Boolean(configuration?.repositoryUrl || configuration?.sha || configuration?.gitRoot)
 }
 
+function canonicalizeDirPath (dirPath) {
+  if (!dirPath) return ''
+  const resolved = path.resolve(dirPath)
+  try {
+    return fs.realpathSync(resolved)
+  } catch {
+    const suffix = []
+    let current = resolved
+    while (true) {
+      const parent = path.dirname(current)
+      if (parent === current) return resolved
+      suffix.unshift(path.basename(current))
+      current = parent
+      try {
+        return path.join(fs.realpathSync(current), ...suffix)
+      } catch {
+        // Keep walking up to the nearest existing ancestor.
+      }
+    }
+  }
+}
+
 function getCheckoutScopeKey (repositoryUrl, sha, gitRoot) {
-  return JSON.stringify([repositoryUrl || '', sha || '', gitRoot ? path.resolve(gitRoot) : ''])
+  return JSON.stringify([repositoryUrl || '', sha || '', canonicalizeDirPath(gitRoot)])
 }
 
 function isPathWithinOrSame (dirA, dirB) {
   if (!dirA || !dirB) return false
-  const resolvedA = path.resolve(dirA)
-  const resolvedB = path.resolve(dirB)
+  const resolvedA = canonicalizeDirPath(dirA)
+  const resolvedB = canonicalizeDirPath(dirB)
   if (resolvedA === resolvedB) return true
   const relAB = path.relative(resolvedA, resolvedB)
   if (relAB && !relAB.startsWith('..') && !path.isAbsolute(relAB)) return true
@@ -379,7 +402,7 @@ class CiVisibilityExporter extends BufferingExporter {
       if (
         configuration?.gitRoot &&
         this.#httpCacheCheckoutScope.gitRoot &&
-        path.resolve(configuration.gitRoot) !== this.#httpCacheCheckoutScope.gitRoot
+        canonicalizeDirPath(configuration.gitRoot) !== this.#httpCacheCheckoutScope.gitRoot
       ) {
         return false
       }
@@ -389,7 +412,7 @@ class CiVisibilityExporter extends BufferingExporter {
 
   #recordHttpCacheCheckoutScope (configuration) {
     if (!hasExplicitCheckoutIdentity(configuration)) return
-    const resolvedGitRoot = configuration.gitRoot ? path.resolve(configuration.gitRoot) : undefined
+    const resolvedGitRoot = configuration.gitRoot ? canonicalizeDirPath(configuration.gitRoot) : undefined
     if (!this.#httpCacheCheckoutScope) {
       this.#httpCacheCheckoutScope = {
         repositoryUrl: configuration.repositoryUrl,
@@ -726,8 +749,10 @@ class CiVisibilityExporter extends BufferingExporter {
         }))
     const gitUploadState = this.#getGitUploadState(repositoryUrl, configuration.sha, configuration.gitRoot)
     if (!canUseCachedSkippableSuites && (filteredConfig.requireGit || isFilesystemCache)) {
-      gitUploadState.started = true
-      this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
+      if (!gitUploadState.started && !gitUploadState.settled) {
+        gitUploadState.started = true
+        this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
+      }
     } else {
       gitUploadState.resolve()
     }

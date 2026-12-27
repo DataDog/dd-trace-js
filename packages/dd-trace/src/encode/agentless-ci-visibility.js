@@ -209,6 +209,7 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
   #sessionMetadata = new Map()
   #activeSessionId
   #sessionMetadataApplied = false
+  #hasBufferedUnregisteredTestEvent = false
 
   constructor (writer, { tags }) {
     super(writer, INTAKE_SOFT_LIMIT)
@@ -252,6 +253,14 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
         clearedMap.delete(target)
       }
     }
+  }
+
+  #traceHasTestEvent (trace) {
+    if (!Array.isArray(trace)) return false
+    for (let i = 0; i < trace.length; i++) {
+      if (trace[i] && ALLOWED_CONTENT_TYPES.has(trace[i].type)) return true
+    }
+    return false
   }
 
   #getTraceSessionId (trace) {
@@ -367,7 +376,8 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
   }
 
   encode (trace) {
-    const sessionId = this.#getTraceSessionId(trace)
+    const hasTestEvent = this.#traceHasTestEvent(trace)
+    const sessionId = hasTestEvent ? this.#getTraceSessionId(trace) : undefined
     if (sessionId !== undefined && this.#sessionMetadata.has(sessionId)) {
       const sessionEntry = this.#sessionMetadata.get(sessionId)
       const metadataChanged = this.#sessionDiffersFromActive(sessionEntry)
@@ -377,12 +387,15 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
       if (this.#activeSessionId !== sessionId || metadataChanged) {
         this.#applySessionEntry(sessionEntry, sessionId)
       }
-    } else if (this.#sessionMetadataApplied) {
-      const metadataChanged = this.#globalDiffersFromActive()
-      if (metadataChanged) {
-        this.#flushIfBuffered()
+    } else if (hasTestEvent) {
+      if (this.#sessionMetadataApplied) {
+        const metadataChanged = this.#globalDiffersFromActive()
+        if (metadataChanged) {
+          this.#flushIfBuffered()
+        }
+        this.#applyGlobalMetadata()
       }
-      this.#applyGlobalMetadata()
+      this.#hasBufferedUnregisteredTestEvent = true
     }
     const result = super.encode(trace)
     if (sessionId !== undefined && this.#traceContainsSessionEnd(trace)) {
@@ -457,11 +470,17 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
 
       if (
         this._eventCount === 0 ||
-        this.#activeSessionId === undefined ||
-        this.#activeSessionId === sessionKey
+        this.#activeSessionId === sessionKey ||
+        (!this.#hasBufferedUnregisteredTestEvent && !this.#sessionMetadataApplied)
       ) {
         let conflicts = false
-        for (const { target, cleaned, clearedKeys } of normalizedTargets) {
+        const targetsToCheck = this.#activeSessionId === sessionKey
+          ? normalizedTargets
+          : Object.keys(sessionEntry.targets).map(target => {
+            const incoming = normalizedTargets.find(entry => entry.target === target)
+            return incoming || { target, cleaned: sessionEntry.targets[target], clearedKeys: [] }
+          })
+        for (const { target, cleaned, clearedKeys } of targetsToCheck) {
           const existing = this.metadataTags[target]
           const next = sessionEntry.targets[target]
           if (hasTargetMetadataConflict(
@@ -937,6 +956,7 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
   reset () {
     this._reset()
     this._eventCount = 0
+    this.#hasBufferedUnregisteredTestEvent = false
   }
 }
 
