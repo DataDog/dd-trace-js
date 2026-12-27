@@ -3786,5 +3786,42 @@ describe('datadog-plugin-rstest utilities', () => {
         fs.rmSync(tmpRoot, { recursive: true, force: true })
       }
     })
+
+    it('resolves namespaced webpack:// and rspack:// source-map paths in static and V8 coverage', () => {
+      const repoRoot = '/repo'
+      const distFile = '/repo/dist/suite.js'
+      const testFile = '/repo/tests/suite.test.ts'
+      const rawMap = JSON.stringify({
+        version: 3,
+        file: 'suite.js',
+        sources: [
+          'webpack://app/../src/lib.ts',
+          'rspack://my-service/./src/helper.ts?query=1',
+          'webpack://@scope/pkg/../src/scoped.ts',
+          'webpack://@scope/src/direct.ts',
+        ],
+        mappings: 'AAAA;ACAA;ACAA;ACAA',
+      })
+      const code = 'const a = 1\nconst b = 2\nconst c = 3\nconst d = 4\n'
+      const resolver = createSourceMapCoverageResolver(repoRoot)
+      resolver.registerAsset(distFile, code, rawMap)
+      resolver.registerEntryAssets(testFile, [distFile])
+
+      const expected = [
+        '/repo/dist/src/direct.ts',
+        '/repo/dist/src/helper.ts',
+        '/repo/src/lib.ts',
+        '/repo/src/scoped.ts',
+      ]
+      assert.deepStrictEqual(resolver.getStaticEntryFiles(testFile).sort(), expected)
+
+      const v8Resolved = resolver.resolveCoverageEntries([
+        {
+          url: `file://${distFile}`,
+          offsets: [0, 12, 24, 36],
+        },
+      ])
+      assert.deepStrictEqual(v8Resolved.sort(), expected)
+    })
   })
 })

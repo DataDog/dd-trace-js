@@ -6,6 +6,7 @@ const { getEnvironmentVariable, getValueFromEnvSources } = require('../packages/
 const { isTrue } = require('../packages/dd-trace/src/util')
 
 const PACKAGE_MANAGER_REGEX = /bin[/\\](?:npm|yarn|pnpm)/
+const RSTEST_WORKER_ENTRY_REGEX = /(?:^|[/\\])@rstest[/\\]core[/\\]dist[/\\]worker\.[cm]?js$/i
 const DEFAULT_FLUSH_INTERVAL = 10_000
 const JEST_FLUSH_INTERVAL = 0
 const VITEST_NO_WORKER_INIT_ACTIVE_ENV = 'DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE'
@@ -164,8 +165,12 @@ function readInternalEnv (name) {
   return process.env[name]
 }
 
+function isRstestWorker () {
+  return Boolean(process.argv[1] && RSTEST_WORKER_ENTRY_REGEX.test(process.argv[1]))
+}
+
 function shouldSkipRstestWorkerInit () {
-  return Boolean(readInternalEnv(RSTEST_WORKER_ENV))
+  return Boolean(readInternalEnv(RSTEST_WORKER_ENV)) && isRstestWorker()
 }
 
 function isVitestNoWorkerInitActive () {

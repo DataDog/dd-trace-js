@@ -1160,9 +1160,6 @@ module.exports = class CiPlugin extends Plugin {
 
     const hostGitRoot = this.testEnvironmentMetadata?.[GIT_CHECKOUT_ROOT]
     const targetGitRoot = getRepositoryRoot(checkoutDir)
-    if (hostGitRoot && targetGitRoot && sameCheckoutPath(hostGitRoot, targetGitRoot)) {
-      return defaultContext
-    }
     if (!hostGitRoot && !targetGitRoot && sameCheckoutPath(this.repositoryRoot, checkoutDir)) {
       return defaultContext
     }
@@ -1173,6 +1170,16 @@ module.exports = class CiPlugin extends Plugin {
       false,
       checkoutDir
     )
+    if (
+      hostGitRoot &&
+      targetGitRoot &&
+      sameCheckoutPath(hostGitRoot, targetGitRoot) &&
+      testEnvironmentMetadata[GIT_COMMIT_SHA] === this.testEnvironmentMetadata[GIT_COMMIT_SHA] &&
+      testEnvironmentMetadata[GIT_BRANCH] === this.testEnvironmentMetadata[GIT_BRANCH]
+    ) {
+      return defaultContext
+    }
+
     const repositoryRoot = testEnvironmentMetadata[GIT_CHECKOUT_ROOT] || targetGitRoot || path.resolve(checkoutDir)
     const codeOwnersEntries = getCodeOwnersFileEntries(repositoryRoot, { fallbackToCwd: false })
     const checkoutContext = this._buildCheckoutContext(testEnvironmentMetadata, repositoryRoot, codeOwnersEntries)

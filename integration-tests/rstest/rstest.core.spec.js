@@ -673,6 +673,14 @@ test('attempt to fix failing', () => {
       assert.strictEqual(atfFailRuns[1].meta[TEST_STATUS], 'fail', testOutput)
       assert.strictEqual(atfFailRuns[1].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false', testOutput)
       assert.strictEqual(atfFailRuns[1].meta[TEST_FINAL_STATUS], 'fail', testOutput)
+
+      // Verify Test Management session report and Attempt to Fix messages are emitted.
+      assert.match(testOutput, /Datadog Test Optimization: attempting to fix .*attempt to fix passing/, testOutput)
+      assert.match(testOutput, /Datadog Test Optimization: attempting to fix .*attempt to fix failing/, testOutput)
+      assert.match(testOutput, /Datadog Test Optimization\n-{50}/, testOutput)
+      assert.match(testOutput, /Attempt to fix failed: 1 of 5 execution\(s\) failed across 1 of 2 test\(s\)\./, testOutput)
+      assert.match(testOutput, /Disabled: 1 test skipped\./, testOutput)
+      assert.match(testOutput, /Quarantined: 1 test run; 1 failure did not affect the test session\./, testOutput)
     })
 
     it('suppresses exit code to 0 when only quarantined tests fail', async () => {
@@ -1504,6 +1512,51 @@ test('efd passes body then fails afterEach', () => {
       assert.strictEqual(runs.at(-1).meta[TEST_STATUS], 'fail', testOutput)
       assert.strictEqual(runs.at(-1).meta[TEST_FINAL_STATUS], 'fail', testOutput)
       assert.strictEqual(testSession.meta[TEST_STATUS], 'fail', testOutput)
+    })
+
+    it('continues EFD repeats after an early afterEach failure and passes when later repeats succeed', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        known_tests_enabled: true,
+        early_flake_detection: {
+          enabled: true,
+          slow_test_retries: { '5s': 2, '10s': 1, '30s': 0, '5m': 0 },
+          faulty_session_threshold: 100,
+        },
+      })
+      receiver.setKnownTests({ rstest: {} })
+      writeFixtureFiles(fixtureDir, {
+        'rstest.config.mjs': `export default {
+  include: ['rstest-fixtures/early-after-each-efd.test.mjs'],
+}\n`,
+        'early-after-each-efd.test.mjs': `import { afterEach, expect, test } from '@rstest/core'
+
+let hookCount = 0
+afterEach(() => {
+  hookCount++
+  if (hookCount === 1) {
+    throw new Error('transient afterEach failure on first EFD attempt')
+  }
+})
+
+test('efd recovers after first afterEach failure', () => {
+  expect(1).toBe(1)
+})
+`,
+      })
+
+      const { exitCode, payloads } = await runRstest('run --config rstest-fixtures/rstest.config.mjs')
+      assert.strictEqual(exitCode, 0, testOutput)
+
+      const events = payloads.flatMap(({ payload }) => payload.events)
+      const { testSession, tests } = assertCompleteSession(events, testOutput)
+      const runs = tests.filter(t => t.meta[TEST_NAME] === 'efd recovers after first afterEach failure')
+      assert.strictEqual(runs.length, 3, testOutput)
+      assert.strictEqual(runs[0].meta[TEST_STATUS], 'fail', testOutput)
+      assert.strictEqual(runs[1].meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(runs[2].meta[TEST_STATUS], 'pass', testOutput)
+      assert.strictEqual(runs[2].meta[TEST_FINAL_STATUS], 'pass', testOutput)
+      assert.strictEqual(testSession.meta[TEST_STATUS], 'pass', testOutput)
     })
 
     it('handles structured Error.prepareStackTrace during test registration', async () => {

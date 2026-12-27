@@ -326,6 +326,7 @@ class CiVisibilityExporter extends BufferingExporter {
      *   timeoutId: ReturnType<typeof setTimeout> | null | undefined,
      *   started: boolean,
      *   settled: boolean,
+     *   failed: boolean,
      *   historyReadyPromise: Promise<void>,
      *   resolveHistoryReady: () => void,
      *   promise: Promise<Error | undefined>,
@@ -336,6 +337,7 @@ class CiVisibilityExporter extends BufferingExporter {
       timeoutId: undefined,
       started: false,
       settled: false,
+      failed: false,
       historyReadyPromise: undefined,
       resolveHistoryReady: undefined,
       promise: undefined,
@@ -348,6 +350,7 @@ class CiVisibilityExporter extends BufferingExporter {
       state.resolve = (err) => {
         if (state.settled) return
         state.settled = true
+        state.failed = Boolean(err)
         clearTimeout(state.timeoutId)
         state.timeoutId = null
         state.resolveHistoryReady()
@@ -357,20 +360,40 @@ class CiVisibilityExporter extends BufferingExporter {
     return state
   }
 
-  #getGitUploadState (repositoryUrl, sha, gitRoot) {
+  #getGitUploadState (repositoryUrl, sha, gitRoot, { resetFailed = false } = {}) {
     if (!repositoryUrl && !sha && !gitRoot) {
+      if (resetFailed && this.#primaryGitUpload.settled && this.#primaryGitUpload.failed) {
+        const nextState = this.#createGitUploadState()
+        this.#primaryGitUpload = nextState
+        this._gitUploadPromise = nextState.promise
+        this._resolveGit = nextState.resolve
+        if (this.#primaryGitUploadKey !== undefined) {
+          this.#gitUploadsByCheckout.set(this.#primaryGitUploadKey, nextState)
+        }
+      }
       return this.#primaryGitUpload
     }
     const key = getCheckoutScopeKey(repositoryUrl, sha, gitRoot || process.cwd())
     if (this.#primaryGitUploadKey === undefined) {
       this.#primaryGitUploadKey = key
+      if (resetFailed && this.#primaryGitUpload.settled && this.#primaryGitUpload.failed) {
+        const nextState = this.#createGitUploadState()
+        this.#primaryGitUpload = nextState
+        this._gitUploadPromise = nextState.promise
+        this._resolveGit = nextState.resolve
+      }
       this.#gitUploadsByCheckout.set(key, this.#primaryGitUpload)
       return this.#primaryGitUpload
     }
     let state = this.#gitUploadsByCheckout.get(key)
-    if (!state) {
+    if (!state || (resetFailed && state.settled && state.failed)) {
       state = this.#createGitUploadState()
       this.#gitUploadsByCheckout.set(key, state)
+      if (key === this.#primaryGitUploadKey) {
+        this.#primaryGitUpload = state
+        this._gitUploadPromise = state.promise
+        this._resolveGit = state.resolve
+      }
     }
     return state
   }
@@ -634,7 +657,8 @@ class CiVisibilityExporter extends BufferingExporter {
           const gitUploadState = this.#getGitUploadState(
             repositoryUrl,
             configuration.sha,
-            configuration.gitRoot
+            configuration.gitRoot,
+            { resetFailed: true }
           )
           if (!gitUploadState.started && !gitUploadState.settled) {
             gitUploadState.started = true
@@ -747,8 +771,14 @@ class CiVisibilityExporter extends BufferingExporter {
           testLevel: configuration.testLevel,
           isCoverageReportUploadEnabled: configuration.isCoverageReportUploadEnabled,
         }))
-    const gitUploadState = this.#getGitUploadState(repositoryUrl, configuration.sha, configuration.gitRoot)
-    if (!canUseCachedSkippableSuites && (filteredConfig.requireGit || isFilesystemCache)) {
+    const shouldUploadGit = !canUseCachedSkippableSuites && (filteredConfig.requireGit || isFilesystemCache)
+    const gitUploadState = this.#getGitUploadState(
+      repositoryUrl,
+      configuration.sha,
+      configuration.gitRoot,
+      { resetFailed: shouldUploadGit }
+    )
+    if (shouldUploadGit) {
       if (!gitUploadState.started && !gitUploadState.settled) {
         gitUploadState.started = true
         this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
@@ -770,9 +800,16 @@ class CiVisibilityExporter extends BufferingExporter {
    * @param {Function} done - Completion callback.
    */
   _fetchLibraryConfigurationFromBackend (configuration, repositoryUrl, cacheKey, done) {
-    const gitUploadState = this.#getGitUploadState(repositoryUrl, configuration.sha, configuration.gitRoot)
-    gitUploadState.started = true
-    this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
+    const gitUploadState = this.#getGitUploadState(
+      repositoryUrl,
+      configuration.sha,
+      configuration.gitRoot,
+      { resetFailed: true }
+    )
+    if (!gitUploadState.started && !gitUploadState.settled) {
+      gitUploadState.started = true
+      this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
+    }
     getLibraryConfigurationRequest(configuration, (err, libraryConfig) => {
       // Mirror the original live path: keep the phase-1 config on `_libraryConfig` even
       // before the git upload resolves, so `shouldRequestSkippableSuites()` and the
@@ -898,19 +935,17 @@ class CiVisibilityExporter extends BufferingExporter {
   }
 
   sendGitMetadata (repositoryUrl, sha, gitRoot = process.cwd()) {
-    const gitUploadState = this.#getGitUploadState(repositoryUrl, sha, gitRoot)
+    const gitUploadState = this.#getGitUploadState(repositoryUrl, sha, gitRoot, { resetFailed: true })
     gitUploadState.started = true
     if (!this._config.testOptimization.DD_CIVISIBILITY_GIT_UPLOAD_ENABLED) {
       gitUploadState.resolve()
       return
     }
-    if (gitUploadState.timeoutId === null) return
-    if (gitUploadState.timeoutId === undefined) {
-      gitUploadState.timeoutId = setTimeout(() => {
-        gitUploadState.resolve(new Error('Timeout while uploading git metadata'))
-      }, GIT_UPLOAD_TIMEOUT)
-      gitUploadState.timeoutId.unref?.()
-    }
+    if (gitUploadState.timeoutId !== undefined) return
+    gitUploadState.timeoutId = setTimeout(() => {
+      gitUploadState.resolve(new Error('Timeout while uploading git metadata'))
+    }, GIT_UPLOAD_TIMEOUT)
+    gitUploadState.timeoutId.unref?.()
     this._canUseCiVisProtocolPromise.then((canUseCiVisProtocol) => {
       if (!canUseCiVisProtocol) {
         gitUploadState.resolveHistoryReady()

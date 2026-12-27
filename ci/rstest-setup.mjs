@@ -793,7 +793,7 @@ function evaluateAttemptOutcome (
     ensurePlanMeta(planState, taskMeta)
 
     const shouldPassToRunner = isFromAfterEach
-      ? Boolean(isQuarantined && !annotations?.mustFail)
+      ? attemptIdx < planState.determinedEfdRetries || Boolean(isQuarantined && !annotations?.mustFail)
       : (
           attemptIdx < planState.determinedEfdRetries ||
           planState.attempts.some(a => a.status === 'pass') ||

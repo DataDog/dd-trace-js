@@ -2835,5 +2835,70 @@ describe('CI Visibility Exporter', () => {
         getConfig().DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE = originalFsCache
       }
     })
+
+    it('retries failed Git uploads on a later settings fetch while sharing an in-flight upload', async () => {
+      const uploads = []
+      sendGitMetadataRequest = (_url, _evp, repositoryUrl, cb, sha, gitRoot, onHistoryReady) => {
+        uploads.push({ repositoryUrl, sha, gitRoot, cb, onHistoryReady })
+      }
+      const exporter = new CiVisibilityExporter({
+        url,
+        env: 'test',
+        testOptimization: {
+          DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+          DD_CIVISIBILITY_ITR_ENABLED: true,
+        },
+      })
+      exporter._resolveCanUseCiVisProtocol(true)
+
+      const checkoutConfig = {
+        repositoryUrl: `https://github.com/example/retry-git-${Date.now()}.git`,
+        sha: 'd'.repeat(40),
+        branch: 'main',
+        gitRoot: '/tmp/retry-git-checkout',
+      }
+
+      // First run: backend returns require_git and Git upload fails.
+      const firstScope = nock(url)
+        .post('/api/v2/libraries/tests/services/setting')
+        .reply(200, { data: { attributes: { require_git: true, tests_skipping: false } } })
+
+      const firstPromise = new Promise((resolve) => {
+        exporter.getLibraryConfiguration(checkoutConfig, (err, cfg) => resolve({ err, cfg }))
+      })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(uploads.length, 1)
+      // Calling sendGitMetadata again while the upload is in flight must share the in-flight upload.
+      exporter.sendGitMetadata(checkoutConfig.repositoryUrl, checkoutConfig.sha, checkoutConfig.gitRoot)
+      assert.strictEqual(uploads.length, 1)
+
+      const uploadErr = new Error('temporary git upload failure')
+      uploads[0].onHistoryReady()
+      uploads[0].cb(uploadErr)
+
+      const firstResult = await firstPromise
+      assert.strictEqual(firstResult.err, uploadErr)
+      assert.strictEqual(firstScope.isDone(), true)
+
+      // Second run on the same checkout/exporter after recovery: must retry the failed Git upload.
+      const secondScope = nock(url)
+        .post('/api/v2/libraries/tests/services/setting')
+        .reply(200, { data: { attributes: { require_git: true, tests_skipping: false } } })
+        .post('/api/v2/libraries/tests/services/setting')
+        .reply(200, { data: { attributes: { require_git: false, tests_skipping: true } } })
+
+      const secondPromise = new Promise((resolve, reject) => {
+        exporter.getLibraryConfiguration(checkoutConfig, (err, cfg) => err ? reject(err) : resolve(cfg))
+      })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(uploads.length, 2)
+      uploads[1].onHistoryReady()
+      uploads[1].cb(null)
+
+      const recoveredConfig = await secondPromise
+      assert.strictEqual(recoveredConfig.requireGit, false)
+      assert.strictEqual(recoveredConfig.isSuitesSkippingEnabled, true)
+      assert.strictEqual(secondScope.isDone(), true)
+    })
   })
 })

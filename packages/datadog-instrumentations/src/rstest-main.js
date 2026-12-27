@@ -18,6 +18,7 @@ const {
   getTestSuitePath,
   isMarkedAsUnskippable,
   logAttemptToFixTestExecution,
+  logTestOptimizationSummary,
   recordAttemptToFixExecution,
   recordTestManagementExecution,
 } = require('../../dd-trace/src/plugins/util/test')
@@ -1772,19 +1773,28 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
 
   // Track counters for EFD faulty threshold & session status.
   runState.totalTestCount++
-  if (isNew) runState.newTestCount++
-
-  if (isAttemptToFix || isQuarantined || isDisabled) {
-    recordTestManagementExecution(suitePath, testName, {
-      isAttemptToFix,
-      isQuarantined,
-      isDisabled,
-    })
+  if (isNew) {
+    runState.newTestCount++
+    if (hasDynamicName) {
+      runState.newTestsWithDynamicNames.add(`${suitePath} › ${testName}`)
+    }
   }
+
+  const effectiveIsAttemptToFix = isAttemptToFix && !annotations?.noAutoRetry
+  const effectiveIsDisabled = isDisabled && !mustFail
+  const effectiveIsQuarantined = isQuarantined && !mustFail
 
   // Disabled test skipped by Test Management (only when worker actually disabled it or runner skipped it).
   const workerDisabled = Boolean(taskMeta.__ddTestOptDisabled || optMeta.mode === 'disabled')
   if (isDisabled && !isAttemptToFix && !mustFail && (workerDisabled || normalizedResultStatus === 'skip')) {
+    recordTestManagementExecution({
+      testSuite: suitePath,
+      testName,
+      status: 'skip',
+      isAttemptToFix: false,
+      isDisabled: true,
+      isQuarantined: effectiveIsQuarantined,
+    }, runState.testManagementExecutions)
     const now = Date.now()
     const startCtx = {
       testName,
@@ -1852,13 +1862,28 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
     if (isAttemptToFix && finalStatus !== 'skip') {
       const allReconciledPassed = reconciledAttempts.every(a => a.status === 'pass')
       atfPassed = Boolean(allReconciledPassed && taskMeta.__ddTestOptAtfPassed !== false)
-      recordAttemptToFixExecution(suitePath, testName, atfPassed)
-      logAttemptToFixTestExecution({
-        testName,
+    }
+    if (effectiveIsAttemptToFix && finalStatus !== 'skip') {
+      logAttemptToFixTestExecution(suitePath, testName, runState.loggedAttemptToFixTests)
+      for (const attempt of reconciledAttempts) {
+        recordAttemptToFixExecution(runState.attemptToFixExecutions, {
+          testSuite: suitePath,
+          testName,
+          status: attempt.status,
+          isDisabled: effectiveIsDisabled,
+          isQuarantined: effectiveIsQuarantined,
+        })
+      }
+    } else if (effectiveIsDisabled || effectiveIsQuarantined) {
+      const tmStatus = reconciledAttempts.at(-1)?.status || finalStatus
+      recordTestManagementExecution({
         testSuite: suitePath,
-        passed: atfPassed,
-        retries: reconciledAttempts.length - 1,
-      })
+        testName,
+        status: tmStatus,
+        isAttemptToFix: false,
+        isDisabled: effectiveIsDisabled,
+        isQuarantined: effectiveIsQuarantined,
+      }, runState.testManagementExecutions)
     }
 
     for (let i = 0; i < reconciledAttempts.length; i++) {
@@ -2023,13 +2048,34 @@ function emitTestResultSpans (result, testSuiteStore, runState, browserCtx) {
   let fallbackAtfPassed
   if (isAttemptToFix && mappedStatus !== 'skip') {
     fallbackAtfPassed = mappedStatus === 'pass'
-    recordAttemptToFixExecution(suitePath, testName, fallbackAtfPassed)
-    logAttemptToFixTestExecution({
-      testName,
+  }
+  if (effectiveIsAttemptToFix && mappedStatus !== 'skip') {
+    logAttemptToFixTestExecution(suitePath, testName, runState.loggedAttemptToFixTests)
+    for (let i = 0; i < priorErrors.length; i++) {
+      recordAttemptToFixExecution(runState.attemptToFixExecutions, {
+        testSuite: suitePath,
+        testName,
+        status: 'fail',
+        isDisabled: effectiveIsDisabled,
+        isQuarantined: effectiveIsQuarantined,
+      })
+    }
+    recordAttemptToFixExecution(runState.attemptToFixExecutions, {
       testSuite: suitePath,
-      passed: fallbackAtfPassed,
-      retries: retryCount,
+      testName,
+      status: mappedStatus,
+      isDisabled: effectiveIsDisabled,
+      isQuarantined: effectiveIsQuarantined,
     })
+  } else if (effectiveIsDisabled || effectiveIsQuarantined) {
+    recordTestManagementExecution({
+      testSuite: suitePath,
+      testName,
+      status: mappedStatus,
+      isAttemptToFix: false,
+      isDisabled: effectiveIsDisabled,
+      isQuarantined: effectiveIsQuarantined,
+    }, runState.testManagementExecutions)
   }
 
   const startCtx = {
@@ -2913,6 +2959,10 @@ function instrumentRunTests (exports) {
       totalTestCount: 0,
       newTestCount: 0,
       coverageLinesPct: undefined,
+      testManagementExecutions: new Map(),
+      attemptToFixExecutions: new Map(),
+      loggedAttemptToFixTests: new Set(),
+      newTestsWithDynamicNames: new Set(),
     }
 
     activeRunStateByContext.set(context, runState)
@@ -3236,6 +3286,12 @@ function instrumentRunTests (exports) {
           hasForcedToRunSuites: runState.forcedToRunSuites.size > 0,
           requestErrorTags: runState.requestErrorTags,
           testSessionEmptyReason: emptyReason,
+        })
+
+        logTestOptimizationSummary({
+          attemptToFixExecutions: runState.attemptToFixExecutions,
+          testManagementExecutions: runState.testManagementExecutions,
+          newTestsWithDynamicNames: runState.newTestsWithDynamicNames,
         })
 
         activeRunStateByContext.delete(context)

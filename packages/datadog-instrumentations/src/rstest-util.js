@@ -596,9 +596,12 @@ function stripSourceMapScheme (rawPath) {
   if (cleaned.startsWith('file://')) {
     cleaned = toFilesystemPath(cleaned)
     hasScheme = true
-  } else if (cleaned.startsWith('webpack:///') || cleaned.startsWith('rspack:///')) {
-    cleaned = cleaned.slice(cleaned.indexOf(':///') + 4)
-    hasScheme = true
+  } else {
+    const bundlerPrefix = /^(?:webpack|rspack):\/\/(?:@[^/]+\/[^/]+\/(?=\.\.?\/|\/)|[^/]*\/)/.exec(cleaned)
+    if (bundlerPrefix) {
+      cleaned = cleaned.slice(bundlerPrefix[0].length)
+      hasScheme = true
+    }
   }
   const queryIndex = cleaned.indexOf('?')
   if (queryIndex !== -1) {
