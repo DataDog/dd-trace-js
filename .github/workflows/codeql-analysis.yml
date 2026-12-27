@@ -126,7 +126,7 @@ jobs:
       - name: Initialize CodeQL
         id: init-codeql
         if: steps.codeql-scope.outputs.skip != 'true'
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
           config-file: .github/codeql_config.yml
@@ -139,7 +139,7 @@ jobs:
       - name: Perform CodeQL Analysis
         id: analyze
         if: steps.codeql-scope.outputs.skip != 'true'
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           token: ${{ github.token }}
           wait-for-processing: false
