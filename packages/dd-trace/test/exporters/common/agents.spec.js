@@ -69,6 +69,21 @@ describe('exporter agents', () => {
         assert.strictEqual(error.message, 'Connection timed out after 250ms')
       })
 
+      // A blocked event loop, such as synchronous module loading at startup, must not use up the timeout before
+      // the connect has had time to run.
+      it('gives the connect at least half the timeout after the event loop was blocked', () => {
+        const agent = createAgents(1)[name]
+
+        const socket = agent.createConnection({})
+        clock.jump(1000)
+        sinon.assert.notCalled(socket.destroy)
+        clock.tick(124)
+        sinon.assert.notCalled(socket.destroy)
+        clock.tick(1)
+
+        sinon.assert.calledOnce(socket.destroy)
+      })
+
       it('leaves a socket alone once it connects', () => {
         const agent = createAgents(1)[name]
 

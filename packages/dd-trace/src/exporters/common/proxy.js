@@ -30,7 +30,12 @@ function getProxyAgentClass () {
       if (!timeoutMs) return super.connect(request, options)
 
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), timeoutMs)
+      // In two halves for the same reason as in `agents.js`.
+      const half = timeoutMs >> 1
+      let timer = setTimeout(() => {
+        timer = setTimeout(() => controller.abort(), timeoutMs - half)
+        timer.unref?.()
+      }, half)
       timer.unref?.()
 
       // The socket to the proxy is created synchronously from `connectOpts` when `connect()` starts.

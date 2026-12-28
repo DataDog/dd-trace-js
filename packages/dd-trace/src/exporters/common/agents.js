@@ -21,10 +21,16 @@ function limitConnectTime (socket) {
   const timeoutMs = settings.connectTimeoutMs
   if (!timeoutMs) return
 
-  const timer = setTimeout(() => {
-    const error = new Error(`Connection timed out after ${timeoutMs}ms`)
-    socket.destroy(Object.assign(error, { code: 'ETIMEDOUT' }))
-  }, timeoutMs)
+  // Waiting in two halves gives the connect at least half the timeout of running event loop: a blocked event loop,
+  // such as synchronous module loading at startup, can otherwise use up the whole timeout before the connect runs.
+  const half = timeoutMs >> 1
+  let timer = setTimeout(() => {
+    timer = setTimeout(() => {
+      const error = new Error(`Connection timed out after ${timeoutMs}ms`)
+      socket.destroy(Object.assign(error, { code: 'ETIMEDOUT' }))
+    }, timeoutMs - half)
+    timer.unref?.()
+  }, half)
   timer.unref?.()
 
   const clear = () => {

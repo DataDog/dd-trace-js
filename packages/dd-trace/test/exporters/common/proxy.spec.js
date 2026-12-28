@@ -262,6 +262,20 @@ describe('HTTPS proxy agent selection', () => {
       assert.strictEqual(error.message, 'Connection timed out after 50ms')
     })
 
+    it('gives the proxy connection at least half the timeout after the event loop was blocked', async () => {
+      settings.connectTimeoutMs = 50
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const { failed } = await connectThroughProxy()
+
+      clock.jump(1000)
+      assert.strictEqual(await outcome(failed), 'pending')
+      clock.tick(24)
+      assert.strictEqual(await outcome(failed), 'pending')
+
+      clock.tick(1)
+      assert.strictEqual((await failed).code, 'ETIMEDOUT')
+    })
+
     it('leaves an established proxy connection alone', async () => {
       settings.connectTimeoutMs = 50
       clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
