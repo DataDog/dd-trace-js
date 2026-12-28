@@ -45,6 +45,7 @@ const originalEfdFns = new WeakMap()
 const originalFns = new WeakMap()
 const originalPendingByTest = new WeakMap()
 const originalRetriesByTest = new WeakMap()
+const attemptToFixClonesByOriginal = new WeakMap()
 let automaticRetryTests = new WeakSet()
 let automaticRetryAttempts = new WeakMap()
 let nativeRetryTests = new WeakSet()
@@ -290,6 +291,33 @@ function isEarlyFlakeDetectionTest (test, config) {
 }
 
 /**
+ * Checks whether a Mocha retry clone was skipped after its retry budget ended early.
+ *
+ * @param {object} test
+ */
+function shouldSkipManagedRetry (test) {
+  return Boolean(test._ddShouldSkipEfdRetry || test._ddShouldSkipAttemptToFixRetry)
+}
+
+/**
+ * Prevents remaining Attempt to Fix retry clones from running after a failed execution.
+ *
+ * @param {import('mocha').Test} test
+ */
+function stopAttemptToFixRetries (test) {
+  const originalTest = datadogRetryOriginals.get(test) || test
+  const clones = attemptToFixClonesByOriginal.get(originalTest)
+  if (!clones) return
+
+  for (const clone of clones) {
+    if (clone !== test && !clone.state && !clone.pending) {
+      clone.pending = true
+      clone._ddShouldSkipAttemptToFixRetry = true
+    }
+  }
+}
+
+/**
  * @param {import('mocha').Test} test
  * @param {number} numRetries
  * @param {string[]} tags
@@ -298,6 +326,11 @@ function isEarlyFlakeDetectionTest (test, config) {
 function retryTest (test, numRetries, tags, retryPolicy) {
   const suite = test.parent
   const isEfdRetry = tags.includes('_ddIsEfdRetry')
+  const isAttemptToFixRetry = tags.includes('_ddIsAttemptToFix')
+  const attemptToFixClones = isAttemptToFixRetry ? [] : undefined
+  if (attemptToFixClones) {
+    attemptToFixClonesByOriginal.set(test, attemptToFixClones)
+  }
   if (!originalRetriesByTest.has(test)) originalRetriesByTest.set(test, test.retries())
   disableMochaRetries(test)
   if (isEfdRetry) {
@@ -309,6 +342,9 @@ function retryTest (test, numRetries, tags, retryPolicy) {
     clonedTest._ddAssignedProperties = test._ddAssignedProperties
     disableMochaRetries(clonedTest)
     datadogRetryOriginals.set(clonedTest, test)
+    if (attemptToFixClones) {
+      attemptToFixClones.push(clonedTest)
+    }
     suite.addTest(clonedTest)
     if (isEfdRetry) {
       clonedTest._ddEfdRetryIndex = retryIndex + 1
@@ -412,6 +448,8 @@ function resetRunState (rootSuite) {
       delete test._ddIsModified
       delete test._ddIsNew
       delete test._ddShouldSkipEfdRetry
+      delete test._ddShouldSkipAttemptToFixRetry
+      attemptToFixClonesByOriginal.delete(test)
       delete test._ddTestFinishStarted
       delete test._ddTestFinishPublished
       delete test._ddIsFinalAttempt
@@ -666,7 +704,7 @@ function runnableWrapper (RunnablePackage, libraryConfig) {
 
 function getOnTestHandler (isMain, config = {}) {
   return function (test) {
-    if (test._ddSuppressSyntheticTestLifecycle || hasHandledHookFailure(test)) return
+    if (shouldSkipManagedRetry(test) || test._ddSuppressSyntheticTestLifecycle || hasHandledHookFailure(test)) return
 
     const testStartLine = testToStartLine.get(test)
 
@@ -853,7 +891,12 @@ function getTestFinishInfo (test, status, config, error) {
   }
   const testStatuses = testsStatuses.get(testName)
 
-  const isLastAttempt = testStatuses.length === config.testManagementAttemptToFixRetries + 1
+  const isAttemptToFixStopped = test._ddIsAttemptToFix && status === 'fail'
+  if (isAttemptToFixStopped) {
+    stopAttemptToFixRetries(test)
+  }
+  const isLastAttempt = isAttemptToFixStopped ||
+    testStatuses.length === config.testManagementAttemptToFixRetries + 1
   const efdRetryCount = efdRetryCountByTestFullName.get(testName) ??
     config.earlyFlakeDetectionRetryPolicy.schedulingRetryCount
   const isLastEfdRetry = testStatuses.length === efdRetryCount + 1
@@ -949,7 +992,7 @@ function getTestFinishInfo (test, status, config, error) {
 
 function getOnTestEndHandler (config, finalAttemptHandlers) {
   return async function (test) {
-    if (test._ddShouldSkipEfdRetry || test._ddSuppressSyntheticTestLifecycle || hasHandledHookFailure(test)) {
+    if (shouldSkipManagedRetry(test) || test._ddSuppressSyntheticTestLifecycle || hasHandledHookFailure(test)) {
       return
     }
     const shouldWaitForHitProbe = test._retriedTest?._ddShouldWaitForHitProbe
@@ -1178,7 +1221,9 @@ function getOnFailHandler (isMain, config) {
     }
     let testContext
     if (test) {
-      if (!isHook && (test._ddSuppressSyntheticTestLifecycle || hasHandledHookFailure(test))) return
+      if (!isHook && (
+        shouldSkipManagedRetry(test) || test._ddSuppressSyntheticTestLifecycle || hasHandledHookFailure(test)
+      )) return
 
       testContext = getTestContext(test)
     }
@@ -1309,7 +1354,7 @@ function publishTestRetry (test, err, config) {
 
 function getOnPendingHandler () {
   return function (test) {
-    if (test._ddShouldSkipEfdRetry) {
+    if (shouldSkipManagedRetry(test)) {
       return
     }
     const testStartLine = testToStartLine.get(test)

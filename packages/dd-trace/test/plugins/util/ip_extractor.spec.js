@@ -32,7 +32,7 @@ describe('ip extractor', () => {
 
   function testIp (headers, expected, done) {
     controller = function (req) {
-      const ip = extractIp({}, req)
+      const ip = extractIp(undefined, req)
       try {
         assert.strictEqual(ip, expected)
         done()
@@ -73,7 +73,7 @@ describe('ip extractor', () => {
     const clientIpHeader = 'x-custom-ip-header'
     const expectedIp = '1.2.3.4'
     controller = function (req) {
-      const ip = extractIp({ clientIpHeader }, req)
+      const ip = extractIp(clientIpHeader, req)
       try {
         assert.strictEqual(ip, expectedIp)
         done()
@@ -92,7 +92,7 @@ describe('ip extractor', () => {
     const clientIpHeader = 'x-custom-ip-header'
     const expectedIp = '5a54:f844:006c:b8f1:0e96:9e54:54ac:4a2d'
     controller = function (req) {
-      const ip = extractIp({ clientIpHeader }, req)
+      const ip = extractIp(clientIpHeader, req)
       try {
         assert.strictEqual(ip, expectedIp)
         done()
@@ -111,7 +111,7 @@ describe('ip extractor', () => {
     const clientIpHeader = 'x-custom-ip-header'
     const invalidIp = 'evil-ip'
     controller = function (req) {
-      const ip = extractIp({ clientIpHeader }, req)
+      const ip = extractIp(clientIpHeader, req)
       try {
         assert.strictEqual(ip, undefined)
         done()
@@ -192,7 +192,7 @@ describe('ip extractor', () => {
 
   it('should detect socket address if nothing is configured', (done) => {
     controller = function (req) {
-      const ip = extractIp({}, req)
+      const ip = extractIp(undefined, req)
       try {
         assertObjectContains(['::1', '127.0.0.1'], [ip])
         done()
@@ -218,7 +218,7 @@ describe('ip extractor', () => {
 
   it('should detect socket address when no valid ip in headers', (done) => {
     controller = function (req) {
-      const ip = extractIp({}, req)
+      const ip = extractIp(undefined, req)
       try {
         assertObjectContains(['::1', '127.0.0.1'], [ip])
         done()

@@ -761,4 +761,41 @@ describe('agentless-ci-visibility-encode', () => {
       assert.strictEqual(encoder._stringMap[key].buffer, finalBuffer.buffer)
     }
   })
+
+  it('clamps negative and non-finite durations to 0 across all event types while keeping 0 and positive values', () => {
+    const start = 1700000000000000000
+    const base = {
+      ...trace[0],
+      start,
+      meta: {
+        test_session_id: '101',
+        test_module_id: '102',
+        test_suite_id: '103',
+      },
+    }
+
+    encoder.encode([
+      { ...base, type: 'test_session_end', duration: -1 },
+      { ...base, type: 'test_module_end', duration: -998779 },
+      { ...base, type: 'test_suite_end', duration: -837891 },
+      { ...base, type: 'test', duration: Number.NaN },
+      { ...base, type: 'span', duration: Number.POSITIVE_INFINITY },
+      { ...base, type: 'test_suite_end', duration: 0 },
+      { ...base, type: 'test', duration: 1 },
+    ])
+
+    const decoded = msgpack.decode(encoder.makePayload(), { useBigInt64: true })
+    assert.deepStrictEqual(
+      decoded.events.map(event => ({ type: event.type, duration: event.content.duration })),
+      [
+        { type: 'test_session_end', duration: 0 },
+        { type: 'test_module_end', duration: 0 },
+        { type: 'test_suite_end', duration: 0 },
+        { type: 'test', duration: 0 },
+        { type: 'span', duration: 0 },
+        { type: 'test_suite_end', duration: 0 },
+        { type: 'test', duration: 1 },
+      ]
+    )
+  })
 })

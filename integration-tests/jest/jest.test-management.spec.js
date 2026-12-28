@@ -520,13 +520,15 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         }
         if (feature === 'Attempt to Fix') setProperties(file, names, { attempt_to_fix: true })
         await runExclusions(file, 1, spans => {
-          assert.strictEqual(spans.length, 11, JSON.stringify(spans.map(span => ({
+          const expectedTotalSpans = feature === 'Attempt to Fix' ? 7 : 11
+          assert.strictEqual(spans.length, expectedTotalSpans, JSON.stringify(spans.map(span => ({
             name: span.meta[TEST_NAME], retry: span.meta[TEST_RETRY_REASON], excluded: span.meta[noAutoRetryTag],
           }))))
           for (const name of names) {
             const attempts = spans.filter(span => span.meta[TEST_NAME] === name)
             const excluded = name.startsWith('excluded')
-            assert.strictEqual(attempts.length, excluded ? 1 : 3, name)
+            const expectedAttempts = excluded || feature === 'Attempt to Fix' ? 1 : 3
+            assert.strictEqual(attempts.length, expectedAttempts, name)
             for (const span of attempts) {
               assert.strictEqual(span.meta[TEST_STATUS], 'fail', name)
               assert.strictEqual(span.meta[noAutoRetryTag], excluded ? 'true' : undefined, name)
@@ -535,8 +537,13 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
                 assert.strictEqual(span.meta[TEST_HAS_FAILED_ALL_RETRIES], undefined, name)
                 assert.strictEqual(span.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX],
                   feature === 'Attempt to Fix' ? 'true' : undefined, name)
+                assert.strictEqual(span.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], undefined, name)
                 assert.strictEqual(span.meta[TEST_FINAL_STATUS], 'fail', name)
                 if (feature === 'EFD') assert.strictEqual(span.meta[TEST_IS_NEW], 'true', name)
+              } else if (feature === 'Attempt to Fix') {
+                assert.strictEqual(span.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true', name)
+                assert.strictEqual(span.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false', name)
+                assert.strictEqual(span.meta[TEST_FINAL_STATUS], 'fail', name)
               }
             }
           }
@@ -639,8 +646,12 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
       receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 2 } })
       setProperties('test-exclusions-repeated', ['annotation removal'], { quarantined: true, attempt_to_fix: true })
       await runExclusions('test-exclusions-repeated', 1, (spans, events) => {
-        assert.strictEqual(spans.length, 4)
+        assert.strictEqual(spans.length, 2)
         assert.strictEqual(spans.filter(span => span.meta[noAutoRetryTag] === 'true').length, 1)
+        const restoredSpan = spans.find(span => span.meta[noAutoRetryTag] === undefined)
+        assert.ok(restoredSpan)
+        assert.strictEqual(restoredSpan.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+        assert.strictEqual(restoredSpan.meta[TEST_FINAL_STATUS], 'fail')
         const sessions = events.filter(event => event.type === 'test_session_end')
         assert.strictEqual(sessions.length, 2)
         assert.strictEqual(sessions[0].content.meta[TEST_STATUS], 'pass')
@@ -1087,6 +1098,13 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
               test => test.meta[TEST_NAME] === 'attempt to fix tests can attempt to fix a test'
             )
 
+            if (isAttemptToFix) {
+              const expectedExecutionCount = shouldAlwaysPass ? 4 : shouldFailSometimes ? 2 : 1
+              assert.strictEqual(retriedTests.length, expectedExecutionCount)
+            } else {
+              assert.strictEqual(retriedTests.length, 1)
+            }
+
             for (let i = 0; i < retriedTests.length; i++) {
               const test = retriedTests[i]
               if (!isAttemptToFix) {
@@ -1206,11 +1224,11 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             if (shouldAlwaysPass) {
               assert.match(stdout, /Attempt to fix passed: all 4 execution\(s\) passed for 1 test\(s\)\./)
             } else {
-              const numFailedExecutions = shouldFailSometimes ? 2 : 4
+              const totalExecutions = shouldFailSometimes ? 2 : 1
               assert.match(
                 stdout,
                 new RegExp(
-                  `Attempt to fix failed: ${numFailedExecutions} of 4 execution\\(s\\) failed ` +
+                  `Attempt to fix failed: 1 of ${totalExecutions} execution\\(s\\) failed ` +
                   'across 1 of 1 test\\(s\\)\\.'
                 )
               )
@@ -1352,10 +1370,11 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), (payloads) => {
             const events = payloads.flatMap(({ payload }) => payload.events)
             const tests = events.filter(event => event.type === 'test').map(event => event.content)
-            assert.strictEqual(tests.length, 3)
-            const atfRetries = tests.filter(t => t.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atf)
+            assert.strictEqual(tests.length, 1)
+            assert.strictEqual(tests[0].meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
+            assert.strictEqual(tests[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+            assert.strictEqual(tests[0].meta[TEST_FINAL_STATUS], 'fail')
             const atrRetries = tests.filter(t => t.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atr)
-            assert.strictEqual(atfRetries.length, 2)
             assert.strictEqual(atrRetries.length, 0)
           })
 
@@ -1415,10 +1434,12 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
               assert.match(test.meta[ERROR_MESSAGE], /deepStrictEqual|Expected|actual/i)
             })
 
-            // Verify attempt to fix is active (ATR should be suppressed)
-            const atfRetries = tests.filter(t => t.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atf)
+            // Verify attempt to fix is active (stops on first failure, ATR suppressed)
+            assert.strictEqual(tests.length, 1)
+            assert.strictEqual(tests[0].meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
+            assert.strictEqual(tests[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+            assert.strictEqual(tests[0].meta[TEST_FINAL_STATUS], 'fail')
             const atrRetries = tests.filter(t => t.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atr)
-            assert.strictEqual(atfRetries.length, 2)
             assert.strictEqual(atrRetries.length, 0)
           })
 
@@ -1473,10 +1494,11 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), (payloads) => {
             const events = payloads.flatMap(({ payload }) => payload.events)
             const tests = events.filter(event => event.type === 'test').map(event => event.content)
-            assert.strictEqual(tests.length, 3)
-            const atfRetries = tests.filter(t => t.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atf)
+            assert.strictEqual(tests.length, 1)
+            assert.strictEqual(tests[0].meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
+            assert.strictEqual(tests[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+            assert.strictEqual(tests[0].meta[TEST_FINAL_STATUS], 'fail')
             const efdRetries = tests.filter(t => t.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd)
-            assert.strictEqual(atfRetries.length, 2)
             assert.strictEqual(efdRetries.length, 0)
           })
 
@@ -1600,7 +1622,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             const events = payloads.flatMap(({ payload }) => payload.events)
             const tests = events.filter(event => event.type === 'test').map(event => event.content)
 
-            assert.strictEqual(tests.length, 3)
+            assert.strictEqual(tests.length, 1)
             for (const test of tests) {
               assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
               assert.ok(
@@ -1888,21 +1910,21 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
 
             assert.strictEqual(testSession.meta[TEST_MANAGEMENT_ENABLED], 'true')
 
-            assert.strictEqual(tests.length, 4)
+            assert.strictEqual(tests.length, 1)
             const retriedTests = tests.filter(
               test => test.meta[TEST_IS_RETRY] === 'true'
             )
 
-            assert.strictEqual(retriedTests.length, 3)
+            assert.strictEqual(retriedTests.length, 0)
             const failedTests = tests.filter(
               test => test.meta[TEST_STATUS] === 'fail'
             )
-            assert.strictEqual(failedTests.length, 2)
+            assert.strictEqual(failedTests.length, 1)
 
             const passedTests = tests.filter(
               test => test.meta[TEST_STATUS] === 'pass'
             )
-            assert.strictEqual(passedTests.length, 2)
+            assert.strictEqual(passedTests.length, 0)
           })
 
         const childProcess = execTest(
@@ -2001,21 +2023,21 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
 
             assert.strictEqual(testSession.meta[TEST_MANAGEMENT_ENABLED], 'true')
 
-            assert.strictEqual(tests.length, 4)
+            assert.strictEqual(tests.length, 1)
             const retriedTests = tests.filter(
               test => test.meta[TEST_IS_RETRY] === 'true'
             )
 
-            assert.strictEqual(retriedTests.length, 3)
+            assert.strictEqual(retriedTests.length, 0)
             const failedTests = tests.filter(
               test => test.meta[TEST_STATUS] === 'fail'
             )
-            assert.strictEqual(failedTests.length, 2)
+            assert.strictEqual(failedTests.length, 1)
 
             const passedTests = tests.filter(
               test => test.meta[TEST_STATUS] === 'pass'
             )
-            assert.strictEqual(passedTests.length, 2)
+            assert.strictEqual(passedTests.length, 0)
           })
 
         const childProcess = execTest(
@@ -2124,21 +2146,21 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
 
               assert.strictEqual(testSession.meta[TEST_MANAGEMENT_ENABLED], 'true')
 
-              assert.strictEqual(tests.length, 8)
+              assert.strictEqual(tests.length, 2)
               const retriedTests = tests.filter(
                 test => test.meta[TEST_IS_RETRY] === 'true'
               )
 
-              assert.strictEqual(retriedTests.length, 6)
+              assert.strictEqual(retriedTests.length, 0)
               const failedTests = tests.filter(
                 test => test.meta[TEST_STATUS] === 'fail'
               )
-              assert.strictEqual(failedTests.length, 4)
+              assert.strictEqual(failedTests.length, 2)
 
               const passedTests = tests.filter(
                 test => test.meta[TEST_STATUS] === 'pass'
               )
-              assert.strictEqual(passedTests.length, 4)
+              assert.strictEqual(passedTests.length, 0)
             })
 
           const childProcess = execTest(
@@ -3538,7 +3560,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             })
 
             assert.match(output, bailCase.attemptingToFixMessage, bailCase.label)
-            assert.strictEqual((output.match(bailCase.executionLogMessage) || []).length, 3, bailCase.label)
+            assert.strictEqual((output.match(bailCase.executionLogMessage) || []).length, 1, bailCase.label)
             assert.match(output, /Test Suites:.*1 failed/, bailCase.label)
             assert.strictEqual(exitCode, 1, bailCase.label)
           }
@@ -4178,14 +4200,13 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
               test.meta[TEST_NAME] === 'impacted tests can pass normally'
             )
 
-            assert.strictEqual(impactedAtfTests.length, 3)
-            const atfRetries = impactedAtfTests.filter(
-              test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atf
-            )
+            assert.strictEqual(impactedAtfTests.length, 1)
+            assert.strictEqual(impactedAtfTests[0].meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
+            assert.strictEqual(impactedAtfTests[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+            assert.strictEqual(impactedAtfTests[0].meta[TEST_FINAL_STATUS], 'fail')
             const efdRetries = impactedAtfTests.filter(
               test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd
             )
-            assert.strictEqual(atfRetries.length, 2)
             assert.strictEqual(efdRetries.length, 0)
           })
 

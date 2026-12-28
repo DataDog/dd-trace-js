@@ -26,6 +26,7 @@ const {
   TEST_RETRY_REASON,
   TEST_RETRY_REASON_TYPES,
   TEST_IS_MODIFIED,
+  TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED,
   TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX,
   TEST_MANAGEMENT_IS_QUARANTINED,
   TEST_NAME,
@@ -410,19 +411,17 @@ versions.forEach((version) => {
                 const testSession = events.find(event => event.type === 'test_session_end').content
 
                 assert.strictEqual(testSession.meta[TEST_STATUS], 'fail')
-                assert.strictEqual(tests.length, numAttemptToFixRetries + 1)
+                assert.strictEqual(tests.length, 1)
                 assert.strictEqual(tests.filter(test => test.meta[TEST_IS_MODIFIED] === 'true').length, 1)
                 for (const test of tests) {
                   assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
                   assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_QUARANTINED], 'true')
+                  assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
                   assert.notStrictEqual(test.meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.efd)
                 }
 
                 const retries = tests.filter(test => test.meta[TEST_IS_RETRY] === 'true')
-                assert.strictEqual(retries.length, numAttemptToFixRetries)
-                assert.ok(retries.every(
-                  test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atf
-                ))
+                assert.strictEqual(retries.length, 0)
               }, { hardTimeout: 60_000 })
 
             const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])

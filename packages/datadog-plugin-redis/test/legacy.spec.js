@@ -5,6 +5,7 @@ const assert = require('node:assert/strict')
 const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
 
 const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
+const { getErrorType } = require('../../dd-trace/src/util')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { withNamingSchema, withPeerService, withVersions } = require('../../dd-trace/test/setup/mocha')
 const { expectedSchema, rawExpectedSchema } = require('./naming')
@@ -123,7 +124,7 @@ describe('Legacy Plugin', () => {
             if (!error || !span) return
 
             try {
-              assert.strictEqual(span.meta[ERROR_TYPE], error.name)
+              assert.strictEqual(span.meta[ERROR_TYPE], getErrorType(error))
               assert.strictEqual(span.meta[ERROR_MESSAGE], error.message)
               assert.strictEqual(span.meta[ERROR_STACK], error.stack)
               assert.strictEqual(span.meta.component, 'redis')

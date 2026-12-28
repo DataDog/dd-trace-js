@@ -14,7 +14,8 @@ class Test {
       inputData: 'this is a',
       outputData: 'test',
       tags: { team: 'ml' },
-      costTags: ['team']
+      costTags: ['team'],
+      intent: 'Say hello'
     })
 
     return 'world'

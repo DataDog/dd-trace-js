@@ -254,11 +254,12 @@ NATIVE_METRICS_VARIANTS.forEach((nativeMetrics) => {
             DD_RUNTIME_METRICS_EVENT_LOOP_ENABLED: true,
             DD_RUNTIME_METRICS_GC_ENABLED: true,
           },
-          resource: {},
-          tags: {
-            str: 'bar',
-            obj: {},
-            invalid: 't{e*s#t5-:./',
+          resource: {
+            DD_TAGS: {
+              str: 'bar',
+              obj: {},
+              invalid: 't{e*s#t5-:./',
+            },
           },
           DD_RUNTIME_METRICS_FLUSH_INTERVAL: 10000,
           getOrigin: () => {
@@ -347,15 +348,15 @@ NATIVE_METRICS_VARIANTS.forEach((nativeMetrics) => {
         })
 
         it('should refresh the DogStatsD client tags when the identity-refresh channel fires', () => {
-          config.tags['runtime-id'] = 'initial-id'
+          config.resource.DD_TAGS['runtime-id'] = 'initial-id'
           config.runtimeMetrics.DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED = true
           runtimeMetrics.stop()
           runtimeMetrics.start(config)
           client.updateTags.resetHistory()
 
-          // Simulates `proxy.js#refreshIdentity` mutating `config.tags` in place
+          // Simulates `proxy.js#refreshIdentity` mutating `config.resource.DD_TAGS` in place
           // and then publishing to the shared identity-refresh channel (MicroVM clone resume).
-          config.tags['runtime-id'] = 'refreshed-id'
+          config.resource.DD_TAGS['runtime-id'] = 'refreshed-id'
           identityRefreshChannel.publish(config)
 
           sinon.assert.calledOnce(client.updateTags)
@@ -1076,8 +1077,7 @@ describeSamplePerIteration('runtimeMetrics event loop delay via samplePerIterati
         DD_RUNTIME_METRICS_GC_ENABLED: true,
         DD_RUNTIME_METRICS_NATIVE: true,
       },
-      resource: {},
-      tags: {},
+      resource: { DD_TAGS: {} },
       DD_RUNTIME_METRICS_FLUSH_INTERVAL: 10000,
       getOrigin: () => 'default',
     }
@@ -1674,8 +1674,7 @@ describe('OTLP runtime metrics — pipeline flow', () => {
         DD_RUNTIME_METRICS_GC_ENABLED: false,
       },
       dogstatsd: { DD_DOGSTATSD_HOST: '127.0.0.1', DD_DOGSTATSD_PORT: 8125 },
-      resource: {},
-      tags: {},
+      resource: { DD_TAGS: {} },
     })
     reader.forceFlush()
 

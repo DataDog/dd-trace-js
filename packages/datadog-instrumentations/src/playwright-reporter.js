@@ -6,6 +6,7 @@ const libraryConfigurationCh = channel('ci:playwright:library-configuration')
 const reporterErrorCh = channel('ci:playwright:reporter:error')
 const reporterRunSummaryCh = channel('ci:playwright:reporter:run-summary')
 const reporterSuiteHookErrorCh = channel('ci:playwright:reporter:suite-hook-error')
+const reporterTestEndCh = channel('ci:playwright:reporter:test-end')
 const suitesWithHookErrors = new Set()
 const PLAYWRIGHT_REPORTER_ERROR_MESSAGE = 'Error in reporter'
 const PLAYWRIGHT_REPORTER_ERROR_CALLER_RE =
@@ -151,10 +152,17 @@ class DatadogPlaywrightReporter {
   onStdErr () {}
 
   /**
-   * Implements the reporter v2 lifecycle hook required by older Playwright versions.
+   * Notifies Playwright instrumentation when the dispatcher finalizes a test result,
+   * including dispatcher-synthesized skipped results that never emit a worker testEnd.
    *
+   * @param {object} test
+   * @param {object} result
    */
-  onTestEnd () {}
+  onTestEnd (test, result) {
+    if (test?._ddIsAttemptToFix) {
+      reporterTestEndCh.publish({ test, result })
+    }
+  }
 
   /**
    * Implements the reporter v2 lifecycle hook required by older Playwright versions.
@@ -193,7 +201,7 @@ class DatadogPlaywrightReporter {
             quarantinedFailureCount += 1
             addSerialSuites(quarantinedSerialSuites, test)
           }
-        } else if (outcome === 'skipped' && !test._ddShouldSkipEfdRetry &&
+        } else if (outcome === 'skipped' && !test._ddShouldSkipEfdRetry && !test._ddShouldSkipAttemptToFixRetry &&
           (!test._ddIsDisabled || test._ddIsAttemptToFix)) {
           skippedTests.push(test)
         }

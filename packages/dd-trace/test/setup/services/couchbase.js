@@ -12,14 +12,16 @@ function waitForCouchbase () {
       httpRequest({
         method: 'POST',
         url: n1qlEndpoint,
-        data: { statement: 'SELECT * FROM system:keyspaces WHERE name="datadog-test"' },
+        data: {
+          statement: 'SELECT RAW COUNT(*) FROM `datadog-test` USE KEYS "dd-trace-readiness"',
+        },
         auth: {
           username: 'Administrator',
           password: 'password',
         },
       })
         .then(response => {
-          if (!response.data.results?.length) {
+          if (response.data.status !== 'success' || !response.data.results?.length) {
             const err = new Error('datadog-test keyspace not ready')
             if (!operation.retry(err)) reject(err)
           } else {

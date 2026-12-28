@@ -1443,7 +1443,7 @@ describe('Plugin', () => {
           client.end(done)
 
           global._ddtrace._tracer.configure({
-            env: 'tester',
+            resource: { DD_ENV: 'tester' },
             sampling: { DD_TRACE_SAMPLE_RATE: 1 },
             dataStreams: global._ddtrace._tracer._config.dataStreams,
           })
@@ -1472,7 +1472,7 @@ describe('Plugin', () => {
 
         it('query text should contain rejected sampling decision in the traceparent', async () => {
           global._ddtrace._tracer.configure({
-            env: 'tester',
+            resource: { DD_ENV: 'tester' },
             sampling: { DD_TRACE_SAMPLE_RATE: 0 },
             dataStreams: global._ddtrace._tracer._config.dataStreams,
           })

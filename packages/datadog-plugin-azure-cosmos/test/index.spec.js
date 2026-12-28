@@ -183,7 +183,7 @@ describe('Plugin', () => {
                 'cosmosdb.container': 'testContainer',
                 'cosmosdb.connection.mode': 'gateway',
                 'error.message': 'The document already exists in the collection.',
-                'error.type': 'Error',
+                'error.type': 'ErrorResponse',
               },
             })
 

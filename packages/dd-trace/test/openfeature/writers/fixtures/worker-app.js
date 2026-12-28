@@ -124,6 +124,7 @@ if (mode === 'nested' && isMainThread) {
   if (mode === 'idle' || mode === 'startup-failure') {
     writer = new Writer(/** @type {Config} */ ({
       agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:9') },
+      logging: {},
       resource: { DD_SERVICE: 'worker-test' },
     }))
     const invalidRoute = /** @type {Route} */ ({ url: { href: 'invalid' }, basePath: '' })
@@ -202,8 +203,8 @@ if (mode === 'nested' && isMainThread) {
         : new URL('http://127.0.0.1:' + /** @type {import('node:net').AddressInfo} */ (server.address()).port)
       writer = new Writer(/** @type {Config} */ ({
         agent: { DD_TRACE_AGENT_URL: url },
-        resource: { DD_SERVICE: 'worker-test' },
-        env: 'test',
+        logging: {},
+        resource: { DD_SERVICE: 'worker-test', DD_ENV: 'test', DD_VERSION: '1.2.3' },
       }))
       const directRoute = { url, basePath: '', headers: { 'DD-API-KEY': 'test-key' } }
       writer.setEnabled(true, mode === 'fallback'

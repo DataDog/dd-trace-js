@@ -83,10 +83,12 @@ jobs:
       - uses: ./.github/actions/install
         with:
           prepare-tracer-config: 'false'
-      - run: mkdir npm bun
-      - run: FILENAME=$(npm pack --silent) && tar -zxf "$FILENAME" -C npm
-      - run: ./node_modules/.bin/bun pm pack --gzip-level 0 --filename bun.tgz && tar -zxf bun.tgz -C bun
-      - run: diff -r npm bun
+      - run: mkdir "$RUNNER_TEMP/npm-pack" "$RUNNER_TEMP/bun-pack"
+      - run: FILENAME=$(npm pack --silent) && tar -zxf "$FILENAME" -C "$RUNNER_TEMP/npm-pack"
+      - run: |
+          ./node_modules/.bin/bun pm pack --gzip-level 0 --filename bun.tgz
+          tar -zxf bun.tgz -C "$RUNNER_TEMP/bun-pack"
+      - run: diff -r "$RUNNER_TEMP/npm-pack" "$RUNNER_TEMP/bun-pack"
 
   bun-runtime:
     runs-on: ubuntu-latest
@@ -222,7 +224,9 @@ jobs:
       - uses: ./.github/actions/node
         with:
           version: ${{ matrix.version }}
-      - run: node node_modules/.bin/mocha --colors --timeout 30000 integration-tests/init.spec.js
+      - run: >-
+          node node_modules/.bin/mocha --config integration-tests/mocha-guardrails.js
+          --timeout 30000 integration-tests/init.spec.js
       - uses: ./.github/actions/upload-junit-artifacts
         if: "!cancelled()"
         with:

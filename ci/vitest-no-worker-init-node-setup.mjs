@@ -26,7 +26,12 @@ if (worker && (isNoWorkerInitActive || isVmWorker)) {
   const vitestRunner = vitest.TestRunner || await import(pathToFileURL(vitestRequire.resolve('vitest/suite')).href)
 
   globalThis[Symbol.for('dd-trace.vitest.api')] = vitest
-  globalThis[Symbol.for('dd-trace.vitest.set-fn')] = vitestRunner.setTestFn || vitestRunner.setFn
+  globalThis[Symbol.for('dd-trace.vitest.set-fn')] =
+    vitestRunner.setTestFn && vitestRunner.setTestFn !== vitestRunner.getTestFn
+      ? vitestRunner.setTestFn
+      : vitestRunner.setFn
+  globalThis[Symbol.for('dd-trace.vitest.get-hooks')] = vitestRunner.getSuiteHooks || vitestRunner.getHooks
+  globalThis[Symbol.for('dd-trace.vitest.get-current-suite')] = vitestRunner.getCurrentSuite
   globalThis[Symbol.for('dd-trace.vitest.skip-task')] = skip => skip('Skipped by Datadog Test Optimization')
   captureDeclarations(vitest.test, vitestRunner.getCurrentSuite)
 

@@ -27,8 +27,9 @@ describe('OpenFeature configuration source', () => {
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_POLL_INTERVAL_SECONDS: 30,
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_REQUEST_TIMEOUT_SECONDS: 5,
       },
-      resource: {},
-      env: 'my env',
+      resource: {
+        DD_ENV: 'my env',
+      },
     }
     log = {
       debug: sinon.spy(),
@@ -62,7 +63,7 @@ describe('OpenFeature configuration source', () => {
 
   it('derives the staging UFC CDN endpoint from DD_SITE', () => {
     config.agent.DD_SITE = 'datad0g.com'
-    config.env = 'staging'
+    config.resource.DD_ENV = 'staging'
 
     assert.strictEqual(
       createSourceConfig().endpoint.toString(),
@@ -180,7 +181,7 @@ describe('OpenFeature configuration source', () => {
 
   it('derives and creates the managed GovCloud endpoint without hard-coding availability', () => {
     config.agent.DD_SITE = 'DDOG-GOV.COM'
-    config.env = 'prod'
+    config.resource.DD_ENV = 'prod'
     const applyConfiguration = sinon.spy()
 
     const source = configurationSource.create(config, applyConfiguration)

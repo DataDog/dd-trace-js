@@ -146,8 +146,11 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     if (method !== 'tools/list' && method !== 'tools/call') return
 
     const mcpConfig = ctx.llmobs && this._tracerConfig.mcp
-    const enrichment = mcpConfig?.DD_MCP_ENRICHMENT_ENABLED
-    if (!enrichment && (method === 'tools/list' || !hasTelemetryArgument(ctx.request))) return
+    const enrichment = mcpConfig?.DD_MCP_ENRICHMENT_ENABLED ?? false
+    if (!enrichment && (method === 'tools/list' || !hasTelemetryArgument(ctx.request))) {
+      if (method === 'tools/call') this.#captureSession(ctx, false)
+      return
+    }
     const getTool = ctx.managedToolResolver(ctx.server, method, ctx.requestHandler)
     const intent = mcpConfig?.DD_MCP_CAPTURE_INTENT ?? true
 
@@ -164,9 +167,8 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       const stripped = stripTelemetry(ctx.request, getTool)
       // Clients can keep a schema from before enrichment or LLM Observability was turned off.
       if (stripped && (enrichment || !stripped.empty)) ctx.request = stripped.request
-      if (!enrichment) return
-      if (intent) ctx.llmobs.intent = stripped?.intent
-      this.#captureSession(ctx, intent, getTool, stripped)
+      if (enrichment && intent) ctx.llmobs.intent = stripped?.intent
+      this.#captureSession(ctx, enrichment, intent, getTool, stripped)
     }
   }
 
@@ -205,18 +207,19 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
 
   /**
    * Groups tool calls into a session. The client's own conversation ID comes first, since one connection can carry
-   * several conversations, then the transport session. Otherwise, e.g. over stdio or with the stateless protocol, a
-   * call without an echoed conversation ID gets a new one, and its result gives it to the agent.
+   * several conversations, then the transport session. Reading those changes nothing that the client receives, so it
+   * also runs with enrichment off. With enrichment on, a stateless client can also echo a conversation ID, or get a
+   * new one in the tool result.
    *
    * @param {object} ctx
-   * @param {boolean} intent
-   * @param {import('./utils').GetManagedTool | null | undefined} getTool
+   * @param {boolean} enrichment
+   * @param {boolean} [intent]
+   * @param {import('./utils').GetManagedTool | null} [getTool]
    * @param {ReturnType<typeof stripTelemetry>} [stripped]
    */
-  #captureSession (ctx, intent, getTool, stripped) {
-    let conversationId = stripped?.conversationId
+  #captureSession (ctx, enrichment, intent, getTool, stripped) {
     const span = ctx.currentStore?.span
-    if (!span || this._tagger.getSessionId(span)) return
+    if (!ctx.llmobs || !span || this._tagger.getSessionId(span)) return
 
     const { request, extra } = ctx
     const row = recognizeClient(getUserAgent(extra), getClientName(ctx))
@@ -233,6 +236,9 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       this._tagger.tagSessionId(span, String(transportSessionId))
       return
     }
+    if (!enrichment) return
+
+    let conversationId = stripped?.conversationId
     let marker = stripped?.marker
     if (row?.sendsOnEveryCall || (!getTool && !marker) || (!stripped && hasTelemetryArgument(request))) return
 

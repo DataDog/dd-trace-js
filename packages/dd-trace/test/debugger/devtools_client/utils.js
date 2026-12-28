@@ -62,6 +62,7 @@ module.exports = {
  *   maxLength?: number
  * }} [capture]
  * @property {{ snapshotsPerSecond?: number }} [sampling]
+ * @property {{ limit?: number, unit?: string } | null} [budget]
  */
 
 /**

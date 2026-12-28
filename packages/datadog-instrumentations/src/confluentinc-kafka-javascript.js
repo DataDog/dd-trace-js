@@ -40,8 +40,76 @@ const NO_MERGEABLE_KEYS = []
 /** @type {NativeHeaders} */
 const EMPTY_NATIVE_HEADERS = []
 
-// we need to store the offset per partition per topic for the consumer to track offsets for DSM
-const latestConsumerOffsets = new Map()
+/**
+ * Confluent replaces its metrics object on disconnect. Use it to keep each result with its connection.
+ * @type {WeakMap<object, string>}
+ */
+const clusterIds = new WeakMap()
+const kafkaJsConsumers = new WeakMap()
+
+const kafkaJsRunStart = channel('tracing:orchestrion:@confluentinc/kafka-javascript:runInternal:start')
+kafkaJsRunStart.subscribe(({ self, arguments: [options] }) => {
+  const state = channels.consumerStart.hasSubscribers && kafkaJsConsumers.get(self)
+  if (!state) {
+    return
+  }
+
+  const { groupId, offsets } = state
+  const nativeClient = getConnectedNativeClient(self)
+  const bootstrapServers = getBootstrapServers(nativeClient?.globalConfig)
+  const metrics = nativeClient?.metrics
+
+  const eachMessage = Object.getOwnPropertyDescriptor(options, 'eachMessage')
+  if (typeof eachMessage?.value === 'function' && eachMessage.writable) {
+    options.eachMessage = wrapKafkaCallback(
+      eachMessage.value,
+      {
+        startCh: channels.consumerStart,
+        commitCh: channels.consumerCommit,
+        finishCh: channels.consumerFinish,
+        errorCh: channels.consumerError,
+      },
+      (payload) => {
+        return {
+          topic: payload?.topic,
+          partition: payload?.partition,
+          offset: payload?.message?.offset,
+          message: payload?.message,
+          groupId,
+          clusterId: clusterIds.get(metrics),
+          bootstrapServers,
+        }
+      },
+      offsets
+    )
+  }
+
+  const eachBatch = Object.getOwnPropertyDescriptor(options, 'eachBatch')
+  if (typeof eachBatch?.value === 'function' && eachBatch.writable) {
+    options.eachBatch = wrapKafkaCallback(
+      eachBatch.value,
+      {
+        startCh: channels.batchConsumerStart,
+        commitCh: channels.batchConsumerCommit,
+        finishCh: channels.batchConsumerFinish,
+        errorCh: channels.batchConsumerError,
+      },
+      (payload) => {
+        const { batch } = payload
+        return {
+          topic: batch?.topic,
+          partition: batch?.partition,
+          offset: batch?.messages[batch?.messages?.length - 1]?.offset,
+          messages: batch?.messages,
+          groupId,
+          clusterId: clusterIds.get(metrics),
+          bootstrapServers,
+        }
+      },
+      offsets
+    )
+  }
+})
 
 addHook({ name: '@confluentinc/kafka-javascript', versions: ['>=1.0.0'] }, (module) => {
   // Hook native module classes first
@@ -55,12 +123,36 @@ addHook({ name: '@confluentinc/kafka-javascript', versions: ['>=1.0.0'] }, (modu
   return module
 })
 
+addHook({ name: '@confluentinc/kafka-javascript', file: 'lib/client.js', versions: ['>=1.0.0'] }, Client => {
+  if (typeof Client?.prototype?.clusterId !== 'function') return Client
+
+  // Confluent accepts an omitted callback. Shimmer lets the SDK own callback validation.
+  shimmer.wrap(Client.prototype, 'clusterId', function wrapClusterId (clusterId) {
+    return function wrappedClusterId (timeout, callback) {
+      // A metadata failure during connect can retry before Confluent replaces its metrics.
+      if (typeof callback === 'function' && !this?._isConnecting &&
+          (channels.producerStart.hasSubscribers || channels.consumerStart.hasSubscribers)) {
+        const metrics = this?.metrics
+        if (metrics && typeof metrics === 'object') {
+          arguments[1] = function captureClusterId (error, id) {
+            if (!error && id) clusterIds.set(metrics, id)
+            return Reflect.apply(callback, this, arguments)
+          }
+        }
+      }
+      return Reflect.apply(clusterId, this, arguments)
+    }
+  })
+  return Client
+})
+
 function instrumentBaseModule (module) {
   // Helper function to wrap producer classes
   function wrapProducerClass (ProducerClass, className) {
     return shimmer.wrap(module, className, function wrapProducer (Original) {
       return function wrappedProducer (...args) {
         const producer = new Original(...args)
+        const bootstrapServers = getBootstrapServers(producer.globalConfig)
 
         // Hook the produce method
         if (typeof producer?.produce === 'function') {
@@ -70,7 +162,6 @@ function instrumentBaseModule (module) {
                 return produce.apply(this, arguments)
               }
 
-              const brokers = this.globalConfig?.['bootstrap.servers']
               const nativeHeaders = Array.isArray(headers) ? headers : EMPTY_NATIVE_HEADERS
 
               let carrier
@@ -99,7 +190,8 @@ function instrumentBaseModule (module) {
                   value: message,
                   headers: carrier,
                 }],
-                bootstrapServers: brokers,
+                bootstrapServers,
+                clusterId: clusterIds.get(producer.metrics),
               }
 
               return channels.producerStart.runStores(ctx, () => {
@@ -139,6 +231,15 @@ function instrumentBaseModule (module) {
       return function wrappedConsumer (...args) {
         const consumer = new Original(...args)
         const groupId = this.groupId || (args[0]?.['group.id'])
+        const offsets = new Map()
+        const bootstrapServers = getBootstrapServers(consumer.globalConfig)
+        let connectionGeneration = 0
+        if (typeof consumer.on === 'function') {
+          consumer.on('disconnected', () => {
+            connectionGeneration++
+            offsets.clear()
+          })
+        }
 
         // Wrap the consume method
         if (typeof consumer?.consume === 'function') {
@@ -152,13 +253,15 @@ function instrumentBaseModule (module) {
                 callback = numMessages
               }
 
-              const ctx = {
-                groupId,
-              }
               // Handle callback-based consumption
               if (typeof callback === 'function') {
+                const { metrics } = consumer
+                const generation = connectionGeneration
+                const ctx = { groupId, bootstrapServers, clusterId: undefined }
                 return consume.call(this, numMessages, function wrappedCallback (err, messages) {
+                  ctx.clusterId = clusterIds.get(metrics)
                   if (messages && messages.length > 0) {
+                    const currentOffsets = generation === connectionGeneration ? offsets : undefined
                     for (const message of messages) {
                       ctx.topic = message?.topic
                       ctx.partition = message?.partition
@@ -166,7 +269,9 @@ function instrumentBaseModule (module) {
 
                       // TODO: We should be using publish here instead of runStores but we need bindStart to be called
                       channels.consumerStart.runStores(ctx, () => {})
-                      updateLatestOffset(message?.topic, message?.partition, message?.offset, groupId)
+                      updateLatestOffset(
+                        currentOffsets, message?.topic, message?.partition, message?.offset, groupId, ctx.clusterId
+                      )
                     }
                   }
 
@@ -197,7 +302,7 @@ function instrumentBaseModule (module) {
 
           // Wrap the commit method for handling offset commits
           if (consumer && typeof consumer.commit === 'function') {
-            shimmer.wrap(consumer, 'commit', wrapCommit)
+            shimmer.wrap(consumer, 'commit', commit => wrapCommit(commit, offsets))
           }
         }
 
@@ -229,21 +334,14 @@ function instrumentKafkaJS (kafkaJS) {
     shimmer.wrap(kafkaJS, 'Kafka', function wrapKafka (OriginalKafka) {
       return function KafkaWrapper (options) {
         const kafka = new OriginalKafka(options)
-        const kafkaJSOptions = options?.kafkaJS || options
-        const brokers = kafkaJSOptions?.brokers ? kafkaJSOptions.brokers.join(',') : ''
-
-        // Store brokers for later use
-        kafka._ddBrokers = brokers
 
         // Wrap the producer method if it exists
         if (typeof kafka?.producer === 'function') {
           shimmer.wrap(kafka, 'producer', function wrapProducerMethod (producerMethod) {
             return function wrappedProducerMethod (...args) {
               const producer = producerMethod.apply(this, args)
-
-              if (!brokers && args?.[0]?.['bootstrap.servers']) {
-                kafka._ddBrokers = args[0]['bootstrap.servers']
-              }
+              let connectedClient
+              let bootstrapServers
 
               // Wrap the send method of the producer
               if (producer && typeof producer.send === 'function') {
@@ -254,6 +352,8 @@ function instrumentKafkaJS (kafkaJS) {
                     }
 
                     const disableHeaderInjection = disabledHeaderWeakSet.has(producer)
+                    const nativeClient = connectedClient ?? getConnectedNativeClient(producer)
+                    const servers = bootstrapServers ?? getBootstrapServers(nativeClient?.globalConfig)
 
                     // Hand the underlying client a shallow clone so neither
                     // injection nor the client's auto-fields (it sets
@@ -272,7 +372,8 @@ function instrumentKafkaJS (kafkaJS) {
                     const ctx = {
                       topic: outgoingPayload?.topic,
                       messages: outgoingPayload?.messages || [],
-                      bootstrapServers: kafka._ddBrokers,
+                      bootstrapServers: servers,
+                      clusterId: clusterIds.get(nativeClient?.metrics),
                       disableHeaderInjection,
                     }
 
@@ -281,6 +382,9 @@ function instrumentKafkaJS (kafkaJS) {
                         const result = send.call(this, outgoingPayload)
 
                         result.then((res) => {
+                          // KafkaJS can replace a ready native client during connection retries.
+                          connectedClient ??= nativeClient
+                          bootstrapServers ??= servers
                           ctx.result = res
                           channels.producerCommit.publish(ctx)
                           channels.producerFinish.publish(ctx)
@@ -326,65 +430,15 @@ function instrumentKafkaJS (kafkaJS) {
             return function wrappedConsumerMethod (config) {
               const consumer = consumerMethod.apply(this, arguments)
               const groupId = getGroupId(config)
+              const offsets = new Map()
 
-              // Wrap the run method for handling message consumption
               if (typeof consumer?.run === 'function') {
-                shimmer.wrap(consumer, 'run', function wrapRun (run) {
-                  return function wrappedRun (options) {
-                    if (!channels.consumerStart.hasSubscribers) {
-                      return run.apply(this, arguments)
-                    }
-
-                    const eachMessage = options?.eachMessage
-                    const eachBatch = options?.eachBatch
-                    if (eachMessage) {
-                      options.eachMessage = wrapKafkaCallback(
-                        eachMessage,
-                        {
-                          startCh: channels.consumerStart,
-                          commitCh: channels.consumerCommit,
-                          finishCh: channels.consumerFinish,
-                          errorCh: channels.consumerError,
-                        },
-                        (payload) => {
-                          return {
-                            topic: payload?.topic,
-                            partition: payload?.partition,
-                            offset: payload?.message?.offset,
-                            message: payload?.message,
-                            groupId,
-                          }
-                        })
-                    } else if (eachBatch) {
-                      options.eachBatch = wrapKafkaCallback(
-                        eachBatch,
-                        {
-                          startCh: channels.batchConsumerStart,
-                          commitCh: channels.batchConsumerCommit,
-                          finishCh: channels.batchConsumerFinish,
-                          errorCh: channels.batchConsumerError,
-                        },
-                        (payload) => {
-                          const { batch } = payload
-                          return {
-                            topic: batch?.topic,
-                            partition: batch?.partition,
-                            offset: batch?.messages[batch?.messages?.length - 1]?.offset,
-                            messages: batch?.messages,
-                            groupId,
-                          }
-                        }
-                      )
-                    }
-
-                    return run.apply(this, arguments)
-                  }
-                })
+                kafkaJsConsumers.set(consumer, { groupId, offsets })
               }
 
               // Wrap the commit method for handling offset commits
               if (typeof consumer?.commitOffsets === 'function') {
-                shimmer.wrap(consumer, 'commitOffsets', wrapCommit)
+                shimmer.wrap(consumer, 'commitOffsets', commit => wrapCommit(commit, offsets))
               }
 
               return consumer
@@ -398,20 +452,24 @@ function instrumentKafkaJS (kafkaJS) {
   }
 }
 
-function wrapCommit (commit) {
+function wrapCommit (commit, offsets) {
   return function wrappedCommit (options) {
     if (!channels.consumerCommit.hasSubscribers) {
       return commit.apply(this, arguments)
     }
 
     const result = commit.apply(this, arguments)
-    channels.consumerCommit.publish(getLatestOffsets())
-    latestConsumerOffsets.clear()
+    const committed = []
+    for (const partitions of offsets.values()) {
+      for (const record of partitions.values()) committed.push(record)
+    }
+    channels.consumerCommit.publish(committed)
+    offsets.clear()
     return result
   }
 }
 
-function wrapKafkaCallback (callback, { startCh, commitCh, finishCh, errorCh }, getPayload) {
+function wrapKafkaCallback (callback, { startCh, commitCh, finishCh, errorCh }, getPayload, offsets) {
   return function wrappedKafkaCallback (payload) {
     const commitPayload = getPayload(payload)
 
@@ -420,7 +478,14 @@ function wrapKafkaCallback (callback, { startCh, commitCh, finishCh, errorCh }, 
     }
 
     return startCh.runStores(ctx, () => {
-      updateLatestOffset(commitPayload?.topic, commitPayload?.partition, commitPayload?.offset, commitPayload?.groupId)
+      updateLatestOffset(
+        offsets,
+        commitPayload?.topic,
+        commitPayload?.partition,
+        commitPayload?.offset,
+        commitPayload?.groupId,
+        commitPayload?.clusterId
+      )
 
       try {
         const result = callback.apply(this, arguments)
@@ -459,19 +524,57 @@ function getGroupId (config) {
   return ''
 }
 
-function updateLatestOffset (topic, partition, offset, groupId) {
-  const key = `${topic}:${partition}`
-  latestConsumerOffsets.set(key, {
+function updateLatestOffset (offsets, topic, partition, offset, groupId, clusterId) {
+  if (!offsets) return
+  let partitions = offsets.get(topic)
+  if (!partitions) {
+    partitions = new Map()
+    offsets.set(topic, partitions)
+  }
+  partitions.set(partition, {
     topic,
     partition,
     offset,
     groupId,
+    clusterId,
   })
 }
 
-function getLatestOffsets () {
-  return [...latestConsumerOffsets.values()]
+/** @typedef {{ 'bootstrap.servers'?: string, 'metadata.broker.list'?: string }} BrokerOptions */
+
+/**
+ * @param {{ _getInternalClient?: () => NativeClient | null }} client
+ */
+function getConnectedNativeClient (client) {
+  // Confluent applies serializer and deserializer builder results before constructing the native client.
+  if (typeof client._getInternalClient !== 'function') return
+  const nativeClient = client._getInternalClient()
+  if (!nativeClient?.isConnected?.() || nativeClient._isConnecting) return
+  return nativeClient
 }
+
+/**
+ * @param {BrokerOptions} [config]
+ */
+function getBootstrapServers (config) {
+  if (!config) return
+  let brokers
+  // The binding sets both aliases in property order.
+  for (const key of Object.keys(config)) {
+    if (key === 'bootstrap.servers' || key === 'metadata.broker.list') {
+      brokers = config[key]
+    }
+  }
+  return brokers
+}
+
+/**
+ * @typedef {object} NativeClient
+ * @property {() => boolean} [isConnected]
+ * @property {boolean} [_isConnecting]
+ * @property {object} [metrics]
+ * @property {BrokerOptions} [globalConfig]
+ */
 
 /**
  * `Producer::NodeProduce` reads the first *enumerable* own key of each entry and

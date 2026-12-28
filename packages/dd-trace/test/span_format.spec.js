@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const { inspect } = require('node:util')
+const vm = require('node:vm')
 
 const { describe, it, beforeEach } = require('mocha')
 const sinon = require('sinon')
@@ -730,6 +731,127 @@ describe('spanFormat', () => {
       assert.strictEqual(trace.meta[ERROR_MESSAGE], error.message)
       assert.strictEqual(trace.meta[ERROR_TYPE], error.name)
       assert.strictEqual(trace.meta[ERROR_STACK], error.stack)
+    })
+
+    describe('error type', () => {
+      function formatError (error) {
+        spanContext._tags.error = error
+        return spanFormat(span).meta
+      }
+
+      function captureError (fn) {
+        try {
+          fn()
+        } catch (error) {
+          return error
+        }
+        assert.fail('expected an error')
+      }
+
+      it('should use the constructor name of a subclass that does not set a name', () => {
+        class FooError extends Error {}
+        class BarError extends Error {}
+
+        function fail (ErrorType) {
+          throw new ErrorType('boom')
+        }
+
+        const foo = formatError(captureError(() => fail(FooError)))
+        const bar = formatError(captureError(() => fail(BarError)))
+
+        assert.strictEqual(foo[ERROR_TYPE], 'FooError')
+        assert.strictEqual(bar[ERROR_TYPE], 'BarError')
+        assert.match(foo[ERROR_STACK], /^Error: boom\n {4}at fail/)
+      })
+
+      it('should use the constructor name of a subclass of a built-in error type', () => {
+        class InvalidAmountError extends TypeError {}
+
+        assert.strictEqual(formatError(new InvalidAmountError('boom'))[ERROR_TYPE], 'InvalidAmountError')
+      })
+
+      it('should keep a name set on the instance or the prototype', () => {
+        class NamedError extends Error {
+          constructor (message) {
+            super(message)
+            this.name = 'CustomName'
+          }
+        }
+        class PrototypeNamedError extends Error {}
+        PrototypeNamedError.prototype.name = 'PrototypeName'
+        class BuiltInNamedError extends Error {}
+        BuiltInNamedError.prototype.name = 'TypeError'
+        const assigned = new Error('boom')
+        assigned.name = 'AssignedName'
+
+        assert.strictEqual(formatError(new NamedError('boom'))[ERROR_TYPE], 'CustomName')
+        assert.strictEqual(formatError(new PrototypeNamedError('boom'))[ERROR_TYPE], 'PrototypeName')
+        assert.strictEqual(formatError(new BuiltInNamedError('boom'))[ERROR_TYPE], 'TypeError')
+        assert.strictEqual(formatError(assigned)[ERROR_TYPE], 'AssignedName')
+      })
+
+      it('should keep the name of built-in errors and DOMException', () => {
+        assert.strictEqual(formatError(new Error('boom'))[ERROR_TYPE], 'Error')
+        assert.strictEqual(formatError(new TypeError('boom'))[ERROR_TYPE], 'TypeError')
+        assert.strictEqual(formatError(new DOMException('boom', 'AbortError'))[ERROR_TYPE], 'AbortError')
+        assert.strictEqual(formatError(new DOMException('boom', 'TimeoutError'))[ERROR_TYPE], 'TimeoutError')
+        assert.strictEqual(formatError(new DOMException('boom', 'SyntaxError'))[ERROR_TYPE], 'SyntaxError')
+        assert.strictEqual(formatError(new DOMException('boom'))[ERROR_TYPE], 'Error')
+      })
+
+      it('should keep a prototype name on a subclass that does not reset its constructor', () => {
+        function LegacyError (message) {
+          this.message = message
+        }
+        LegacyError.prototype = Object.create(Error.prototype)
+        LegacyError.prototype.name = 'LegacyError'
+
+        assert.strictEqual(formatError(new LegacyError('boom'))[ERROR_TYPE], 'LegacyError')
+      })
+
+      it('should use the inherited name for an anonymous subclass', () => {
+        const error = new (class extends Error {})('boom')
+
+        assert.strictEqual(formatError(error)[ERROR_TYPE], 'Error')
+      })
+
+      it('should keep a prototype name on a subclass named like a built-in', () => {
+        class TypeError extends Error {}
+        TypeError.prototype.name = 'PublicError'
+        class CancelledError extends TypeError {}
+
+        assert.strictEqual(formatError(new TypeError('boom'))[ERROR_TYPE], 'PublicError')
+        assert.strictEqual(formatError(new CancelledError('boom'))[ERROR_TYPE], 'PublicError')
+      })
+
+      it('should not report a type for an error-like value with an anonymous constructor', () => {
+        const meta = formatError(new (class { constructor () { this.message = 'boom' } })())
+
+        assert.ok(!(ERROR_TYPE in meta))
+      })
+
+      it('should use the constructor name of an error-like value without a name', () => {
+        class ServiceFailure {
+          constructor () {
+            this.message = 'unavailable'
+          }
+        }
+
+        assert.strictEqual(formatError(new ServiceFailure())[ERROR_TYPE], 'ServiceFailure')
+      })
+
+      it('should not report a type for a plain error-like object without a name', () => {
+        const meta = formatError({ message: 'quota exceeded', code: 429 })
+
+        assert.ok(!(ERROR_TYPE in meta))
+        assert.strictEqual(meta[ERROR_MESSAGE], 'quota exceeded')
+      })
+
+      it('should not report a type for a plain error-like object from another realm', () => {
+        const meta = formatError(vm.runInNewContext('({ message: "boom" })'))
+
+        assert.ok(!(ERROR_TYPE in meta))
+      })
     })
 
     it('should skip error properties without a value', () => {

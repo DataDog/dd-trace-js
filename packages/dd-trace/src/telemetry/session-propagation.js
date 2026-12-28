@@ -11,7 +11,7 @@ function isOptionsObject (value) {
 }
 
 function getEnvWithRuntimeId (env) {
-  const runtimeId = savedConfig.DD_ROOT_JS_SESSION_ID || savedConfig.tags['runtime-id']
+  const runtimeId = savedConfig.DD_ROOT_JS_SESSION_ID || savedConfig.resource.DD_TAGS['runtime-id']
   // eslint-disable-next-line eslint-rules/eslint-process-env
   return { ...(env ?? process.env), DD_ROOT_JS_SESSION_ID: runtimeId }
 }

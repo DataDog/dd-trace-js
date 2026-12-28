@@ -17,6 +17,7 @@ const {
 const { FakeCiVisIntake } = require('../ci-visibility-intake')
 const { startWebAppServer, stopWebAppServer } = require('../ci-visibility/web-app-server')
 const {
+  TEST_NAME,
   TEST_STATUS,
   TEST_SUITE,
   TEST_CODE_COVERAGE_ENABLED,
@@ -140,11 +141,12 @@ moduleTypes.forEach(({
 
     context('intelligent test runner', () => {
       for (const isItrEnabled of [true, false]) {
-        it(`reports suite TIA test skip counts (TIA ${isItrEnabled ? 'enabled' : 'disabled'})`, async () => {
+        it(`reports skip counts and zero-duration skips (TIA ${isItrEnabled ? 'enabled' : 'disabled'})`, async () => {
           const expectedCount = isItrEnabled ? 2 : 0
           const suite = 'cypress/e2e/tia-skip-count.js'
           receiver.setSettings({ itr_enabled: isItrEnabled, code_coverage: false, tests_skipping: isItrEnabled })
-          receiver.setSuitesToSkip(['TIA skip one', 'TIA skip two'].map(name => ({
+          // Eligibility alone must not turn the fixture's it.skip into a TIA skip.
+          receiver.setSuitesToSkip(['TIA skip one', 'TIA skip two', 'framework skip'].map(name => ({
             type: 'test', attributes: { suite, name: `suite ${name}` },
           })))
           const command = version === '6.7.0'
@@ -175,8 +177,16 @@ moduleTypes.forEach(({
             }
             const tests = events.filter(event => event.type === 'test')
             assert.strictEqual(tests.length, 4)
-            const skippedTests = tests.filter(event => event.content.meta[TEST_SKIPPED_BY_ITR] === 'true')
-            assert.strictEqual(skippedTests.length, expectedCount)
+            const tiaSkips = tests.filter(event => event.content.meta[TEST_SKIPPED_BY_ITR] === 'true')
+            assert.strictEqual(tiaSkips.length, expectedCount)
+            const pending = tests.find(event => event.content.meta[TEST_NAME] === 'suite framework skip')
+            assert.strictEqual(pending.content.meta[TEST_STATUS], 'skip')
+            assert.strictEqual(pending.content.meta[TEST_SKIPPED_BY_ITR], undefined)
+            const skippedTests = tests.filter(event => event.content.meta[TEST_STATUS] === 'skip')
+            assert.strictEqual(skippedTests.length, expectedCount + 1) // The fixture also has an it.skip.
+            for (const { content } of skippedTests) {
+              assert.strictEqual(Number(content.duration), 0, content.resource)
+            }
             const session = events.find(event => event.type === 'test_session_end').content
             assert.strictEqual(session.metrics[TEST_ITR_SKIPPING_COUNT], expectedCount)
             assert.strictEqual(session.meta[TEST_CODE_COVERAGE_ENABLED], 'false')
@@ -184,6 +194,39 @@ moduleTypes.forEach(({
           assert.strictEqual(childProcess.exitCode, isItrEnabled ? 0 : 2, output)
         })
       }
+
+      it('does not run later root afterEach hooks when TIA skips a test in beforeEach', async () => {
+        const suite = 'cypress/e2e/tia-skip-count.js'
+        receiver.setSettings({ itr_enabled: true, code_coverage: false, tests_skipping: true })
+        receiver.setSuitesToSkip(['TIA skip one', 'TIA skip two'].map(name => ({
+          type: 'test', attributes: { suite, name: `suite ${name}` },
+        })))
+        const command = version === '6.7.0'
+          ? `./node_modules/.bin/cypress run --config-file cypress-config.json --spec "${suite}"`
+          : testCommand
+        childProcess = exec(command, {
+          cwd,
+          env: {
+            ...getCiVisAgentlessConfig(receiver.port),
+            CYPRESS_BASE_URL: webAppBaseUrl,
+            CYPRESS_PAIRED_AFTER_EACH_REQUIRES_BEFORE_EACH: '1',
+            SPEC_PATTERN: suite,
+          },
+        })
+        let output = ''
+        childProcess.stdout.on('data', chunk => { output += chunk.toString() })
+        childProcess.stderr.on('data', chunk => { output += chunk.toString() })
+        await gatherCypressPayloads(receiver, childProcess, '/api/v2/citestcycle', payloads => {
+          const events = payloads.flatMap(({ payload }) => payload.events)
+          const tests = events.filter(event => event.type === 'test')
+          assert.strictEqual(tests.length, 4, output)
+          const skippedByItr = tests.filter(event => event.content.meta[TEST_SKIPPED_BY_ITR] === 'true')
+          assert.strictEqual(skippedByItr.length, 2, output)
+          const passed = tests.filter(event => event.content.meta[TEST_STATUS] === 'pass')
+          assert.strictEqual(passed.length, 1, output)
+        })
+        assert.strictEqual(childProcess.exitCode, 0, output)
+      })
 
       it('can report git metadata', async () => {
         const searchCommitsRequestPromise = receiver.payloadReceived(

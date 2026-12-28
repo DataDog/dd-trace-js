@@ -1,0 +1,37 @@
+{
+  "request": {
+    "method": "POST",
+    "url": "https://api.openai.com/v1/completions",
+    "headers": {
+      "Connection": "keep-alive",
+      "Accept": "application/json",
+      "User-Agent": "OpenAI/JS 5.12.2",
+      "X-Stainless-Retry-Count": "0",
+      "X-Stainless-Lang": "js",
+      "X-Stainless-Package-Version": "5.12.2",
+      "X-Stainless-OS": "Linux",
+      "X-Stainless-Arch": "arm64",
+      "X-Stainless-Runtime": "node",
+      "X-Stainless-Runtime-Version": "v22.23.5",
+      "Content-Type": "application/json",
+      "Accept-Language": "*",
+      "sec-fetch-mode": "cors",
+      "Accept-Encoding": "gzip, deflate",
+      "Content-Length": "83"
+    },
+    "body": "{\"model\":\"text-embedding-3-small\",\"n\":1,\"stream\":false,\"prompt\":[\"what is 2 + 2?\"]}"
+  },
+  "response": {
+    "status": {
+      "code": 403,
+      "message": "Forbidden"
+    },
+    "headers": {
+      "Date": "Mon, 07 Dec 2026 18:35:42 GMT",
+      "Content-Type": "application/json",
+      "Connection": "keep-alive",
+      "openai-version": "2020-10-01"
+    },
+    "body": "{\"error\":{\"message\":\"You are not allowed to sample from this model\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}"
+  }
+}

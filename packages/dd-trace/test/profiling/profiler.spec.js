@@ -1,7 +1,6 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const path = require('node:path')
 const { inspect } = require('node:util')
 
 const dc = require('dc-polyfill')
@@ -95,7 +94,7 @@ describe('profiler', function () {
       const [method, level0] = compression.split('-')
       const level = level0 ? Number.parseInt(level0, 10) : undefined
       return {
-        tags: { ...config.tags },
+        tags: { ...config.resource.DD_TAGS },
         exporters,
         flushInterval: config.DD_PROFILING_UPLOAD_PERIOD * 1000,
         profilers,
@@ -104,7 +103,7 @@ describe('profiler', function () {
         otlp,
       }
     },
-    getProfilingTags: (config) => ({ ...config.tags }),
+    getProfilingTags: (config) => ({ ...config.resource.DD_TAGS }),
   }
 
   async function waitForExport () {
@@ -182,8 +181,7 @@ describe('profiler', function () {
       exporters,
       url: 'http://127.0.0.1:8126',
       DD_PROFILING_UPLOAD_PERIOD: flushInterval / 1000,
-      resource: {},
-      tags: {},
+      resource: { DD_TAGS: {} },
       tracing: {},
       ...overrides,
     }
@@ -594,7 +592,7 @@ describe('profiler', function () {
       wallProfiler.capture.returns({ visit: sinon.stub().throws(new Error('wall visit failed')) })
       wallProfiler.getInfo.returns({ wall: true })
       spaceProfiler.getInfo.returns({ space: true })
-      await profiler.start(makeStartOptions({ resource: {}, tags: { service: 'otlp-service' } }))
+      await profiler.start(makeStartOptions({ resource: { DD_TAGS: { service: 'otlp-service' } } }))
 
       await profiler._collect('periodic')
 
@@ -738,7 +736,7 @@ describe('profiler', function () {
       process.env.WEBSITE_SITE_NAME = 'website_name'
       process.env.WEBSITE_OWNER_NAME = 'subscription_id+resource_group-regionwebspace'
       try {
-        await profiler.start(makeStartOptions({ resource: { DD_SERVICE: 'otlp-service' }, tags }))
+        await profiler.start(makeStartOptions({ resource: { DD_SERVICE: 'otlp-service', DD_TAGS: tags } }))
         clock.tick(interval)
         for (let i = 0; i < 100 && exporter.export.notCalled; i++) {
           await new Promise(resolve => setImmediate(resolve))
@@ -750,9 +748,7 @@ describe('profiler', function () {
       }
 
       sinon.assert.calledOnce(exporter.export)
-      const { ExportProfilesServiceRequest } = require(
-        require.resolve('pprof-format/otel', { paths: [path.dirname(require.resolve('@datadog/pprof'))] })
-      )
+      const { ExportProfilesServiceRequest } = require('pprof-format/otel')
       const request = ExportProfilesServiceRequest.decode(exporter.export.firstCall.args[0].otlp)
       const resource = Object.fromEntries(request.resourceProfiles[0].resource.attributes.map(a => [a.key, a.value]))
       assert.strictEqual(resource['faas.name'].stringValue, 'configured-function')
@@ -802,7 +798,7 @@ describe('profiler', function () {
       process.env.AWS_LAMBDA_FUNCTION_NAME = 'otlp-function'
       try {
         await profiler.start(makeStartOptions({
-          resource: { DD_SERVICE: 'otlp-service' }, tags: { service: 'otlp-service' },
+          resource: { DD_SERVICE: 'otlp-service', DD_TAGS: { service: 'otlp-service' } },
         }))
         clock.tick(interval)
         // Encoding the request yields to the event loop
@@ -821,9 +817,7 @@ describe('profiler', function () {
       sinon.assert.callOrder(wallProfiler.capture, yieldToEventLoop, captured.visit, yieldToEventLoop, exporter.export)
       const [exportSpec] = exporter.export.firstCall.args
       assert.deepStrictEqual(exportSpec.profiles, {})
-      const { ExportProfilesServiceRequest } = require(
-        require.resolve('pprof-format/otel', { paths: [path.dirname(require.resolve('@datadog/pprof'))] })
-      )
+      const { ExportProfilesServiceRequest } = require('pprof-format/otel')
       const request = ExportProfilesServiceRequest.decode(exportSpec.otlp)
       const [resourceProfiles] = request.resourceProfiles
       const resource = Object.fromEntries(resourceProfiles.resource.attributes.map(a => [a.key, a.value]))
@@ -965,7 +959,7 @@ describe('profiler', function () {
       process.env = {
         DD_PROFILING_DEBUG_UPLOAD_COMPRESSION: compression,
       }
-      await profiler.start(makeStartOptions({ resource: {}, tags: { foo: 'foo' } }))
+      await profiler.start(makeStartOptions({ resource: { DD_TAGS: { foo: 'foo' } } }))
       process.env = env
 
       clock.tick(interval)
@@ -1313,10 +1307,10 @@ describe('profiler', function () {
         exportSpecs.push(exportSpec)
         return Promise.resolve()
       })
-      const startOptions = makeStartOptions({ resource: {}, tags: { 'runtime-id': 'initial-id' } })
+      const startOptions = makeStartOptions({ resource: { DD_TAGS: { 'runtime-id': 'initial-id' } } })
       await profiler.start(startOptions)
 
-      startOptions.tags['runtime-id'] = 'refreshed-id'
+      startOptions.resource.DD_TAGS['runtime-id'] = 'refreshed-id'
 
       await clock.tickAsync(interval)
 
@@ -1336,10 +1330,10 @@ describe('profiler', function () {
           return Promise.resolve()
         }
       })
-      const startOptions = makeStartOptions({ resource: {}, tags: { 'runtime-id': 'initial-id' } })
+      const startOptions = makeStartOptions({ resource: { DD_TAGS: { 'runtime-id': 'initial-id' } } })
       await profiler.start(startOptions)
 
-      startOptions.tags['runtime-id'] = 'refreshed-id'
+      startOptions.resource.DD_TAGS['runtime-id'] = 'refreshed-id'
       wallProfiler.start.firstCall.args[0].nearOOMCallback('wall', wallProfile, {})
 
       const { tags } = await exporterPromise

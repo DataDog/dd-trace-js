@@ -8,6 +8,7 @@ const { describe, it, afterEach } = require('mocha')
 require('../../setup/core')
 const agent = require('../agent')
 const { assertObjectContains } = require('../../../../../integration-tests/helpers')
+const { createInferredProxySpan } = require('../../../src/plugins/util/inferred_proxy')
 const httpRequest = require('../../setup/helpers/http-client')
 
 // Create httpRequest instance with no connection pooling
@@ -102,7 +103,7 @@ Object.entries(proxyConfigs).forEach(([proxyType, config]) => {
       )
 
       const tracer = require('../../../../dd-trace').init(options)
-      tracer._tracer._config.inferredProxyServicesEnabled = inferredProxyServicesEnabled
+      tracer._tracer._config.tracing.DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED = inferredProxyServicesEnabled
 
       http = require('http')
 
@@ -697,6 +698,10 @@ Object.entries(proxyConfigs).forEach(([proxyType, config]) => {
 })
 
 describe('Inferred Proxy Spans - various edge case tests', function () {
+  it('does not create an inferred span when headers are absent', () => {
+    assert.strictEqual(createInferredProxySpan(undefined), null)
+  })
+
   let http
   let appListener
   let port
@@ -714,7 +719,7 @@ describe('Inferred Proxy Spans - various edge case tests', function () {
     )
 
     const tracer = require('../../../../dd-trace').init(options)
-    tracer._tracer._config.inferredProxyServicesEnabled = inferredProxyServicesEnabled
+    tracer._tracer._config.tracing.DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED = inferredProxyServicesEnabled
 
     http = require('http')
 

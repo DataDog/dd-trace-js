@@ -5,6 +5,10 @@ const tracer = require('dd-trace')
 let execution = 0
 
 describe('mocha-reporter-reusable-run', () => {
+  before(() => {
+    execution = 0
+  })
+
   beforeEach(() => {
     // eslint-disable-next-line no-console
     console.log('MOCHA REUSABLE FIRST HOOK EXECUTED')

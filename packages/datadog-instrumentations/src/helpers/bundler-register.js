@@ -104,6 +104,7 @@ function doHook (name) {
  * @property {unknown} [module]
  * @property {string} [version]
  * @property {string} [path]
+ * @property {string} [baseDir] The package directory, for hooks that read it as require-in-the-middle passes it.
  */
 
 /** @type {Set<string>} */
@@ -156,12 +157,16 @@ dc.subscribe(CHANNEL, (message) => {
     return
   }
 
+  const meta = payload.baseDir === undefined ? undefined : { moduleBaseDir: payload.baseDir, moduleName: payload.path }
   for (const entry of instrumentation) {
     if (!matchesInstrumentation(name, payload.version, payload.path, entry)) continue
 
     try {
       loadChannel.publish({ name })
-      payload.module = entry.hook(payload.module, payload.version) ?? payload.module
+      const result = meta === undefined
+        ? entry.hook(payload.module, payload.version)
+        : entry.hook(payload.module, payload.version, false, meta)
+      payload.module = result ?? payload.module
     } catch (error) {
       log.error('Error executing bundler hook: %s', String(error?.message ?? error), error)
     }

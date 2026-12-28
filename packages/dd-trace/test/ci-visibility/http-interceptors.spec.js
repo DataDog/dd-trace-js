@@ -207,7 +207,7 @@ describe('Test Optimization requests and HTTP interceptors', () => {
     const config = {
       agent: { DD_TRACE_AGENT_URL: url },
       isCiVisibility: true,
-      tags: { 'runtime-id': '1' },
+      resource: { DD_TAGS: { 'runtime-id': '1' } },
       testOptimization: { DD_CIVISIBILITY_AGENTLESS_ENABLED: false },
       tracing: { DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0' },
     }

@@ -52,7 +52,7 @@ const supportedProxies = {
 }
 
 function createInferredProxySpan (headers, childOf, tracer, reqCtx, traceCtx, config, startSpanHelper) {
-  if (!headers || !tracer._config?.inferredProxyServicesEnabled) {
+  if (!headers) {
     return null
   }
 

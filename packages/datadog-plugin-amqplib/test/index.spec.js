@@ -71,8 +71,7 @@ describe('Plugin', () => {
 
             it('should do automatic instrumentation for immediate commands', done => {
               agent
-                .assertSomeTraces(traces => {
-                  const span = traces[0][0]
+                .assertFirstTraceSpan(span => {
                   assertObjectContains(span, {
                     name: expectedSchema.controlPlane.opName,
                     service: expectedSchema.controlPlane.serviceName,
@@ -88,6 +87,8 @@ describe('Plugin', () => {
                     },
                   })
                   assert.ok(!('type' in span))
+                }, {
+                  spanResourceMatch: new RegExp(`^queue\\.declare ${queue}$`),
                 })
                 .then(done)
                 .catch(done)
@@ -97,9 +98,7 @@ describe('Plugin', () => {
 
             it('should do automatic instrumentation for queued commands', done => {
               agent
-                .assertSomeTraces(traces => {
-                  const span = traces[0][0]
-
+                .assertFirstTraceSpan(span => {
                   assertObjectContains(span, {
                     name: expectedSchema.controlPlane.opName,
                     service: expectedSchema.controlPlane.serviceName,
@@ -114,6 +113,8 @@ describe('Plugin', () => {
                     },
                   })
                   assert.ok(!('type' in span))
+                }, {
+                  spanResourceMatch: new RegExp(`^queue\\.delete ${queue}$`),
                 })
                 .then(done)
                 .catch(done)
@@ -162,9 +163,7 @@ describe('Plugin', () => {
 
             it('should do automatic instrumentation', done => {
               agent
-                .assertSomeTraces(traces => {
-                  const span = traces[0][0]
-
+                .assertFirstTraceSpan(span => {
                   assertObjectContains(span, {
                     name: expectedSchema.send.opName,
                     service: expectedSchema.send.serviceName,
@@ -180,6 +179,8 @@ describe('Plugin', () => {
                     },
                   })
                   assert.ok(!('type' in span))
+                }, {
+                  spanResourceMatch: /^basic\.publish exchange routingKey$/,
                 })
                 .then(done)
                 .catch(done)
@@ -238,7 +239,7 @@ describe('Plugin', () => {
                       component: 'amqplib',
                     },
                   })
-                })
+                }, { spanResourceMatch: /^basic\.deliver / })
                 .then(done)
                 .catch(done)
 
@@ -354,10 +355,10 @@ describe('Plugin', () => {
 
         it('should be configured with the correct values', done => {
           agent
-            .assertSomeTraces(traces => {
-              assert.strictEqual(traces[0][0].service, 'test-custom-service')
-              assert.strictEqual(traces[0][0].resource, `queue.declare ${queue}`)
-            })
+            .assertFirstTraceSpan(span => {
+              assert.strictEqual(span.service, 'test-custom-service')
+              assert.strictEqual(span.resource, `queue.declare ${queue}`)
+            }, { spanResourceMatch: new RegExp(`^queue\\.declare ${queue}$`) })
             .then(done)
             .catch(done)
 

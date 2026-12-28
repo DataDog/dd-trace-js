@@ -365,7 +365,7 @@ describe('Bun.serve', function () {
     ['/direct/throw', 500, 'direct sync failure'],
     ['/direct/reject', 500, 'direct async failure'],
   ]) {
-    it(`traces direct server.fetch() calls, which pass no server argument (${path})`, async () => {
+    it(`traces direct server.fetch() calls (${path})`, async () => {
       const url = await start()
       const received = serverSpan(span => {
         assert.strictEqual(span.meta['http.url'], url + path)

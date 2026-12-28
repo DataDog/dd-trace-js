@@ -130,7 +130,7 @@ class SpanProcessor {
       }
 
       let isFirstSpanInChunk = true
-      const stampApmDisabled = this._config.apmTracingEnabled === false
+      const stampApmDisabled = this._config.tracing.DD_APM_TRACING_ENABLED === false
       const exportOtlpTraces = this.#exportOtlpTraces && !(spanContext._sampling.priority < AUTO_KEEP)
       let traceState
 

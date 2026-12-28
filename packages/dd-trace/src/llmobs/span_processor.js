@@ -12,6 +12,7 @@ const {
   ERROR_TYPE,
   ERROR_STACK,
 } = require('../constants')
+const { getErrorType } = require('../util')
 const {
   SPAN_KIND,
   MODEL_NAME,
@@ -61,13 +62,17 @@ const LLMObsTagger = require('./tagger')
 class LLMObservabilitySpan {
   /**
    * @param {string} kind span kind
+   * @param {string} [intent]
    */
-  constructor (kind) {
+  constructor (kind, intent) {
     this.input = []
     this.output = []
 
     /** @type {string} */
     this.kind = kind
+
+    /** @type {string | undefined} */
+    this.intent = intent
 
     this._tags = {}
   }
@@ -251,8 +256,6 @@ class LLMObsSpanProcessor {
       this.#addObject(mlObsTags[TOOL_DEFINITIONS], meta.tool_definitions)
     }
 
-    if (!this.#userSpanProcessor && mlObsTags[INTENT]) meta.intent = mlObsTags[INTENT]
-
     // Surface the agent attribution resolved at registration, but only on spans that actually
     // have an agent ancestor. The id is always present in that case; the name may be missing when
     // it arrived id-only over distributed propagation (older/unsafe upstream). Emit the name as
@@ -267,7 +270,7 @@ class LLMObsSpanProcessor {
       }
     }
 
-    const llmObsSpan = new LLMObservabilitySpan(spanKind)
+    const llmObsSpan = new LLMObservabilitySpan(spanKind, mlObsTags[INTENT])
     const isExperiment = spanKind === 'experiment'
     const hasExperimentInput = isExperiment && Object.hasOwn(mlObsTags, EXPERIMENT_INPUT)
     const hasExperimentOutput = isExperiment && Object.hasOwn(mlObsTags, EXPERIMENT_OUTPUT)
@@ -306,7 +309,7 @@ class LLMObsSpanProcessor {
     const error = spanTags.error || spanTags[ERROR_TYPE]
     if (error) {
       meta[ERROR_MESSAGE] = spanTags[ERROR_MESSAGE] || error.message || error.code
-      meta[ERROR_TYPE] = spanTags[ERROR_TYPE] || error.name
+      meta[ERROR_TYPE] = spanTags[ERROR_TYPE] || getErrorType(error)
       meta[ERROR_STACK] = spanTags[ERROR_STACK] || error.stack
     }
 
@@ -321,6 +324,9 @@ class LLMObsSpanProcessor {
 
     const processedSpan = this.#runProcessor(llmObsSpan)
     if (processedSpan === undefined) return null
+
+    const { intent } = processedSpan
+    if (typeof intent === 'string' && intent) meta.intent = intent
 
     if (isExperiment) {
       const [processedInput] = processedSpan.input
@@ -583,8 +589,8 @@ class LLMObsSpanProcessor {
   #getTags (span, mlApp, sessionId, error) {
     let tags = {
       ...this.#config.parsedDdTags,
-      version: this.#config.version,
-      env: this.#config.env,
+      version: this.#config.resource.DD_VERSION,
+      env: this.#config.resource.DD_ENV,
       service: this.#config.resource.DD_SERVICE,
       source: 'integration',
       ml_app: mlApp,
@@ -593,7 +599,7 @@ class LLMObsSpanProcessor {
       language: 'javascript',
     }
 
-    const errType = span.context().getTag(ERROR_TYPE) || error?.name
+    const errType = span.context().getTag(ERROR_TYPE) || getErrorType(error)
     if (errType) tags.error_type = errType
 
     if (sessionId) tags.session_id = sessionId

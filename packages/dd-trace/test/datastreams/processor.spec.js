@@ -225,15 +225,19 @@ describe('DataStreamsProcessor', () => {
   let payloadSize
 
   const config = {
-    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
-    hostname: '127.0.0.1',
-    port: 8126,
+    agent: {
+      DD_AGENT_HOST: '127.0.0.1',
+      DD_TRACE_AGENT_PORT: 8126,
+      DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
+    },
     flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
     dataStreams: { DD_DATA_STREAMS_ENABLED: true },
-    resource: { DD_SERVICE: 'service1' },
-    env: 'test',
-    version: 'v1',
-    tags: { foo: 'foovalue', bar: 'barvalue' },
+    resource: {
+      DD_ENV: 'test',
+      DD_VERSION: 'v1',
+      DD_SERVICE: 'service1',
+      DD_TAGS: { foo: 'foovalue', bar: 'barvalue' },
+    },
   }
 
   beforeEach(() => {
@@ -250,15 +254,15 @@ describe('DataStreamsProcessor', () => {
     clearTimeout(processor.timer)
 
     sinon.assert.calledWith(DataStreamsWriter, {
-      hostname: config.hostname,
-      port: config.port,
+      hostname: config.agent.DD_AGENT_HOST,
+      port: config.agent.DD_TRACE_AGENT_PORT,
       url: config.agent.DD_TRACE_AGENT_URL,
     })
     assert.ok(processor.buckets instanceof TimeBuckets)
     assert.strictEqual(processor.hostname, hostname())
     assert.strictEqual(processor.enabled, config.dataStreams.DD_DATA_STREAMS_ENABLED)
-    assert.strictEqual(processor.env, config.env)
-    assert.deepStrictEqual(processor.tags, config.tags)
+    assert.strictEqual(processor.env, config.resource.DD_ENV)
+    assert.deepStrictEqual(processor.tags, config.resource.DD_TAGS)
   })
 
   it('should track backlogs', () => {
@@ -598,8 +602,7 @@ describe('DataStreamsProcessor', () => {
       })
       const withProcessTags = new Processor({
         ...config,
-        resource: { ...config.resource, DD_SERVICE: 'service-b' },
-        env: 'test',
+        resource: { ...config.resource, DD_SERVICE: 'service-b', DD_ENV: 'test' },
       })
       clearTimeout(withProcessTags.timer)
       return { tracer: { _dataStreamsProcessor: withProcessTags }, ownPropagationHash }
@@ -659,8 +662,7 @@ describe('DataStreamsProcessor with forged parent contexts', () => {
     processor = new DataStreamsProcessor({
       dataStreams: { DD_DATA_STREAMS_ENABLED: true },
       flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
-      env: 'test',
-      resource: { DD_SERVICE: 'service1' },
+      resource: { DD_ENV: 'test', DD_SERVICE: 'service1' },
     })
     clearTimeout(processor.timer)
     clock = sinon.useFakeTimers({ now: DEFAULT_TIMESTAMP, toFake: ['Date'] })
@@ -692,13 +694,17 @@ describe('DataStreamsProcessor#setCheckpoint payload size', () => {
   const config = {
     flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
     dataStreams: { DD_DATA_STREAMS_ENABLED: true },
-    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
-    hostname: '127.0.0.1',
-    port: 8126,
-    resource: { DD_SERVICE: 'service1' },
-    env: 'test',
-    version: 'v1',
-    tags: {},
+    agent: {
+      DD_AGENT_HOST: '127.0.0.1',
+      DD_TRACE_AGENT_PORT: 8126,
+      DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
+    },
+    resource: {
+      DD_ENV: 'test',
+      DD_VERSION: 'v1',
+      DD_SERVICE: 'service1',
+      DD_TAGS: {},
+    },
   }
 
   let processor
@@ -798,13 +804,17 @@ describe('DataStreamsProcessor.trackTransaction', () => {
   const config = {
     flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
     dataStreams: { DD_DATA_STREAMS_ENABLED: true },
-    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
-    hostname: '127.0.0.1',
-    port: 8126,
-    resource: { DD_SERVICE: 'service1' },
-    env: 'test',
-    version: 'v1',
-    tags: {},
+    agent: {
+      DD_AGENT_HOST: '127.0.0.1',
+      DD_TRACE_AGENT_PORT: 8126,
+      DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
+    },
+    resource: {
+      DD_ENV: 'test',
+      DD_VERSION: 'v1',
+      DD_SERVICE: 'service1',
+      DD_TAGS: {},
+    },
   }
 
   let processor
@@ -908,13 +918,17 @@ describe('_serializeBuckets with transactions', () => {
   const config = {
     flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
     dataStreams: { DD_DATA_STREAMS_ENABLED: true },
-    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
-    hostname: '127.0.0.1',
-    port: 8126,
-    resource: { DD_SERVICE: 'service1' },
-    env: 'test',
-    version: 'v1',
-    tags: {},
+    agent: {
+      DD_AGENT_HOST: '127.0.0.1',
+      DD_TRACE_AGENT_PORT: 8126,
+      DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
+    },
+    resource: {
+      DD_ENV: 'test',
+      DD_VERSION: 'v1',
+      DD_SERVICE: 'service1',
+      DD_TAGS: {},
+    },
   }
 
   let processor

@@ -68,8 +68,7 @@ describe('Exporter', () => {
       agent: { DD_TRACE_AGENT_URL: url },
       flush,
       stats,
-      tracing: {},
-      apmTracingEnabled,
+      tracing: { DD_APM_TRACING_ENABLED: apmTracingEnabled },
     }, prioritySampler)
 
     sinon.assert.calledWithMatch(Writer, {
