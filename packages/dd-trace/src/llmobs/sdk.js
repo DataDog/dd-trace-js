@@ -302,7 +302,9 @@ class LLMObs extends NoopLLMObs {
         throw new Error('LLMObs span must have a span kind specified')
       }
 
-      const { inputData, outputData, metadata, metrics, tags, prompt, costTags, toolDefinitions, agent } = options
+      const {
+        inputData, outputData, metadata, metrics, tags, prompt, costTags, toolDefinitions, agent, intent,
+      } = options
 
       const hasInputOrOutput = spanKind === 'experiment'
         ? inputData !== undefined || outputData !== undefined
@@ -339,6 +341,9 @@ class LLMObs extends NoopLLMObs {
       }
       if (toolDefinitions != null) {
         this._tagger.tagToolDefinitions(span, toolDefinitions)
+      }
+      if (typeof intent === 'string' && intent) {
+        this._tagger.tagIntent(span, intent)
       }
       if (agent != null) {
         if (spanKind === 'agent') {

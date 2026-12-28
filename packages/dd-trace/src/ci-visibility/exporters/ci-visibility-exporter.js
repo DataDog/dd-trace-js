@@ -35,6 +35,7 @@ const {
   createFinalFlushTimeoutError,
   FINAL_FLUSH_FALLBACK_DELAY,
   FINAL_FLUSH_TIMEOUT,
+  TELEMETRY_FLUSH_TIMEOUT,
 } = require('../final-flush')
 const {
   incrementCountMetric,
@@ -44,6 +45,7 @@ const {
 } = require('../telemetry')
 const { sendGitMetadata: sendGitMetadataRequest } = require('./git/git_metadata')
 const buildSettingsCacheKey = require('./settings-cache-key')
+const telemetryRequest = require('./telemetry-request')
 
 const hostname = getHostname()
 const EMPTY_SETTINGS = Object.freeze({})
@@ -278,8 +280,8 @@ class CiVisibilityExporter extends BufferingExporter {
       }
     })
 
-    // Final upload errors are recorded after telemetry's initial app-closing drain.
-    globalThis[Symbol.for('dd-trace')].beforeExitHandlers.add(() => this.flush(() => telemetry.flush()))
+    // Final flush drains buffered uploads and then flushes telemetry before shutdown completes.
+    globalThis[Symbol.for('dd-trace')].beforeExitHandlers.add(() => this.flush(() => {}))
   }
 
   shouldRequestSkippableSuites () {
@@ -314,12 +316,12 @@ class CiVisibilityExporter extends BufferingExporter {
   getRequestConfiguration (testConfiguration) {
     return {
       url: this._getApiUrl(),
-      env: this._config.env,
+      env: this._config.resource.DD_ENV,
       service: this._config.resource.DD_SERVICE,
       isEvpProxy: !!this._isUsingEvpProxy,
       isGzipCompatible: this._isGzipCompatible,
       evpProxyPrefix: this.evpProxyPrefix,
-      custom: getTestConfigurationTags(this._config.tags),
+      custom: getTestConfigurationTags(this._config.resource.DD_TAGS),
       ...testConfiguration,
     }
   }
@@ -774,7 +776,11 @@ class CiVisibilityExporter extends BufferingExporter {
       [GIT_COMMIT_SHA]: gitCommitSha,
     } = testEnvironmentMetadata
 
-    const { env, version, resource: { DD_SERVICE: service } } = this._config
+    const {
+      DD_SERVICE: service,
+      DD_ENV: env,
+      DD_VERSION: version,
+    } = this._config.resource
 
     return {
       ...logMessage,
@@ -869,16 +875,38 @@ class CiVisibilityExporter extends BufferingExporter {
         return
       }
 
-      finalFlush.completed = true
-      finalFlush.error = error
-      const callbacks = finalFlush.callbacks
-      finalFlush.callbacks = []
-      for (const callback of callbacks) {
-        try {
-          callback(error)
-        } catch (callbackError) {
-          log.error('Error completing Test Optimization flush callback', callbackError)
+      let finished = false
+      let telemetryTimeoutId
+      const finish = () => {
+        if (finished) return
+        finished = true
+        clearTimeout(telemetryTimeoutId)
+        finalFlush.completed = true
+        finalFlush.error = error
+        const callbacks = finalFlush.callbacks
+        finalFlush.callbacks = []
+        for (const callback of callbacks) {
+          try {
+            callback(error)
+          } catch (callbackError) {
+            log.error('Error completing Test Optimization flush callback', callbackError)
+          }
         }
+      }
+
+      try {
+        // Flush telemetry metrics and logs recorded through the final upload before releasing
+        // runners that exit with process.exit() without emitting beforeExit.
+        telemetry.flush()
+        telemetryRequest.waitForPendingRequests(finish)
+      } catch (telemetryError) {
+        log.error('Error flushing Test Optimization telemetry', telemetryError)
+        finish()
+        return
+      }
+
+      if (!finished) {
+        telemetryTimeoutId = setTimeout(finish, TELEMETRY_FLUSH_TIMEOUT)
       }
     }
 

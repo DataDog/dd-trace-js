@@ -7,7 +7,7 @@ const path = require('node:path')
 
 const satisfies = require('semifies')
 
-const { Profile } = require('../../vendor/dist/pprof-format')
+const { Profile } = require('pprof-format')
 const {
   FakeAgent,
   sandboxCwd,

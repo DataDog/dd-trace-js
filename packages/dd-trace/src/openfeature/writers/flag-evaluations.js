@@ -133,11 +133,11 @@ class FlagEvaluationsWriter {
   /** @param {import('../../config/config-base')} config */
   constructor (config) {
     this.#route = { url: /** @type {URL} */ (config.agent.DD_TRACE_AGENT_URL), basePath: EVP_PROXY_PATH_V2 }
-    this.#logging = { enabled: config.debug === true, level: config.logLevel }
+    this.#logging = { enabled: config.debug === true, level: config.logging.DD_TRACE_LOG_LEVEL }
     this.#context = {
       service: typeof config.resource.DD_SERVICE === 'string' ? config.resource.DD_SERVICE : '',
-      env: typeof config.env === 'string' ? config.env : undefined,
-      version: typeof config.version === 'string' ? config.version : undefined,
+      env: typeof config.resource.DD_ENV === 'string' ? config.resource.DD_ENV : undefined,
+      version: typeof config.resource.DD_VERSION === 'string' ? config.resource.DD_VERSION : undefined,
     }
     this.#destroyer = () => this.destroy()
     // Telemetry registers its shutdown sender before providers. Collect existing worker metrics before that send.

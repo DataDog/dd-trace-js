@@ -14,4 +14,5 @@ export interface TraceContext {
 export interface ExtractorConfig<TEvent = unknown, TContext = unknown> {
   traceExtractor?: (event: TEvent, context: TContext) => TraceContext | Promise<TraceContext>;
   decodeAuthorizerContext?: boolean;
+  dataStreamsEnabled?: boolean;
 }

@@ -14,6 +14,7 @@ describe('AIGuard integration wiring', () => {
     aiguard: {
       DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED: true,
       DD_AI_GUARD_BLOCK: true,
+      DD_AI_GUARD_MCP_ENABLED: true,
     },
   }
   let AIGuard
@@ -153,42 +154,125 @@ describe('AIGuard integration wiring', () => {
     sinon.assert.calledOnce(evaluate)
   })
 
-  it('enables and disables providers through the integrations index', () => {
-    const anthropicIntegration = {
-      enable: sinon.stub(),
-      disable: sinon.stub(),
-    }
-    const openaiIntegration = {
-      enable: sinon.stub(),
-      disable: sinon.stub(),
-    }
-    const vercelAiIntegration = {
-      enable: sinon.stub(),
-      disable: sinon.stub(),
+  function stubIntegrations () {
+    const stubs = {
+      anthropic: { enable: sinon.stub(), disable: sinon.stub() },
+      mcp: { enable: sinon.stub(), disable: sinon.stub() },
+      openai: { enable: sinon.stub(), disable: sinon.stub() },
+      vercelAi: { enable: sinon.stub(), disable: sinon.stub() },
     }
     const integrations = proxyquire('../../../src/aiguard/integrations', {
-      './anthropic': anthropicIntegration,
-      './openai': openaiIntegration,
-      './vercel-ai': vercelAiIntegration,
+      './anthropic': stubs.anthropic,
+      './mcp': stubs.mcp,
+      './openai': stubs.openai,
+      './vercel-ai': stubs.vercelAi,
     })
+    return { integrations, ...stubs }
+  }
+
+  it('enables and disables providers through the integrations index', () => {
+    const { integrations, anthropic, mcp, openai, vercelAi } = stubIntegrations()
+    const aiguard = { evaluate }
+
+    integrations.enable(aiguard, true, true, [], true)
+    integrations.disable()
+
+    sinon.assert.calledOnceWithExactly(anthropic.enable, aiguard, true, true)
+    sinon.assert.calledOnceWithExactly(openai.enable, aiguard, true, true, true)
+    sinon.assert.calledOnceWithExactly(vercelAi.enable, aiguard, true, true)
+    sinon.assert.calledOnceWithExactly(mcp.enable)
+    sinon.assert.calledOnce(anthropic.disable)
+    sinon.assert.calledOnce(openai.disable)
+    sinon.assert.calledOnce(vercelAi.disable)
+    sinon.assert.calledOnce(mcp.disable)
+    sinon.assert.callOrder(
+      anthropic.enable,
+      openai.enable,
+      vercelAi.enable,
+      mcp.enable,
+      mcp.disable,
+      vercelAi.disable,
+      openai.disable,
+      anthropic.disable,
+    )
+  })
+
+  it('does not enable the MCP integration when the MCP kill switch is off', () => {
+    const { integrations, mcp, openai } = stubIntegrations()
     const aiguard = { evaluate }
 
     integrations.enable(aiguard, true, true, [], false)
-    integrations.disable()
 
-    sinon.assert.calledOnceWithExactly(anthropicIntegration.enable, aiguard, true, true)
-    sinon.assert.calledOnceWithExactly(openaiIntegration.enable, aiguard, true, true, false)
-    sinon.assert.calledOnceWithExactly(vercelAiIntegration.enable, aiguard, true, true)
-    sinon.assert.calledOnce(anthropicIntegration.disable)
-    sinon.assert.calledOnce(openaiIntegration.disable)
-    sinon.assert.calledOnce(vercelAiIntegration.disable)
-    sinon.assert.callOrder(
-      anthropicIntegration.enable,
-      openaiIntegration.enable,
-      vercelAiIntegration.enable,
-      vercelAiIntegration.disable,
-      openaiIntegration.disable,
-      anthropicIntegration.disable,
-    )
+    sinon.assert.notCalled(mcp.enable)
+    sinon.assert.calledOnceWithExactly(openai.enable, aiguard, true, true, false)
+  })
+
+  it('does not enable the MCP integration when openai is a disabled integration', () => {
+    const { integrations, mcp, openai } = stubIntegrations()
+    const aiguard = { evaluate }
+
+    integrations.enable(aiguard, true, true, ['openai'], true)
+
+    sinon.assert.notCalled(openai.enable)
+    sinon.assert.notCalled(mcp.enable)
+  })
+
+  for (const value of [true, false]) {
+    it(`passes the MCP kill switch ${value} to the integrations`, () => {
+      const integrations = { enable: sinon.stub(), disable: sinon.stub() }
+      const wiring = proxyquire('../../../src/aiguard/index', {
+        '../log': { error: sinon.stub() },
+        './integrations': integrations,
+        './sdk': AIGuard,
+      })
+
+      wiring.enable({}, { aiguard: { ...config.aiguard, DD_AI_GUARD_MCP_ENABLED: value } })
+      wiring.disable()
+
+      sinon.assert.calledOnceWithExactly(integrations.enable, sinon.match.object, true, true, undefined, value)
+    })
+  }
+
+  it('enables the MCP integration with mcp in the disabled integrations, which names no integration', () => {
+    const { integrations, mcp } = stubIntegrations()
+
+    integrations.enable({ evaluate }, true, true, ['mcp'], true)
+
+    sinon.assert.calledOnceWithExactly(mcp.enable)
+  })
+
+  it('passes the disabled integrations and the MCP kill switch to the integrations', () => {
+    const integrations = { enable: sinon.stub(), disable: sinon.stub() }
+    const wiring = proxyquire('../../../src/aiguard/index', {
+      '../log': { error: sinon.stub() },
+      './integrations': integrations,
+      './sdk': AIGuard,
+    })
+
+    wiring.enable({}, { aiguard: { ...config.aiguard, DD_AI_GUARD_DISABLED_INTEGRATIONS: ['openai'] } })
+    wiring.disable()
+
+    sinon.assert.calledOnceWithExactly(integrations.enable, sinon.match.object, true, true, ['openai'], true)
+  })
+
+  describe('MCP channel subscription', () => {
+    const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
+
+    it('subscribes to no MCP channel when the MCP kill switch is off', () => {
+      aiguard.enable({}, { aiguard: { ...config.aiguard, DD_AI_GUARD_MCP_ENABLED: false } })
+
+      assert.strictEqual(listToolsResultChannel.hasSubscribers, false)
+      assert.strictEqual(publishChatIntercept().intercepted, true)
+    })
+
+    it('subscribes to the MCP channel when it is on', () => {
+      aiguard.enable({}, { aiguard: { ...config.aiguard, DD_AI_GUARD_MCP_ENABLED: true } })
+
+      assert.strictEqual(listToolsResultChannel.hasSubscribers, true)
+
+      aiguard.disable()
+
+      assert.strictEqual(listToolsResultChannel.hasSubscribers, false)
+    })
   })
 })

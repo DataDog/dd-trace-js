@@ -107,7 +107,7 @@ function enable (_config) {
 
     appsecRemoteConfig.enableWafUpdate(_config.appsec)
 
-    Reporter.init(_config.appsec, _config.inferredProxyServicesEnabled)
+    Reporter.init(_config.appsec, _config.tracing.DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED)
 
     apiSecurity.configure(_config)
 

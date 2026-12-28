@@ -6,6 +6,7 @@ const { afterEach, beforeEach, describe, it } = require('mocha')
 const semver = require('semver')
 
 const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
+const { getErrorType } = require('../../dd-trace/src/util')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { withNamingSchema, withPeerService, withVersions } = require('../../dd-trace/test/setup/mocha')
 const { expectedSchema, rawExpectedSchema } = require('./naming')
@@ -277,7 +278,7 @@ describe('Plugin', () => {
 
         agent
           .assertSomeTraces(traces => {
-            assert.strictEqual(traces[0][0].meta[ERROR_TYPE], error.name)
+            assert.strictEqual(traces[0][0].meta[ERROR_TYPE], getErrorType(error))
             assert.strictEqual(traces[0][0].meta[ERROR_STACK], error.stack)
             assert.strictEqual(traces[0][0].meta[ERROR_MESSAGE], error.message)
             assert.strictEqual(traces[0][0].meta.component, 'tedious')
@@ -299,7 +300,7 @@ describe('Plugin', () => {
         agent
           .assertSomeTraces(traces => {
             assert.strictEqual(error.message, 'Canceled.')
-            assert.strictEqual(traces[0][0].meta[ERROR_TYPE], error.name)
+            assert.strictEqual(traces[0][0].meta[ERROR_TYPE], getErrorType(error))
             assert.strictEqual(traces[0][0].meta[ERROR_STACK], error.stack)
             assert.strictEqual(traces[0][0].meta[ERROR_MESSAGE], error.message)
             assert.strictEqual(traces[0][0].meta.component, 'tedious')

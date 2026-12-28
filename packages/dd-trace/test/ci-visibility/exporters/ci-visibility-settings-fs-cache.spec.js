@@ -11,7 +11,9 @@ const sinon = require('sinon')
 
 require('../../../../dd-trace/test/setup/core')
 const getConfig = require('../../../src/config')
-const { defaults: { hostname, port } } = require('../../../src/config/defaults')
+const {
+  defaults: { 'agent.DD_AGENT_HOST': hostname, 'agent.DD_TRACE_AGENT_PORT': port },
+} = require('../../../src/config/defaults')
 const { parseLibraryConfigurationResponse } =
   require('../../../src/ci-visibility/requests/get-library-configuration')
 const { buildCacheKey, getCachePath, getLockPath, withCache } =
@@ -102,8 +104,7 @@ function cleanup (exporter, testConfiguration) {
 function makeExporter (testOptimization, exporterUrl = url) {
   return new CiVisibilityExporter({
     agent: { DD_TRACE_AGENT_URL: exporterUrl },
-    env: 'test',
-    resource: { DD_SERVICE: 'dd-trace-js' },
+    resource: { DD_ENV: 'test', DD_SERVICE: 'dd-trace-js' },
     testOptimization,
   })
 }
@@ -987,8 +988,7 @@ describe('ci-visibility settings filesystem cache', () => {
     })
     const exporter = new MockedExporter({
       agent: { DD_TRACE_AGENT_URL: url },
-      env: 'test',
-      resource: { DD_SERVICE: 'dd-trace-js' },
+      resource: { DD_ENV: 'test', DD_SERVICE: 'dd-trace-js' },
       testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },
     })
     exporter._resolveCanUseCiVisProtocol(true)
@@ -1054,8 +1054,7 @@ describe('ci-visibility settings filesystem cache', () => {
     })
     const exporter = new MockedExporter({
       agent: { DD_TRACE_AGENT_URL: url },
-      env: 'test',
-      resource: { DD_SERVICE: 'dd-trace-js' },
+      resource: { DD_ENV: 'test', DD_SERVICE: 'dd-trace-js' },
       testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },
     })
     exporter._resolveCanUseCiVisProtocol(true)
@@ -1122,8 +1121,7 @@ describe('ci-visibility settings filesystem cache', () => {
 
     const exporter1 = new MockedExporter({
       agent: { DD_TRACE_AGENT_URL: url },
-      env: 'test',
-      resource: { DD_SERVICE: 'dd-trace-js' },
+      resource: { DD_ENV: 'test', DD_SERVICE: 'dd-trace-js' },
       testOptimization: {
         DD_CIVISIBILITY_ITR_ENABLED: true,
         DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
@@ -1169,8 +1167,7 @@ describe('ci-visibility settings filesystem cache', () => {
       cleanup(exporter1, TEST_CONFIGURATION)
       const exporter2 = new MockedExporter({
         agent: { DD_TRACE_AGENT_URL: url },
-        env: 'test',
-        resource: { DD_SERVICE: 'dd-trace-js' },
+        resource: { DD_ENV: 'test', DD_SERVICE: 'dd-trace-js' },
         testOptimization: {
           DD_CIVISIBILITY_ITR_ENABLED: true,
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
@@ -1178,8 +1175,7 @@ describe('ci-visibility settings filesystem cache', () => {
       })
       const exporter3 = new MockedExporter({
         agent: { DD_TRACE_AGENT_URL: url },
-        env: 'test',
-        resource: { DD_SERVICE: 'dd-trace-js' },
+        resource: { DD_ENV: 'test', DD_SERVICE: 'dd-trace-js' },
         testOptimization: {
           DD_CIVISIBILITY_ITR_ENABLED: true,
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,

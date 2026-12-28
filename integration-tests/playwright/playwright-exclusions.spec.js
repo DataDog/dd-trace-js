@@ -231,7 +231,9 @@ describe(`Playwright automation exclusions@${version}`, () => {
             const attempts = tests.filter(test => test.meta[TEST_NAME] === name)
             const noRetry = !['ordinary control', 'protected retries', 'protected attempt to fix'].includes(name)
             const protect = name.startsWith('combined') || name.startsWith('protected')
-            const count = name === 'disabled exclusion' || name === 'protected passing'
+            const count = name === 'disabled exclusion' ||
+              name === 'protected passing' ||
+              name === 'protected attempt to fix'
               ? 1
               : noRetry && mode !== 'native' ? 1 : 3
             assert.strictEqual(attempts.length, count, `${name}: ${output}`)
@@ -247,6 +249,9 @@ describe(`Playwright automation exclusions@${version}`, () => {
                 ['disabled', TEST_MANAGEMENT_IS_DISABLED],
                 ['quarantined', TEST_MANAGEMENT_IS_QUARANTINED],
               ]) assert.strictEqual(test.meta[tag], properties[property] ? 'true' : undefined, name)
+              if (name === 'protected attempt to fix') {
+                assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false', name)
+              }
               if (noRetry) {
                 assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], undefined)
                 assert.strictEqual(test.meta[TEST_RETRY_REASON],

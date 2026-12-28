@@ -14,19 +14,15 @@ const OPERATIONS = Number(process.env.OPERATIONS)
 
 // Typical production config: 128-bit trace ids on, service/version/env set.
 const service = 'web-api'
+const version = '1.2.3'
+const env = 'production'
 const traceId = {
   DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
   DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
 }
 const config = {
-  // Benchmark CI runs this fixture against the baseline propagator too.
-  service,
-  resource: { DD_SERVICE: service },
-  version: '1.2.3',
-  env: 'production',
+  resource: { DD_SERVICE: service, DD_VERSION: version, DD_ENV: env },
   traceId,
-  traceId128BitGenerationEnabled: traceId.DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED,
-  traceId128BitLoggingEnabled: traceId.DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED,
 }
 const propagator = new LogPropagator(config)
 

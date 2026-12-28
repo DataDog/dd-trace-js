@@ -5,6 +5,7 @@ const WORKER_ERROR_REASON = Object.freeze({
   UNSUPPORTED_PROBE_TYPE: 'unsupported_probe_type',
   UNSUPPORTED_INSERTION_POINT: 'unsupported_insertion_point',
   CONFLICTING_CAPTURE_OPTIONS: 'conflicting_capture_options',
+  INVALID_BUDGET: 'invalid_budget',
   UNKNOWN_REMOTE_CONFIG_ACTION: 'unknown_remote_config_action',
   WORKER_ENTRY_POINT_NOT_FOUND: 'worker_entry_point_not_found',
 })

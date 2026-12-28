@@ -109,7 +109,8 @@ describe('onPause', function () {
     send['@noCallThru'] = true
     sampledProbeIndexes = new Int32Array(installProbeSampler(
       new GuardrailMetrics(GuardrailMetrics.createBuffer()),
-      { dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS: 10 } }
+      { dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS: 10 } },
+      () => {}
     ))
     const pauseDurationBuffer = PauseDurationHistogram.createBuffer()
     pauseDurations = new PauseDurationHistogram(pauseDurationBuffer)
@@ -141,6 +142,7 @@ describe('onPause', function () {
       './status': { ackEmitting },
       './breakpoints': { refreshBreakpoints, '@noCallThru': true },
       './remote_config': { '@noCallThru': true },
+      './budget-status': { '@noCallThru': true },
     })
 
     const onPausedCall = session.on.args.find(([event]) => event === 'Debugger.paused')
@@ -984,7 +986,7 @@ describe('onPause', function () {
       const probe = genProcessedProbe(`probe-${i}`)
       probesAtLocation.set(probe.id, probe)
       state.samplingIndexToProbe.set(i, probe)
-      sampler.makeSampleDecision(i, probe.id, 0n, false)
+      sampler.makeSampleDecision(i, probe.id, 0n, false, 10_000, 3_600_000_000_000)
     }
     state.breakpointToProbes.set(breakpointId, probesAtLocation)
 

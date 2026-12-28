@@ -90,6 +90,16 @@ function truncateTestLevelMetadataTags (tags) {
   return hasTags ? truncatedTags : undefined
 }
 
+/**
+ * Clamps invalid span durations to 0 because the test-cycle intake schema
+ * rejects negative durations and drops the entire payload.
+ *
+ * @param {number} duration
+ */
+function clampDuration (duration) {
+  return Number.isFinite(duration) && duration > 0 ? duration : 0
+}
+
 class AgentlessCiVisibilityEncoder extends AgentEncoder {
   #cachedTestLevelsSource
   #cachedTestLevelsLookup
@@ -247,7 +257,7 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     bytes.set(KEY_START)
     bytes.writeNumber(content.start)
     bytes.set(KEY_DURATION)
-    bytes.writeNumber(content.duration)
+    bytes.writeNumber(clampDuration(content.duration))
     this.#encodeFilteredMeta(bytes, content.meta, false, Boolean(itrCorrelationId), testLevelsMetadataTags)
     bytes.set(KEY_METRICS)
     this._encodeMap(bytes, content.metrics)
@@ -275,7 +285,7 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     bytes.set(KEY_START)
     bytes.writeNumber(content.start)
     bytes.set(KEY_DURATION)
-    bytes.writeNumber(content.duration)
+    bytes.writeNumber(clampDuration(content.duration))
     this.#encodeFilteredMeta(bytes, content.meta, false, false, testLevelsMetadataTags)
     bytes.set(KEY_METRICS)
     this._encodeMap(bytes, content.metrics)
@@ -300,7 +310,7 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     bytes.set(KEY_START)
     bytes.writeNumber(content.start)
     bytes.set(KEY_DURATION)
-    bytes.writeNumber(content.duration)
+    bytes.writeNumber(clampDuration(content.duration))
     this.#encodeFilteredMeta(bytes, content.meta, false, false, testLevelsMetadataTags)
     bytes.set(KEY_METRICS)
     this._encodeMap(bytes, content.metrics)
@@ -342,7 +352,7 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     bytes.set(KEY_START)
     bytes.writeNumber(content.start)
     bytes.set(KEY_DURATION)
-    bytes.writeNumber(content.duration)
+    bytes.writeNumber(clampDuration(content.duration))
 
     if (testSessionId) {
       bytes.set(KEY_TEST_SESSION_ID)

@@ -52,7 +52,6 @@ describe('Plugin Manager', () => {
       // The real tracer Config always carries the testOptimization namespace;
       // #getSharedConfig reads it, so the stand-in must provide it too.
       testOptimization: {},
-      codeOriginForSpans: { enabled: true },
       dbm: {
         DD_DBM_INJECT_SQL_BASEHASH: false,
         DD_DBM_PROPAGATION_MODE: 'disabled',
@@ -60,10 +59,11 @@ describe('Plugin Manager', () => {
       dataStreams: {
         DD_DATA_STREAMS_ENABLED: false,
       },
-      clientIpEnabled: false,
-      clientIpHeader: undefined,
       ...overrides,
       tracing: {
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
+        DD_TRACE_CLIENT_IP_ENABLED: false,
+        DD_TRACE_CLIENT_IP_HEADER: undefined,
         DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0',
         DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: false,
         ...overrides.tracing,
@@ -657,6 +657,19 @@ describe('Plugin Manager', () => {
       })
     })
 
+    it('translates the canonical code origin setting for composite plugins', () => {
+      pm.configure(makeTracerConfig({
+        tracing: {
+          DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+        },
+      }))
+      loadChannel.publish({ name: 'two' })
+
+      sinon.assert.calledWithMatch(Two.prototype.configure, {
+        codeOriginForSpans: { enabled: false },
+      })
+    })
+
     describe('without the load event', () => {
       it('should not instantiate plugins', () => {
         pm.configure(makeTracerConfig())
@@ -845,6 +858,8 @@ describe('Plugin Manager', () => {
       const tracing = {
         DD_LOGS_INJECTION: true,
         DD_SERVICE_MAPPING: { two: 'deux' },
+        DD_TRACE_CLIENT_IP_ENABLED: true,
+        DD_TRACE_CLIENT_IP_HEADER: 'x-client-ip',
         DD_TRACE_EXPERIMENTAL_EXPORTER: 'jest_worker',
         DD_TRACE_HEADER_TAGS: ['x-foo:bar'],
         DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
@@ -854,8 +869,6 @@ describe('Plugin Manager', () => {
       }
       pm.configure(makeTracerConfig({
         DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP: '.*',
-        clientIpEnabled: true,
-        clientIpHeader: 'x-client-ip',
         tracing,
       }))
       loadChannel.publish({ name: 'two' })

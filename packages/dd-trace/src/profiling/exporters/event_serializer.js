@@ -32,10 +32,10 @@ class EventSerializer {
 
   /** @param {TracerConfig} config */
   constructor (config) {
-    this.#env = config.env
-    this.#host = config.reportHostname ? os.hostname() : undefined
+    this.#env = config.resource.DD_ENV
+    this.#host = config.tracing.DD_TRACE_REPORT_HOSTNAME ? os.hostname() : undefined
     this.#service = config.resource.DD_SERVICE
-    this.#appVersion = config.version
+    this.#appVersion = config.resource.DD_VERSION
     this.#libraryInjected = !!config.DD_INJECTION_ENABLED
     this.#activation = getActivation(config.profiling?.DD_PROFILING_ENABLED)
   }

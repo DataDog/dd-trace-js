@@ -282,7 +282,7 @@ describe('SpanProcessor', () => {
       flush: { DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: 3 },
       stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false },
       appsec: {},
-      tracing: {},
+      tracing: { DD_APM_TRACING_ENABLED: true },
       sampling: {
         DD_TRACE_SAMPLE_RATE: 0,
         DD_SPAN_SAMPLING_RULES: [
@@ -481,7 +481,7 @@ describe('SpanProcessor', () => {
   }
 
   it('should add APM disabled marker to every span in a chunk when APM tracing is disabled', () => {
-    config.apmTracingEnabled = false
+    config.tracing.DD_APM_TRACING_ENABLED = false
     config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 2
     const processor = new SpanProcessor(exporter, prioritySampler, config)
     const firstFormatted = { meta: {}, metrics: {} }
@@ -502,7 +502,7 @@ describe('SpanProcessor', () => {
     // Reproduces the standalone-ASM billing regression: the entry span flushes
     // in one chunk, then a long-lived child (e.g. delayed http.request) flushes
     // later in its own chunk. Both chunks must carry _dd.apm.enabled:0.
-    config.apmTracingEnabled = false
+    config.tracing.DD_APM_TRACING_ENABLED = false
     const processor = new SpanProcessor(exporter, prioritySampler, config)
     const parentFormatted = { meta: {}, metrics: {} }
     const childFormatted = { meta: {}, metrics: {} }
@@ -529,7 +529,7 @@ describe('SpanProcessor', () => {
   })
 
   it('should not add APM disabled marker when APM tracing is enabled', () => {
-    config.apmTracingEnabled = true
+    config.tracing.DD_APM_TRACING_ENABLED = true
     const processor = new SpanProcessor(exporter, prioritySampler, config)
     const formattedSpan = { meta: {}, metrics: {} }
     spanFormat.returns(formattedSpan)
@@ -763,7 +763,7 @@ describe('OTLP span metrics service entries', () => {
 
   it('retains the service of a discarded parent when the trace is later kept', () => {
     config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 1
-    tracer._prioritySampler.configure(config.env, {
+    tracer._prioritySampler.configure(config.resource.DD_ENV, {
       DD_TRACE_SAMPLING_RULES: [{ sampleRate: 0, discard: true }],
     })
     const root = tracer.startSpan('root')

@@ -12,13 +12,13 @@ class AgentExporter {
   constructor (config, prioritySampler) {
     this.#serverlessDeliveryTracker = createServerlessDeliveryTracker()
     this._config = config
-    const { lookup, stats = {}, apmTracingEnabled } = config
+    const { lookup, stats = {} } = config
     const { DD_TRACE_AGENT_PROTOCOL_VERSION: protocolVersion, DD_TRACE_AGENT_URL } = config.agent
     const { DD_TRACE_FLUSH_INTERVAL: flushInterval } = config.flush
     this._url = DD_TRACE_AGENT_URL
 
     const headers = {}
-    if (stats.DD_TRACE_STATS_COMPUTATION_ENABLED || apmTracingEnabled === false) {
+    if (stats.DD_TRACE_STATS_COMPUTATION_ENABLED || config.tracing.DD_APM_TRACING_ENABLED === false) {
       headers['Datadog-Client-Computed-Stats'] = 'yes'
     }
 

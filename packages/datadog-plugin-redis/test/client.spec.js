@@ -7,6 +7,7 @@ const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
 const { storage } = require('../../datadog-core')
 const { assertObjectContains } = require('../../../integration-tests/helpers')
 const { ERROR_MESSAGE, ERROR_TYPE } = require('../../dd-trace/src/constants')
+const { getErrorType } = require('../../dd-trace/src/util')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { breakThen, unbreakThen } = require('../../dd-trace/test/plugins/helpers')
 const { withNamingSchema, withPeerService, withVersions } = require('../../dd-trace/test/setup/mocha')
@@ -162,7 +163,7 @@ describe('Plugin', () => {
           let error
 
           const promise = agent.assertSomeTraces(traces => {
-            assert.strictEqual(traces[0][0].meta[ERROR_TYPE], error.name)
+            assert.strictEqual(traces[0][0].meta[ERROR_TYPE], getErrorType(error))
             assert.strictEqual(traces[0][0].meta[ERROR_MESSAGE], error.message)
             assert.strictEqual(traces[0][0].meta.component, 'redis')
             // stack trace is not available in newer versions

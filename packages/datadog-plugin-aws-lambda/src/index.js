@@ -7,6 +7,7 @@ const { storage } = require('../../datadog-core')
 const { getEnvironmentVariable } = require('../../dd-trace/src/config/helper')
 const TracingPlugin = require('../../dd-trace/src/plugins/tracing')
 const log = require('../../dd-trace/src/log')
+const { setDataStreamsContext } = require('../../dd-trace/src/datastreams/context')
 const TraceContextExtractor = require('./context/extractor')
 const { injectAuthorizerSpan } = require('./context/http')
 const SpanInferrer = require('./span-inferrer')
@@ -41,6 +42,10 @@ class AwsLambdaPlugin extends TracingPlugin {
     const config = {
       traceExtractor: context.config?.traceExtractor ?? this.config.traceExtractor,
       decodeAuthorizerContext: context.config?.decodeAuthorizerContext ?? this.config.decodeAuthorizerContext,
+      // The shim falls back only for undefined; an explicit null stays disabled.
+      dataStreamsEnabled: context.config?.dataStreamsEnabled === undefined
+        ? this.config.dataStreamsEnabled
+        : context.config.dataStreamsEnabled,
     }
     const extractor = new TraceContextExtractor(this.tracer, config)
     const apply = extracted => {
@@ -60,7 +65,23 @@ class AwsLambdaPlugin extends TracingPlugin {
       log.debug('Unable to finish stale Lambda span: %s', error)
     }
     try {
-      const extracted = this.tracer.scope().activate(null, () => extractor.extract(context.event, context.context))
+      let dataStreamsContext
+      let extracted
+      try {
+        extracted = this.tracer.scope().activate(null, () => {
+          try {
+            return extractor.extract(context.event, context.context)
+          } finally {
+            if (config.dataStreamsEnabled && !config.traceExtractor) {
+              dataStreamsContext = legacyStorage.getStore()?.dataStreamsContext
+            }
+          }
+        })
+      } finally {
+        // Default shim extraction leaves its consume pathway in the caller's scope, even when it
+        // throws. Custom fallback retains its separate async scope; preserve that source distinction.
+        if (config.dataStreamsEnabled && !config.traceExtractor) setDataStreamsContext(dataStreamsContext)
+      }
       if (config.traceExtractor) {
         context.preparation = extracted.then(apply).catch(error => {
           log.error('Unable to prepare Lambda trace context: %s', error)

@@ -26,8 +26,9 @@ const SKIPPED_REASON = Object.freeze({
   RATE_LIMIT_GLOBAL: 0,
   RATE_LIMIT_PROBE: 1,
   EVALUATION_TIMEOUT: 2,
+  BUDGET_EXCEEDED: 3,
 })
-const SKIPPED_REASON_NAMES = ['rateLimitGlobal', 'rateLimitProbe', 'evaluationTimeout']
+const SKIPPED_REASON_NAMES = ['rateLimitGlobal', 'rateLimitProbe', 'evaluationTimeout', 'budgetExceeded']
 
 /** Complete events dropped before transport (`events.dropped`) */
 const DROPPED_REASON = Object.freeze({

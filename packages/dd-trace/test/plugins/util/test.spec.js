@@ -1621,6 +1621,41 @@ describe('coverage utils', () => {
       })
     })
 
+    it('coalesces statements on the same line and sizes each bitmap to its last included line', () => {
+      const data = getPartialCoverage()
+      const file = data['file.js']
+      file.statementMap[0].start.line = 8
+      file.statementMap[1].start.line = 8
+      file.statementMap[2].start.line = 0
+      file.statementMap[3].start.line = 17
+      file.s[5] = 3 // No matching statement location.
+
+      assert.deepStrictEqual(getCoveredFilesFromCoverage(data), [{ filename: 'file.js', bitmap: Buffer.from([0, 1]) }])
+      assert.deepStrictEqual(getExecutableFilesFromCoverage(data), [
+        { filename: 'file.js', bitmap: Buffer.from([0, 1, 2]) },
+      ])
+      assert.deepStrictEqual(getTestCoverageLinesData(data, undefined, undefined, true), {
+        percentage: 50,
+        executableFiles: [{ filename: 'file.js', bitmap: Buffer.from([0, 1, 2]) }],
+      })
+    })
+
+    it('respects the line coverage reported by other coverage providers', () => {
+      const map = {
+        files: () => ['file.js'],
+        fileCoverageFor: () => ({ getLineCoverage: () => ({ 7: 1, 8: 0 }) }),
+      }
+
+      assert.deepStrictEqual(getCoveredFilesFromCoverage(map), [{ filename: 'file.js', bitmap: Buffer.from([128]) }])
+      assert.deepStrictEqual(getExecutableFilesFromCoverage(map), [
+        { filename: 'file.js', bitmap: Buffer.from([128, 1]) },
+      ])
+      assert.deepStrictEqual(getTestCoverageLinesData(map, undefined, undefined, true), {
+        percentage: 50,
+        executableFiles: [{ filename: 'file.js', bitmap: Buffer.from([128, 1]) }],
+      })
+    })
+
     it('calculates total coverage using skipped-suite coverage bitmaps', () => {
       const partialCoverage = getPartialCoverage()
       const skippedCoverage = {
@@ -1745,6 +1780,42 @@ describe('coverage utils', () => {
   })
 
   describe('mergeCoverage', () => {
+    for (const key of [undefined, 'statementMap', 'fnMap', 'branchMap']) {
+      const layout = key ? `reordered ${key} entries` : 'unchanged locations'
+      it(`matches Istanbul across suite resets with ${layout}`, () => {
+        const session = istanbul.createCoverageMap()
+        const expected = istanbul.createCoverageMap(structuredClone(coverage))
+        mergeCoverage(coverage, session)
+        resetCoverage(coverage)
+
+        const file = coverage['subtract.js']
+        if (key) {
+          const map = file[key]
+          ;[map[0], map[1]] = [map[1], map[0]]
+        }
+        file.s[0] = 3
+        file.f[0] = 4
+        file.b[0][1] = 5
+        expected.merge(structuredClone(coverage))
+        mergeCoverage(coverage, session)
+        resetCoverage(coverage)
+
+        assert.deepStrictEqual(session, expected)
+      })
+    }
+
+    it('lets Istanbul coalesce duplicate locations before accumulating hits', () => {
+      const session = istanbul.createCoverageMap()
+      const file = coverage['subtract.js']
+      file.statementMap[1] = file.statementMap[0]
+      file.s[0] = 3
+      file.s[1] = 5
+      mergeCoverage(coverage, session)
+      mergeCoverage(coverage, session)
+
+      assert.strictEqual(session.fileCoverageFor(file.path).s[0], 10)
+    })
+
     it('copies the code coverage', () => {
       const newCoverageMap = istanbul.createCoverageMap()
       // At first it's different, then it is the same after copying

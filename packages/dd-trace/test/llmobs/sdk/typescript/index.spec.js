@@ -61,6 +61,7 @@ const testCases = [
         metadata: { _dd: { cost_tags: ['team'] } },
         inputValue: 'this is a',
         outputValue: 'test',
+        intent: 'Say hello',
       }]
 
       check(expected, actual)

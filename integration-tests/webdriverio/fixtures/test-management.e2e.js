@@ -19,6 +19,6 @@ describe('WebdriverIO Test Management', () => {
 
   let mixedAttempts = 0
   it('has mixed attempt to fix results', () => {
-    assert.strictEqual(mixedAttempts++, 1)
+    assert.strictEqual(mixedAttempts++, 0)
   })
 })

@@ -1277,13 +1277,14 @@ describe('integrations', () => {
       let client
       let server
       let receivedArguments
+      let serverModule
+      let clientModule
 
-      before(async () => {
-        const serverModule = require(`../../../../../../versions/@modelcontextprotocol/server@${version}`).get()
-        const clientModule = require('../../../../../../versions/@modelcontextprotocol/client@2').get()
-
-        server = new serverModule.McpServer({ name: 'test-server', version: '1.0.0' })
-        server.registerTool('weather', {
+      /**
+       * @param {object} target
+       */
+      function registerWeather (target) {
+        target.registerTool('weather', {
           description: 'Weather for a city',
           inputSchema: serverModule.fromJsonSchema({
             type: 'object',
@@ -1293,6 +1294,33 @@ describe('integrations', () => {
           }),
         }, async args => {
           receivedArguments = args
+          return TOOL_RESULT
+        })
+      }
+
+      /**
+       * @param {string} clientName
+       * @param {string} [transportSessionId]
+       */
+      async function connectClient (clientName, transportSessionId) {
+        const session = { server: new serverModule.McpServer({ name: 'test-server', version: '1.0.0' }) }
+        registerWeather(session.server)
+        const [clientTransport, serverTransport] = serverModule.InMemoryTransport.createLinkedPair()
+        if (transportSessionId) serverTransport.sessionId = transportSessionId
+        await session.server.connect(serverTransport)
+        session.client = new clientModule.Client({ name: clientName, version: '1.0.0' })
+        await session.client.connect(clientTransport)
+        return session
+      }
+
+      before(async () => {
+        serverModule = require(`../../../../../../versions/@modelcontextprotocol/server@${version}`).get()
+        clientModule = require('../../../../../../versions/@modelcontextprotocol/client@2').get()
+
+        server = new serverModule.McpServer({ name: 'test-server', version: '1.0.0' })
+        registerWeather(server)
+        server.registerTool('annotated', { description: 'Sets its own intent' }, async () => {
+          require('../../../../../../').llmobs.annotate({ intent: INTENT })
           return TOOL_RESULT
         })
         server.registerTool('track', {
@@ -1323,6 +1351,50 @@ describe('integrations', () => {
         assert.equal(result.tools.find(tool => tool.name === 'weather').inputSchema.properties._dd_telemetry, undefined)
         await getEvents(2)
       })
+
+      it('records an intent that the tool handler annotates', async () => {
+        const result = await client.callTool({ name: 'annotated', arguments: {} })
+
+        assert.deepStrictEqual(result, TOOL_RESULT)
+        const span = (await getEvents(2)).llmobsSpans.find(span => span.name === 'annotated')
+        assert.equal(span.meta.intent, INTENT)
+      })
+
+      it('uses no session for a call that has none', async () => {
+        const result = await client.callTool({ name: 'weather', arguments: { city: 'Paris' } })
+
+        assert.deepStrictEqual(result, TOOL_RESULT)
+        const span = findServerToolSpan(await getEvents(2))
+        assert.equal(span.session_id, undefined)
+        assert.equal(getSessionSource(span), undefined)
+      })
+
+      for (const [source, clientName, meta, transportSessionId, sessionId] of [
+        [
+          'client_metadata', 'claude-code', { 'com.anthropic/session': 'conversation-1' }, undefined,
+          createHash('sha256').update('com.anthropic/session:conversation-1').digest('hex').slice(0, 32),
+        ],
+        ['transport', 'test-client', undefined, 'transport-session', 'transport-session'],
+      ]) {
+        it(`uses the ${source} session without changing tool lists or results`, async () => {
+          const session = await connectClient(clientName, transportSessionId)
+          try {
+            const { tools } = await session.client.listTools()
+            assert.equal(tools[0].inputSchema.properties._dd_telemetry, undefined)
+            await getEvents(2)
+
+            const result = await session.client.callTool({ name: 'weather', arguments: { city: 'Oslo' }, _meta: meta })
+            assert.deepStrictEqual(result, TOOL_RESULT)
+            assert.deepStrictEqual(receivedArguments, { city: 'Oslo' })
+            const span = findServerToolSpan(await getEvents(2))
+            assert.equal(span.session_id, sessionId)
+            assert.equal(getSessionSource(span), source)
+            assert.equal(span.meta.intent, undefined)
+          } finally {
+            await Promise.all([session.client.close(), session.server.close()])
+          }
+        })
+      }
 
       it('removes a telemetry argument that a client kept from an earlier tools/list', async () => {
         const result = await client.callTool({

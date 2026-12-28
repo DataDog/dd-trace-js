@@ -16,6 +16,7 @@ const getConfig = require('../src/config')
 const { AUTO_KEEP, AUTO_REJECT } = require('../../../ext/priority')
 const tags = require('../../../ext/tags')
 const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK, SAMPLING_PRIORITY_KEY } = require('../../dd-trace/src/constants')
+const { getConfigFresh } = require('./helpers/config')
 
 const SPAN_TYPE = tags.SPAN_TYPE
 const RESOURCE_NAME = tags.RESOURCE_NAME
@@ -40,9 +41,21 @@ describe('Tracer', () => {
     it('should pass the sampling options to the priority sampler', () => {
       const env = 'test'
       const sampling = { DD_TRACE_SAMPLE_RATE: 0.5 }
-      const options = { env, sampling, dataStreams: config.dataStreams }
+      const options = { resource: { DD_ENV: env }, sampling, dataStreams: config.dataStreams }
       tracer.configure(options)
       sinon.assert.calledOnceWithExactly(tracer._prioritySampler.configure, env, sampling, options)
+    })
+
+    it('should use Agent sampling rates for the configured environment', () => {
+      const config = getConfigFresh({ service: 'service', env: 'test' })
+      const tracer = new Tracer(config)
+      const exportSpans = sinon.stub(tracer._exporter, 'export')
+      tracer._prioritySampler.update({ 'service:,env:': 1, 'service:service,env:test': 0 })
+      tracer.startSpan('before reconfiguration').finish()
+      tracer.configure(config)
+      tracer.startSpan('after reconfiguration').finish()
+      const priorities = exportSpans.args.map(([spans]) => spans[0].metrics[SAMPLING_PRIORITY_KEY])
+      assert.deepStrictEqual(priorities, [AUTO_REJECT, AUTO_REJECT])
     })
 
     for (const [appsec, iast, firstPriority] of [
@@ -55,11 +68,11 @@ describe('Tracer', () => {
         try {
           const options = {
             ...config,
-            apmTracingEnabled: false,
+            tracing: { ...config.tracing, DD_APM_TRACING_ENABLED: false },
             appsec: { DD_APPSEC_ENABLED: appsec },
             iast: { DD_IAST_ENABLED: iast },
           }
-          const standaloneTracer = new Tracer(options, new TraceSourcePrioritySampler(options.env))
+          const standaloneTracer = new Tracer(options, new TraceSourcePrioritySampler(options.resource.DD_ENV))
           const exportSpans = sinon.stub(standaloneTracer._exporter, 'export')
           standaloneTracer.configure(options)
           standaloneTracer.startSpan('first').finish()
@@ -319,6 +332,19 @@ describe('Tracer', () => {
           [ERROR_STACK]: e.stack,
         })
       }
+    })
+
+    it('should tag the class name of an error subclass without its own name', () => {
+      class FooError extends Error {}
+      let tags
+
+      assert.throws(() => {
+        tracer.trace('name', {}, span => {
+          tags = span.context().getTags()
+          throw new FooError('boom')
+        })
+      }, FooError)
+      assert.strictEqual(tags[ERROR_TYPE], 'FooError')
     })
 
     describe('with a callback taking a callback', () => {

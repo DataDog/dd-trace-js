@@ -11,8 +11,8 @@ const net = require('net')
 const zlib = require('zlib')
 const { inspect } = require('node:util')
 const satisfies = require('semifies')
+const { Profile } = require('pprof-format')
 const { DDSketch } = require('../../vendor/dist/@datadog/sketches-js')
-const { Profile } = require('../../vendor/dist/pprof-format')
 const {
   FakeAgent,
   sandboxCwd,
