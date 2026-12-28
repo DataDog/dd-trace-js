@@ -409,6 +409,29 @@ describe(`node:test ${process.version}`, function () {
       assertEmpty(sessions, modules)
     })
 
+    for (const [name, flags] of Object.entries({ 'with --test': ['--test'], 'without --test': [] })) {
+      it(`reports a session as empty when the name filter does not select any test ${name}`, async () => {
+        const { exitCode, suites, modules, sessions, tests } = await run([
+          ...flags, '--test-name-pattern=^nothing$', fixture('passing.js'),
+        ])
+
+        assert.equal(exitCode, 0)
+        assert.equal(tests.length, 0)
+        assert.deepEqual(tagValues(suites, 'test.status'), ['skip'])
+        assertEmpty(sessions, modules)
+      })
+    }
+
+    it('reports the tests of files that are being watched', async () => {
+      const { exitCode, suites, sessions, tests } = await run([fixture('programmatic-watch.js')])
+
+      assert.equal(exitCode, 0)
+      assert.deepEqual(tagValues(tests, 'test.name'), ['adds'])
+      assert.deepEqual(tagValues(suites, 'test.status'), ['pass'])
+      // Node.js 18 does not say that it is watching, so this looks like a run that was cancelled.
+      assert.deepEqual(tagValues(sessions, 'test.status'), [NODE_MAJOR < 20 ? 'fail' : 'pass'])
+    })
+
     for (const file of ['slow-suite-teardown.js', 'slow-root-teardown.js']) {
       it(`counts the hooks towards the duration of a suite like ${file}`, async () => {
         const { exitCode, suites, tests } = await run([fixture(file)])
@@ -790,6 +813,19 @@ describe(`node:test ${process.version}`, function () {
       assert.equal(named('never passes').length, 4)
     })
 
+    it('uses the dynamic retry buckets even if the fixed number of retries is zero', async () => {
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { named } = await runFiles(['never-passes.js'], {
+        env: {
+          DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+          DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '3,1,1,1,1',
+          DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '0',
+        },
+      })
+
+      assert.equal(named('never passes').length, 4)
+    })
+
     it('can be disabled locally', async () => {
       receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
       const { named } = await runFiles(
@@ -1077,6 +1113,33 @@ describe(`node:test ${process.version}`, function () {
         assert.deepEqual(tagValues(named('quarantined'), 'test.failure_suppression_reason'), [undefined])
       })
     }
+
+    it('suppresses the failures of the hooks that run for each quarantined test', async () => {
+      receiver.setSettings({ test_management: { enabled: true } })
+      manageTests('quarantined-hooks.js', { 'before each': { quarantined: true }, 'after each': { quarantined: true } })
+      const { exitCode, sessions, tests } = await runFiles(['quarantined-hooks.js'])
+
+      assert.equal(exitCode, 0)
+      assert.deepEqual(tagValues(tests, 'test.status'), ['fail', 'fail'])
+      assert.deepEqual(tagValues(tests, 'test.final_status'), ['skip', 'skip'])
+      assert.deepEqual(tagValues(sessions, 'test.status'), ['pass'])
+    })
+
+    it('still applies when too many tests are new to tell them apart', async () => {
+      receiver.setSettings({
+        known_tests_enabled: true,
+        early_flake_detection: { enabled: true, slow_test_retries: { '5s': 3 }, faulty_session_threshold: 0 },
+        test_management: { enabled: true },
+      })
+      receiver.setKnownTests({ 'node-test': { 'other-suite.js': ['known'] } })
+      manageTests('never-passes.js', { 'never passes': { quarantined: true } })
+      const { exitCode, sessions, tests } = await runFiles(['never-passes.js'])
+
+      assert.equal(exitCode, 0)
+      assert.deepEqual(tagValues(sessions, 'test.early_flake.abort_reason'), ['faulty'])
+      assert.deepEqual(tagValues(tests, 'test.is_new'), [undefined])
+      assert.deepEqual(tagValues(tests, 'test.final_status'), ['skip'])
+    })
 
     it('fails the run when a subtest of a quarantined test is not fixed', async () => {
       receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 3 } })

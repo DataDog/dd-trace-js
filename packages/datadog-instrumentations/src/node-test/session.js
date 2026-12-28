@@ -43,6 +43,8 @@ const {
   hasOnlyRunHooks,
   holdReporterEnd,
   isFileTest,
+  isFilteredTest,
+  isWatching,
   noop,
   realSetImmediate,
   replaceFunction,
@@ -126,6 +128,7 @@ function getInProcessTestPath (test) {
 class Session {
   #root
   #isCoordinator
+  #isWatching
   #configuration = getDefaultConfiguration()
   /** @type {Map<string, Suite>} */
   #suites = new Map()
@@ -154,6 +157,7 @@ class Session {
   constructor (test) {
     this.#root = test.root
     this.#isCoordinator = isFileTest(test)
+    this.#isWatching = isWatching(this.#root)
     this.ready = this.#start().catch(error => {
       log.error('Could not start the node:test session', error)
     }).then(() => {
@@ -470,6 +474,12 @@ class Session {
       if (suite) suite.nodeSuiteError ??= getTestError(nodeSuite)
     }
     if (hasOnlyRunHooks(this.#root)) this.getInProcessSuite(this.#root)
+    if (!this.#isCoordinator) {
+      // Files are also reported when a filter excludes everything in them.
+      for (const test of this.#root.subtests) {
+        if (isFilteredTest(test)) this.getInProcessSuite(test)
+      }
+    }
     for (const hook of getFailedRootHooks(this.#root)) {
       const suite = this.#getHookSuite(hook)
       if (suite) suite.nodeSuiteError ??= getTestError(hook)
@@ -487,7 +497,9 @@ class Session {
 
     const root = this.#root
     const configuration = this.#configuration
-    const hasFailed = this.#hasFailedSuites || Boolean(root.error) || root.harness?.success === false
+    // Aborting is how the user stops watching the files.
+    const hasFailedRoot = Boolean(root.error) && !(this.#isWatching && root.outerSignal?.aborted)
+    const hasFailed = this.#hasFailedSuites || hasFailedRoot || root.harness?.success === false
     const isSuitesSkipped = this.#numSkippedSuites > 0
 
     await getChannelPromise(sessionFinishCh, {

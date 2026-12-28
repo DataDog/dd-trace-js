@@ -28,8 +28,9 @@ function startFileProcess ({ start, configuration, frameworkVersion, onMessage, 
 
   prototype.spawn = function (options) {
     prototype.spawn = spawn
-    if (Array.isArray(options?.stdio) && Array.isArray(options.envPairs) && !options.stdio.includes('ipc')) {
-      options.stdio = [...options.stdio, 'ipc']
+    if (Array.isArray(options?.stdio) && Array.isArray(options.envPairs)) {
+      // Node.js already opens a channel when it watches the files.
+      if (!options.stdio.includes('ipc')) options.stdio = [...options.stdio, 'ipc']
       options.envPairs.push(`${NODE_TEST_WORKER_ENV}=${configuration.isCodeCoverageEnabled ? COVERAGE_MODE : '1'}`)
     }
 

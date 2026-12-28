@@ -233,7 +233,8 @@ class TestExecution {
       this.#retryCount = getEfdRetryCount(configuration.earlyFlakeDetectionRetryPolicy?.schedulingRetryCount ?? 0)
     } else if (configuration.isFlakyTestRetriesEnabled && !this.#ancestor) {
       this.#retryKind = 'atr'
-      this.#retryCount = configuration.flakyTestRetriesCount ?? 0
+      // How long the first attempt takes decides the dynamic number of retries, which is at least one.
+      this.#retryCount = configuration.isDynamicAtrEnabled ? 1 : (configuration.flakyTestRetriesCount ?? 0)
     }
   }
 
@@ -533,7 +534,7 @@ class TestExecution {
       const maxExecutions = getEfdRetryCountForDuration(durationMs, earlyFlakeDetectionRetryPolicy)
       this.#retryCount = getEfdRetryCount(maxExecutions)
       if (maxExecutions === 0 && status !== 'skip') this.#earlyFlakeAbortReason = 'slow'
-    } else if (this.#retryKind === 'atr' && isDynamicAtrEnabled && this.#retryCount > 0) {
+    } else if (this.#retryKind === 'atr' && isDynamicAtrEnabled) {
       this.#retryCount = getDynamicAtrRetryCount(durationMs, earlyFlakeDetectionRetryPolicy, dynamicAtrBuckets)
     }
   }
@@ -972,7 +973,7 @@ function patchTestPrototype (prototype, host) {
     }
     settleTest(this, postRun, args)
 
-    if (args.length > 0 && isReportableTest(this) && !this.filtered && !isFilteredTest(this)) {
+    if (args.length > 0 && isReportableTest(this) && !isFilteredTest(this)) {
       createExecution(this)?.reportCancelled()
     }
   }

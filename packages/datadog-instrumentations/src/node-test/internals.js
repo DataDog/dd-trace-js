@@ -60,7 +60,7 @@ const ATTEMPT_FIELDS = [
   'waitingOn',
 ]
 
-// Node.js 18 and 20 report the tests that a filter excludes as skipped tests.
+// Node.js 18 and 20 report the tests that a filter excludes as skipped tests, instead of marking them as filtered.
 const FILTERED_TEST_MESSAGES = new Set(['test name does not match pattern', '\'only\' option not set'])
 
 const TEST_RUNNER_PREFIX = 'node:internal/test_runner/'
@@ -159,7 +159,7 @@ function isHook (test) {
  * @param {NodeTest} test
  */
 function isFilteredTest (test) {
-  return test.skipped && FILTERED_TEST_MESSAGES.has(test.message)
+  return Boolean(test.filtered) || (test.skipped && FILTERED_TEST_MESSAGES.has(test.message))
 }
 
 /**
@@ -598,12 +598,22 @@ function getFailedRootHooks (root) {
 }
 
 /**
- * Whether the root test finished without any test, because there are none or because there are no files.
+ * Whether Node.js runs the files again when they change. This is no longer the case once the user stops it.
+ *
+ * @param {NodeTest} root
+ */
+function isWatching (root) {
+  return Boolean(root.harness?.watching)
+}
+
+/**
+ * Whether the root test finished without running any test, because there are no files or no tests, or because a filter
+ * excludes all of them.
  *
  * @param {NodeTest} root
  */
 function hasNoTests (root) {
-  return root.subtests?.length === 0 && !root.harness?.watching
+  return !isWatching(root) && Boolean(root.subtests?.every(isFilteredTest))
 }
 
 /**
@@ -659,6 +669,7 @@ module.exports = {
   isSuite,
   isSupportedPrototype,
   isSupportedTest,
+  isWatching,
   noop,
   realSetImmediate,
   releaseSubtestReports,
