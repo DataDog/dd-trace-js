@@ -83,6 +83,8 @@ class GraphQLNativeExecutePlugin extends GraphQLExecutePlugin {
       rootCtx.resolveChannel = resolvePlugin?._enabled === true
       rootCtx.document = document
       rootCtx.operation = getOperation(document, operationName)
+      // Default-resolver fields have no resolve info to read the variables from.
+      if (this.config.variables) rootCtx.variableValues = ctx.rawVariableValues
       if (this.config.hooks.execute) rootCtx.hookArgs = ctx.ddArgs
     }
     return store
@@ -94,9 +96,10 @@ class GraphQLNativeExecutePlugin extends GraphQLExecutePlugin {
     ctx.ddArgs = args
     const { schema } = args
     if (schema) {
-      wrapFields(schema.getQueryType(), schema)
-      wrapFields(schema.getMutationType(), schema)
-      wrapFields(schema.getSubscriptionType(), schema)
+      // GraphQL publishes before it validates the schema, so an invalid one has none of the getter methods.
+      wrapFields(schema._queryType, schema)
+      wrapFields(schema._mutationType, schema)
+      wrapFields(schema._subscriptionType, schema)
     }
   }
 
@@ -300,6 +303,8 @@ function findTracedField (ctx) {
   if (!rootCtx?.native || rootCtx.depthDisabled) return
 
   const config = rootCtx.config
+  // Without collapse, the schema wrapper has already recorded the error and finished the span.
+  if (!config.collapse) return
   const segments = ctx.fieldPath.split('.')
   if (!shouldInstrumentSegments(config, segments)) return
   const field = rootCtx.fields.get(toPathString(segments, segments.length, config.collapse))

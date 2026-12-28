@@ -2116,6 +2116,27 @@ describe('Plugin', () => {
           assert.throws(() => graphql.execute({ schema, document: {} }))
         })
 
+        it('should trace GraphQL\'s own error for an invalid schema', async () => {
+          const document = graphql.parse('query InvalidSchema { hello }')
+          let error
+
+          // A throw from the tracer would surface as an uncaught exception and leave no span.
+          const assertion = agent.assertSomeTraces(traces => {
+            assert.strictEqual(traces[0][0].name, expectedSchema.server.opName)
+            assert.strictEqual(traces[0][0].error, 1)
+            assert.strictEqual(traces[0][0].meta[ERROR_MESSAGE], error.message)
+          }, { spanResourceMatch: /InvalidSchema/ })
+
+          try {
+            graphql.execute({ schema: {}, document })
+          } catch (error_) {
+            error = error_
+          }
+          assert.ok(error)
+
+          await assertion
+        })
+
         it('should handle execution errors', () => {
           const source = '{ hello }'
           const document = graphql.parse(source)
@@ -2574,12 +2595,14 @@ describe('Plugin', () => {
           `
 
           const assertion = agent.assertSomeTraces(traces => {
-            const sources = traces[0]
+            const spans = traces[0]
               .filter(span => span.name === 'graphql.resolve' && span.resource === 'label:String')
-              .map(span => span.meta['graphql.source'])
-              .sort()
+            const sources = spans.map(span => span.meta['graphql.source']).sort()
 
             assert.deepStrictEqual(sources, ['label(prefix: $who)', 'renamed: label(prefix: $who)'])
+            for (const span of spans) {
+              assert.strictEqual(span.meta['graphql.variables.who'], 'REDACTED')
+            }
           })
 
           return Promise.all([assertion, graphql.graphql({
@@ -3320,6 +3343,33 @@ describe('Plugin', () => {
         beforeEach(() => {
           graphql = require(`../../../versions/graphql@${version}`).get()
           buildSchema()
+        })
+
+        it('should leave the finished span of a resolver that throws undefined as it is', async () => {
+          const localSchema = new graphql.GraphQLSchema({
+            query: new graphql.GraphQLObjectType({
+              name: 'ThrowingQuery',
+              fields: {
+                plain: { type: graphql.GraphQLString },
+                throwing: {
+                  type: graphql.GraphQLString,
+                  resolve () { throw undefined }, // eslint-disable-line no-throw-literal
+                },
+              },
+            }),
+          })
+
+          const [result] = await Promise.all([
+            graphql.graphql({ schema: localSchema, source: 'query ThrowsUndefined { plain throwing }' }),
+            agent.assertSomeTraces(traces => {
+              const span = traces[0].find(span => span.meta['graphql.field.path'] === 'throwing')
+
+              assert.ok(span)
+              assert.strictEqual(span.error, 0)
+            }, { spanResourceMatch: /ThrowsUndefined/ }),
+          ])
+
+          assert.strictEqual(result.errors.length, 1)
         })
 
         it('should not collapse list field resolvers', () => {
