@@ -39,6 +39,7 @@ const {
   delayForcedExit,
   getFailedRootHooks,
   getTestError,
+  hasNoTests,
   hasOnlyRunHooks,
   holdReporterEnd,
   isFileTest,
@@ -141,6 +142,7 @@ class Session {
   #hasFailedSuites = false
   #hasExecutedTests = false
   #hasOnlyEmptySuites = true
+  #hasRunRootHooks = false
   /** @type {number|undefined} */
   #coveredLinesPercentage
   /** @type {Promise<void>|undefined} */
@@ -390,7 +392,7 @@ class Session {
         if (type !== 'test') continue
         suite.hasTests = true
         if (meta?.[TEST_STATUS] !== 'skip') suite.hasExecutedTests = true
-        if (meta?.[TEST_STATUS] === 'fail') suite.hasFailedTests = true
+        if (meta?.[TEST_FINAL_STATUS] === 'fail') suite.hasFailedTests = true
         if (meta?.[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX] === 'true' && meta[TEST_FINAL_STATUS] === 'pass' &&
           meta[TEST_MANAGEMENT_NO_AUTO_RETRY] !== 'true' &&
           meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED] === undefined) {
@@ -430,6 +432,27 @@ class Session {
   }
 
   /**
+   * The suites of this process are only reported at the end, so they have to remember when they finished.
+   *
+   * @param {NodeTest} test A suite of Node.js, or the root test.
+   */
+  onTeardown (test) {
+    const finishTime = dateNow()
+    if (test !== this.#root) {
+      const suite = this.#suites.get(getInProcessTestPath(test))
+      if (suite) suite.finishTime = finishTime
+      return
+    }
+    this.#hasRunRootHooks = true
+    const { after } = test.hooks
+    if (!Array.isArray(after)) return
+    for (const hook of /** @type {NodeTest[]} */ (after)) {
+      const suite = this.#getHookSuite(hook)
+      if (suite) suite.finishTime = finishTime
+    }
+  }
+
+  /**
    * @param {number} percentage
    */
   setCoveredLines (percentage) {
@@ -437,6 +460,8 @@ class Session {
   }
 
   async finish () {
+    // Node.js finishes before the root test does when it is forced to exit.
+    if (!this.#hasRunRootHooks) this.onTeardown(this.#root)
     await this.ready
     await Promise.all(this.#pendingSuites)
 
@@ -622,12 +647,19 @@ class SessionHost {
   }
 
   /**
+   * @param {NodeTest} test
+   */
+  onTeardown (test) {
+    this.#sessions.get(test.root)?.onTeardown(test)
+  }
+
+  /**
    * @param {NodeTest} root
    * @param {() => void} postRun
    */
   finishRoot (root, postRun) {
     // Without tests nothing else starts the session.
-    const session = hasOnlyRunHooks(root) ? this.#getSession(root) : this.#sessions.get(root)
+    const session = hasNoTests(root) ? this.#getSession(root) : this.#sessions.get(root)
     if (!session) return postRun()
 
     const { reporter } = root

@@ -99,7 +99,7 @@ const noop = () => {}
  * @property {AbortController} abortController
  * @property {AbortSignal} signal
  * @property {AbortSignal} [outerSignal]
- * @property {import('node:events').EventEmitter & { end: () => void }} reporter
+ * @property {import('node:events').EventEmitter & { end: () => void, complete?: Function }} reporter
  * @property {{ line: number, column: number, file: string }} [loc]
  * @property {string} [entryFile]
  * @property {string} [hookType]
@@ -108,6 +108,7 @@ const noop = () => {}
  * @property {{ success?: boolean, watching?: boolean, snapshotManager?: SnapshotManager|null }} [harness]
  * @property {() => boolean} isClearToSend
  * @property {() => object} [getCtx]
+ * @property {() => { details: Record<string, unknown>, directive?: object }} [getReportDetails]
  *
  * @typedef {{ nameCounts?: Map<string, number>, snapshots?: Record<string, string> }} SnapshotFile
  *
@@ -450,6 +451,35 @@ function releaseSubtestReports (test) {
 }
 
 /**
+ * Finishes a subtest without telling the reporters that it completed. Node.js does that even while the reports of the
+ * subtests are on hold.
+ *
+ * @param {NodeTest} test
+ * @param {() => void} postRun
+ * @returns {() => void} Tells the reporters, with the result that the test has by then.
+ */
+function holdCompletion (test, postRun) {
+  const { reporter } = test
+  /** @type {unknown[]|undefined} */
+  let completion
+  test.reporter = Object.create(reporter, {
+    complete: { value: (...args) => { completion = args } },
+  })
+  try {
+    postRun()
+  } finally {
+    test.reporter = reporter
+  }
+  return () => {
+    if (!completion) return
+    const [nesting, loc, testNumber, name,,, ...rest] = completion
+    const { details, directive } = test.getReportDetails()
+    details.passed = test.passed
+    reporter.complete(nesting, loc, testNumber, name, details, directive, ...rest)
+  }
+}
+
+/**
  * Finishes the root test without ending its reporter. Node.js finishes once the reporters do, even when it is forced to
  * exit, so this gives what has to be sent the time to do it.
  *
@@ -520,6 +550,27 @@ function suppressFailure (test, isProtected) {
 }
 
 /**
+ * Whether a test failed because of something that `suppressFailure` does not suppress.
+ *
+ * @param {NodeTest} test
+ * @param {(test: NodeTest) => boolean} isProtected Whether the failure of a test has to fail the run anyway.
+ */
+function hasProtectedFailure (test, isProtected) {
+  if (test.passed) return false
+  if (isProtected(test)) return !test.isTodo
+  return test.subtests.some(subtest => hasProtectedFailure(subtest, isProtected))
+}
+
+/**
+ * Whether a `before` hook outside of any suite failed. Node.js fails the tests instead of the hook.
+ *
+ * @param {NodeTest} test
+ */
+function hasFailedRootSetup ({ parent, root }) {
+  return parent === root && /** @type {NodeTest[]} */ (root.hooks.before ?? []).some(hook => hook.error)
+}
+
+/**
  * Whether a suite failed because of its hooks, its declaration or its timeout, rather than because of its tests.
  *
  * @param {NodeTest} test
@@ -544,6 +595,15 @@ function getFailedRootHooks (root) {
   // The first test fails if there is one.
   const hooks = root.subtests?.length > 0 ? [after] : [before, after]
   return /** @type {NodeTest[]} */ (hooks.flat()).filter(hook => hook?.error)
+}
+
+/**
+ * Whether the root test finished without any test, because there are none or because there are no files.
+ *
+ * @param {NodeTest} root
+ */
+function hasNoTests (root) {
+  return root.subtests?.length === 0 && !root.harness?.watching
 }
 
 /**
@@ -583,10 +643,14 @@ module.exports = {
   getTestError,
   getTestName,
   getTestStatus,
+  hasFailedRootSetup,
+  hasNoTests,
   hasOnlyRunHooks,
   hasOverlappingNamesake,
   hasOwnFailure,
+  hasProtectedFailure,
   hasUsedSnapshots,
+  holdCompletion,
   holdReporterEnd,
   holdSubtestReports,
   isFileTest,

@@ -25,6 +25,7 @@ describe('node:test runner', () => {
       prepare: sinon.stub(),
       getSuite: sinon.stub().returns(suite),
       onDeclaration: sinon.stub(),
+      onTeardown: sinon.stub(),
       runFileTest: sinon.stub().callsFake((test, run) => run()),
       finishRoot: sinon.stub().callsFake((root, postRun) => postRun()),
     }

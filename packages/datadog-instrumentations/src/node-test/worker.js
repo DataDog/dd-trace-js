@@ -114,6 +114,9 @@ class Worker {
 
   onDeclaration () {}
 
+  // The coordinator knows when the process finishes.
+  onTeardown () {}
+
   /**
    * @param {import('./internals').NodeTest} suite
    */

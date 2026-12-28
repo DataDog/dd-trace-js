@@ -401,6 +401,28 @@ describe(`node:test ${process.version}`, function () {
       assertEmpty(sessions, modules)
     })
 
+    it('reports a session without files as empty', async () => {
+      const { exitCode, suites, modules, sessions } = await run([fixture('programmatic-no-files.js')])
+
+      assert.equal(exitCode, 0)
+      assert.equal(suites.length, 0)
+      assertEmpty(sessions, modules)
+    })
+
+    for (const file of ['slow-suite-teardown.js', 'slow-root-teardown.js']) {
+      it(`counts the hooks towards the duration of a suite like ${file}`, async () => {
+        const { exitCode, suites, tests } = await run([fixture(file)])
+
+        assert.equal(exitCode, 0)
+        assert.equal(suites.length, 1)
+        assert.equal(tests.length, 1)
+        const [suiteEnd, testEnd] = [suites[0], tests[0]].map(({ start, duration }) => {
+          return (Number(start) + Number(duration)) / 1e6
+        })
+        assert.ok(suiteEnd - testEnd > 250, `The suite only finished ${suiteEnd - testEnd} ms after its test`)
+      })
+    }
+
     it('does not report a session as empty when any file has tests', async () => {
       const { sessions, suites } = await runFiles(['no-tests.js', 'passing.js'])
 
@@ -595,6 +617,61 @@ describe(`node:test ${process.version}`, function () {
         assert.deepEqual(tagValues(named('parent of a suite'), 'test.status'), ['fail', 'pass'])
         assert.deepEqual(tagValues(suites, 'test.status'), ['pass'])
         assert.deepEqual(tagValues(sessions, 'test.status'), ['pass'])
+      })
+    }
+
+    it('only reports the last outcome of a skipped subtest as final', async () => {
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { exitCode, named } = await runFiles(['retried-skip.js'])
+
+      assert.equal(exitCode, 0)
+      const skippedOnce = named('parent is skipped once')
+      assert.deepEqual(tagValues(skippedOnce, 'test.status'), ['skip', 'pass'])
+      assert.deepEqual(tagValues(skippedOnce, 'test.skip_reason'), ['not ready', undefined])
+      assert.deepEqual(tagValues(skippedOnce, 'test.final_status'), [undefined, 'pass'])
+      const alwaysSkipped = named('parent is always skipped')
+      assert.deepEqual(tagValues(alwaysSkipped, 'test.status'), ['skip', 'skip'])
+      assert.deepEqual(tagValues(alwaysSkipped, 'test.final_status'), [undefined, 'skip'])
+      assert.deepEqual(tagValues(alwaysSkipped, 'test.is_retry'), [undefined, 'true'])
+      assert.deepEqual(tagValues(alwaysSkipped, 'test.retry_reason'), [undefined, 'auto_test_retry'])
+    })
+
+    it('reports the crash of a file whose failed tests recovered', async () => {
+      receiver.setSettings({ flaky_test_retries_enabled: true, flaky_test_retries_count: 5 })
+      const { exitCode, named, suites } = await runFiles(['crashes-after-retry.js'])
+
+      assert.equal(exitCode, 1)
+      assert.deepEqual(tagValues(named('recovers'), 'test.status'), ['fail', 'pass'])
+      assert.deepEqual(tagValues(suites, 'test.status'), ['fail'])
+      assert.deepEqual(tagValues(suites, 'error.message'), ['crashed outside of any test'])
+    })
+
+    for (const isolation of ['process', 'none']) {
+      // Node.js 18 does not have `test:complete`, and only newer versions can run files without isolation.
+      const isSupported = NODE_MAJOR >= (isolation === 'none' ? 24 : 20)
+      const completionIt = isSupported ? it : it.skip
+
+      completionIt(`only tells reporters what completes in the last attempt with isolation ${isolation}`, async () => {
+        receiver.setSettings({
+          flaky_test_retries_enabled: true,
+          flaky_test_retries_count: 5,
+          test_management: { enabled: true },
+        })
+        manageTests('completions.js', { 'quarantined parent': { quarantined: true } })
+        const { output } = await run([fixture('programmatic-completions.js'), isolation])
+
+        const completed = output.split('\n').filter(line => line.startsWith('completed '))
+        assert.deepEqual(completed.filter(line => !line.includes('completions.js')), [
+          'completed grandchild: pass',
+          'completed flaky child: pass',
+          'completed in a suite: pass',
+          'completed nested suite: pass',
+          'completed flaky parent: pass',
+          'completed quarantined child: todo',
+          'completed quarantined parent: todo',
+          'completed stable child: pass',
+          'completed stable parent: pass',
+        ])
       })
     }
 
@@ -983,7 +1060,23 @@ describe(`node:test ${process.version}`, function () {
       assert.equal(exitCode, 1)
       assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
       assert.deepEqual(tagValues(named('quarantined parent must fail'), 'test.final_status'), ['fail'])
+      assert.deepEqual(tagValues(named('quarantined parent'), 'test.final_status'), ['fail'])
+      assert.deepEqual(tagValues(named('quarantined parent'), 'test.failure_suppression_reason'), [undefined])
     })
+
+    for (const [name, flags] of Object.entries({ 'with --test': ['--test'], 'without --test': [] })) {
+      it(`fails the run when the setup of a file with quarantined tests fails ${name}`, async () => {
+        receiver.setSettings({ test_management: { enabled: true } })
+        manageTests('quarantined-setup.js', { quarantined: { quarantined: true } })
+        const { exitCode, sessions, named } = await run([...flags, fixture('quarantined-setup.js')])
+
+        assert.equal(exitCode, 1)
+        assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
+        assert.deepEqual(tagValues(named('quarantined'), 'test.final_status'), ['fail'])
+        assert.deepEqual(tagValues(named('quarantined'), 'error.message'), ['setup failed'])
+        assert.deepEqual(tagValues(named('quarantined'), 'test.failure_suppression_reason'), [undefined])
+      })
+    }
 
     it('fails the run when a subtest of a quarantined test is not fixed', async () => {
       receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 3 } })

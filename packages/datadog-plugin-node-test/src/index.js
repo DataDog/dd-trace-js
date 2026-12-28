@@ -244,6 +244,10 @@ class NodeTestPlugin extends CiPlugin {
     if (assignedProperties?.quarantined) tags[TEST_MANAGEMENT_IS_QUARANTINED] = 'true'
     if (testInfo.annotations.mustFail) tags[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION] = 'true'
     if (testInfo.annotations.noAutoRetry) tags[TEST_MANAGEMENT_NO_AUTO_RETRY] = 'true'
+    if (testInfo.isRetry) {
+      tags[TEST_IS_RETRY] = 'true'
+      tags[TEST_RETRY_REASON] = TEST_RETRY_REASON_TYPES[testInfo.retryReason]
+    }
     return { testSuite, tags }
   }
 
@@ -252,11 +256,6 @@ class NodeTestPlugin extends CiPlugin {
    */
   #startTest (ctx) {
     const { testSuite, tags } = this.#getTestTags(ctx)
-    if (ctx.isRetry) {
-      tags[TEST_IS_RETRY] = 'true'
-      tags[TEST_RETRY_REASON] = TEST_RETRY_REASON_TYPES[ctx.retryReason]
-    }
-
     const store = storage('legacy').getStore()
     const span = this.startTestSpan(ctx.testName, testSuite, ctx.suiteStore?.testSuiteSpan, tags)
     ctx.parentStore = store
@@ -362,7 +361,7 @@ class NodeTestPlugin extends CiPlugin {
   #skipTest (testInfo) {
     const { testSuite, tags } = this.#getTestTags(testInfo)
     tags[TEST_STATUS] = 'skip'
-    tags[TEST_FINAL_STATUS] = 'skip'
+    if (testInfo.finalStatus) tags[TEST_FINAL_STATUS] = testInfo.finalStatus
     if (testInfo.skipReason) tags[TEST_SKIP_REASON] = testInfo.skipReason
     const span = this.startTestSpan(testInfo.testName, testSuite, testInfo.suiteStore?.testSuiteSpan, tags)
     this.telemetry.ciVisEvent(TELEMETRY_EVENT_FINISHED, 'test', this.getTestTelemetryTags(span))

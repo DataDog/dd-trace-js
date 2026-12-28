@@ -14,9 +14,12 @@ const {
   getTestError,
   getTestName,
   getTestStatus,
+  hasFailedRootSetup,
   hasOverlappingNamesake,
   hasOwnFailure,
+  hasProtectedFailure,
   hasUsedSnapshots,
+  holdCompletion,
   holdSubtestReports,
   isFileTest,
   isFilteredTest,
@@ -65,6 +68,7 @@ const DISABLED_MESSAGE = 'Flaky test is disabled by Datadog'
  * @property {(root: NodeTest, postRun: () => void) => void} finishRoot
  * @property {(test: NodeTest) => void} onDeclaration Receives the tests of the root as soon as they are declared.
  * @property {(suite: NodeTest) => void} reportSuiteFailure Receives the suites that fail on their own.
+ * @property {(test: NodeTest) => void} onTeardown Receives the suites, and the root, once their hooks have run.
  *
  * @typedef {'atf'|'efd'|'atr'} RetryKind
  */
@@ -98,6 +102,23 @@ function getAncestorExecution (test) {
 function mustFailRun (test) {
   const execution = executions.get(test)
   return Boolean(execution?.mustFail || execution?.isAttemptToFix)
+}
+
+/**
+ * Finishes a test. If it is inside one that might run again, the reporters only learn about it later.
+ *
+ * @param {NodeTest} test
+ * @param {Function} postRun
+ * @param {unknown[]} args
+ */
+function settleTest (test, postRun, args) {
+  settledTests.add(test)
+  const holder = getAncestorExecution(test)?.completionHolder
+  if (holder) {
+    holder.holdCompletion(holdCompletion(test, () => postRun.apply(test, args)))
+  } else {
+    postRun.apply(test, args)
+  }
 }
 
 /**
@@ -156,6 +177,8 @@ class TestExecution {
   #startTime
   /** @type {Array<(isLastAncestorAttempt: boolean) => void>} */
   #heldReports = []
+  /** @type {Array<() => void>} What the reporters do not know yet about the subtests of the current attempt. */
+  #heldCompletions = []
   /**
    * The outcomes that each subtest had in the attempts of the tests that contain it. Only the outermost test uses it,
    * because the others start from scratch in every attempt.
@@ -246,7 +269,7 @@ class TestExecution {
       // Node.js waits for the test to finish, so an error here would hang the process of the user.
       log.error('Could not manage the node:test test "%s"', this.testName, error)
       this.#isDone = true
-      if (Object.hasOwn(this.#test, 'isClearToSend')) releaseSubtestReports(this.#test)
+      this.#releaseSubtests()
       this.#settle([])
     }
   }
@@ -289,13 +312,14 @@ class TestExecution {
       if (this.#isDone) return
       if (!willRetry) break
 
+      this.#heldCompletions = []
       resetTest(test, initialSnapshot)
       // `run` counts the test again.
       test.parent.activeSubtests--
     }
 
     this.#applyOutcome()
-    releaseSubtestReports(test)
+    this.#releaseSubtests()
     this.#settle([])
   }
 
@@ -340,7 +364,7 @@ class TestExecution {
     // Node.js writes the snapshots before the wait for the next attempt ends.
     this.#undoRestoreSnapshots()
     if (this.#isFailureSuppressed) suppressFailure(test, mustFailRun)
-    if (Object.hasOwn(test, 'isClearToSend')) releaseSubtestReports(test)
+    this.#releaseSubtests()
     this.#settle(args)
     if (!isReported) this.#finish({ status: 'fail', isLastAttempt: true })
   }
@@ -358,8 +382,38 @@ class TestExecution {
    */
   #settle (args) {
     if (settledTests.has(this.#test)) return
-    settledTests.add(this.#test)
-    this.#originals.postRun.apply(this.#test, args)
+    settleTest(this.#test, this.#originals.postRun, args)
+  }
+
+  /**
+   * The closest test, starting from this one, that keeps what happens inside it from the reporters.
+   *
+   * @returns {TestExecution|undefined}
+   */
+  get completionHolder () {
+    return Object.hasOwn(this.#test, 'isClearToSend') ? this : this.#ancestor?.completionHolder
+  }
+
+  /**
+   * @param {() => void} complete
+   */
+  holdCompletion (complete) {
+    this.#heldCompletions.push(complete)
+  }
+
+  #releaseSubtests () {
+    if (!Object.hasOwn(this.#test, 'isClearToSend')) return
+    releaseSubtestReports(this.#test)
+    const heldCompletions = this.#heldCompletions
+    this.#heldCompletions = []
+    const holder = this.#ancestor?.completionHolder
+    for (const complete of heldCompletions) {
+      if (holder) {
+        holder.holdCompletion(complete)
+      } else {
+        complete()
+      }
+    }
   }
 
   #replaceTestFunction () {
@@ -419,8 +473,31 @@ class TestExecution {
   }
 
   #reportSkip () {
-    testSkipCh.publish({ ...this.#getTestInfo(), skipReason: getSkipReason(this.#test) })
-    this.#recordExecution('skip', 'skip')
+    const { retryReason } = this
+    const testInfo = {
+      ...this.#getTestInfo(),
+      skipReason: getSkipReason(this.#test),
+      isRetry: retryReason !== undefined,
+      retryReason,
+    }
+    this.#statuses.push('skip')
+    this.#recordOutcome()
+    this.#reportToAncestor(isFinal => {
+      const finalStatus = isFinal ? 'skip' : undefined
+      testSkipCh.publish({ ...testInfo, finalStatus })
+      this.#recordExecution('skip', finalStatus)
+    })
+  }
+
+  /**
+   * @param {(isLastAncestorAttempt: boolean) => void} report
+   */
+  #reportToAncestor (report) {
+    if (this.#ancestor) {
+      this.#ancestor.reportInside(report)
+    } else {
+      report(true)
+    }
   }
 
   /**
@@ -514,6 +591,8 @@ class TestExecution {
     const error = status === 'fail' ? getTestError(this.#test) : undefined
     const duration = this.#getDuration()
     const skipReason = getSkipReason(this.#test)
+    const isProtected = status === 'fail' && hasProtectedFailure(this.#test, mustFailRun)
+    const isQuarantineEffective = status === 'fail' && this.#isFailureSuppressed && !isProtected
     const outcomes = isLastAttempt ? this.#recordOutcome() : []
     const heldReports = this.#heldReports
     this.#heldReports = []
@@ -523,7 +602,7 @@ class TestExecution {
       const isFinal = isLastAttempt && isLastAncestorAttempt
       for (const heldReport of heldReports) heldReport(isFinal)
 
-      const finalStatus = isFinal ? this.#getFinalStatus(status, outcomes) : undefined
+      const finalStatus = isFinal ? this.#getFinalStatus(status, outcomes, isProtected) : undefined
       const hasFailed = statuses.includes('fail')
       const isAttemptToFixResult = this.isAttemptToFix && isLastAttempt && status !== 'skip'
       const isAttemptToFixIncomplete = isAttemptToFixResult && !hasFailed && this.#isRetryPrevented
@@ -534,7 +613,7 @@ class TestExecution {
         error,
         duration,
         skipReason,
-        failureSuppressionReason: status === 'fail' && this.#isFailureSuppressed ? 'quarantine' : undefined,
+        failureSuppressionReason: isQuarantineEffective ? 'quarantine' : undefined,
         finalStatus,
         hasFailedAllRetries: isLastAttempt && this.#retryKind !== undefined && statuses.length > 1 &&
           statuses.every(status => status === 'fail'),
@@ -549,11 +628,7 @@ class TestExecution {
       this.#recordExecution(status, finalStatus, isAttemptToFixIncomplete)
     }
 
-    if (this.#ancestor) {
-      this.#ancestor.reportInside(report)
-    } else {
-      report(true)
-    }
+    this.#reportToAncestor(report)
     return promises
   }
 
@@ -628,20 +703,23 @@ class TestExecution {
   /**
    * @param {'pass'|'fail'|'skip'} status
    * @param {Array<'pass'|'fail'|'skip'>} outcomes
+   * @param {boolean} isProtected Whether it failed because of something that can not be suppressed.
    * @returns {'pass'|'fail'|'skip'}
    */
-  #getFinalStatus (status, outcomes) {
+  #getFinalStatus (status, outcomes, isProtected) {
     if (status === 'skip') return 'skip'
     const hasPassed = this.#hasToPassAlways ? !outcomes.includes('fail') : outcomes.includes('pass')
     if (hasPassed && !this.#hasUnfixedSubtest) return 'pass'
-    if (!this.isAttemptToFix && (this.isQuarantined || this.isDisabled)) return 'skip'
-    if (this.#hasUnfixedSubtest) return 'fail'
-    return !this.isAttemptToFix && this.suppressesFailures ? 'skip' : 'fail'
+    if (this.isAttemptToFix || this.#hasUnfixedSubtest || isProtected) return 'fail'
+    return this.isDisabled || this.suppressesFailures ? 'skip' : 'fail'
   }
 
-  /** Attempt to fix takes precedence, because what matters is whether the test still fails. */
+  /**
+   * Attempt to fix takes precedence, because what matters is whether the test still fails. The hooks of the file are
+   * not part of the test, and they also fail the run when they belong to a suite.
+   */
   get #isFailureSuppressed () {
-    return this.isQuarantined && !this.isAttemptToFix
+    return this.isQuarantined && !this.isAttemptToFix && !hasFailedRootSetup(this.#test)
   }
 
   /** Whether the failures of the test, and of the subtests in it, do not fail the run. */
@@ -780,6 +858,28 @@ function patchTestPrototype (prototype, host) {
   }
 
   /**
+   * @param {NodeTest} test
+   */
+  function onTeardown (test) {
+    try {
+      host.onTeardown(test)
+    } catch (error) {
+      log.error('Could not finish the hooks of the node:test test "%s"', test.name, error)
+    }
+  }
+
+  /**
+   * Node.js only runs the root test to run the hooks that are outside of any suite.
+   *
+   * @param {NodeTest} root
+   * @param {() => Promise<void>} run
+   */
+  async function runRoot (root, run) {
+    await run()
+    onTeardown(root)
+  }
+
+  /**
    * Runs a test once the host is ready. Node.js counts the tests that are running as soon as they start, so nothing can
    * be asynchronous in between. Otherwise the parent would start more tests than its concurrency allows.
    *
@@ -839,7 +939,8 @@ function patchTestPrototype (prototype, host) {
    */
   prototype.run = function (...args) {
     if (!canManage(this)) return run.apply(this, args)
-    if (this.parent !== null && isFileTest(this)) {
+    if (this.parent === null) return runRoot(this, () => run.apply(this, args))
+    if (isFileTest(this)) {
       return runFileTest(this, () => run.apply(this, args))
     }
     if (!isReportableTest(this) || isFilteredTest(this)) return run.apply(this, args)
@@ -865,9 +966,11 @@ function patchTestPrototype (prototype, host) {
     // An ancestor calls this again for every test that is not printed yet, even if it had finished.
     if (args.length > 0 && settledTests.has(this)) return
 
-    settledTests.add(this)
-    if (isSuite(this) && hasOwnFailure(this)) reportSuiteFailure(this)
-    postRun.apply(this, args)
+    if (isSuite(this)) {
+      if (hasOwnFailure(this)) reportSuiteFailure(this)
+      onTeardown(this)
+    }
+    settleTest(this, postRun, args)
 
     if (args.length > 0 && isReportableTest(this) && !this.filtered && !isFilteredTest(this)) {
       createExecution(this)?.reportCancelled()
