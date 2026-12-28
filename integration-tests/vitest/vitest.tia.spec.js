@@ -1018,6 +1018,13 @@ versions.forEach((version) => {
         assert.strictEqual(childProcess.exitCode, 0, testOutput)
       })
 
+      // Whoever owns the V8 counters resets them between suites, so every owner needs the same coverage.
+      const v8CoverageOwners = [
+        ['dd-trace', () => ({ env: { NODE_V8_COVERAGE: '' } })],
+        ['Node.js', () => ({ env: { NODE_V8_COVERAGE: fs.mkdtempSync(path.join(cwd, 'node-v8-coverage-')) } })],
+        ['Vitest', () => ({ env: { NODE_V8_COVERAGE: '' }, coverageProvider: 'v8' })],
+      ]
+
       for (const [nodePool, vmPool] of [['forks', 'vmForks'], ['threads', 'vmThreads']]) {
         vmPoolIt(`reports covered files per test suite and advertises TIA in ${vmPool}`, async () => {
           await runTiaTests((payloads) => {
@@ -1192,85 +1199,100 @@ versions.forEach((version) => {
           })
         }
 
+        // Vitest kills forks with SIGTERM, so Node.js never writes their coverage.
         if (vmPool === 'vmThreads') {
-          vmPoolIt(`preserves NODE_V8_COVERAGE when collecting coverage in ${vmPool}`, async () => {
-            const coverageDir = fs.mkdtempSync(path.join(cwd, 'node-v8-coverage-'))
+          vmPoolIt(`preserves the NODE_V8_COVERAGE report when suites reuse one ${vmPool} worker`, async () => {
+            const coverageDirectory = fs.mkdtempSync(path.join(cwd, 'node-v8-coverage-'))
+            const suitePrefix = 'ci-visibility/vitest-tests/tia-shared-'
+            const expectedFiles = [`${suitePrefix}first.mjs`, `${suitePrefix}second.mjs`]
 
-            try {
-              await runTiaTests((payloads) => {
-                const { coverageBySuite } = getTiaPayloads(payloads)
+            await runTiaTests((payloads) => {
+              assert.strictEqual(getTiaPayloads(payloads).coverages.length, 2, testOutput)
+            }, {
+              command: './node_modules/.bin/vitest run --maxWorkers=1 --no-file-parallelism',
+              env: {
+                NODE_V8_COVERAGE: coverageDirectory,
+                POOL_CONFIG: vmPool,
+                TEST_DIR: `${suitePrefix}{first,second}.mjs`,
+              },
+            })
 
-                assert.deepStrictEqual(
-                  coverageBySuite.get(firstSuite),
-                  [firstSuite, 'ci-visibility/vitest-tests/sum.mjs'].sort(),
-                  testOutput
-                )
-              }, {
-                env: { NODE_V8_COVERAGE: coverageDir, POOL_CONFIG: vmPool, TEST_DIR: firstSuite },
-              })
+            assert.strictEqual(childProcess.exitCode, 0, testOutput)
 
-              assert.strictEqual(childProcess.exitCode, 0, testOutput)
-
-              const coverageFiles = fs.readdirSync(coverageDir).filter(file => file.endsWith('.json'))
-              assert.ok(coverageFiles.length > 0, `Expected NODE_V8_COVERAGE files in ${coverageDir}`)
-
-              const hasSumCoverage = coverageFiles.some((file) => {
-                const report = JSON.parse(fs.readFileSync(path.join(coverageDir, file), 'utf8'))
-                return report.result?.some(entry =>
-                  entry.url?.endsWith('/ci-visibility/vitest-tests/sum.mjs') &&
-                  entry.functions?.some(fn => fn.ranges?.some(range => range.count > 0))
-                )
-              })
-              assert.strictEqual(hasSumCoverage, true, 'Expected NODE_V8_COVERAGE to preserve sum.mjs coverage')
-            } finally {
-              fs.rmSync(coverageDir, { force: true, recursive: true })
+            const executedUrls = fs.readdirSync(coverageDirectory)
+              .flatMap(file => JSON.parse(fs.readFileSync(path.join(coverageDirectory, file), 'utf8')).result)
+              .filter(({ functions }) => functions.some(({ ranges }) => ranges[0].count > 0))
+              .map(({ url }) => url)
+            for (const file of expectedFiles) {
+              assert.ok(executedUrls.some(url => url.endsWith(file)), `${file} is missing from the Node.js report`)
             }
           })
         }
 
-        vmPoolIt(`does not skip suites with a custom VM environment in ${vmPool}`, async () => {
-          const customEnvSuite = 'ci-visibility/vitest-tests/tia-custom-vm-env.test.mjs'
-          receiver.setSuitesToSkip([{
-            type: 'suite',
-            attributes: { suite: customEnvSuite },
-          }])
+        for (const source of ['config', 'pragma']) {
+          vmPoolIt(`does not skip suites with a custom environment set by ${source} in ${vmPool}`, async () => {
+            const suiteName = `ci-visibility/vitest-tests/tia-custom-environment-${source}.mjs`
+            const environmentFile = 'ci-visibility/vitest-custom-vm-environment.mjs'
+            const env = { POOL_CONFIG: vmPool, TEST_DIR: suiteName }
+            const environmentPackage = path.join(cwd, 'node_modules/vitest-environment-tia-custom')
+            receiver.setSuitesToSkip([{ type: 'suite', attributes: { suite: suiteName } }])
 
-          await runTiaTests((payloads) => {
-            const { events, testSuiteEvents } = getTiaPayloads(payloads)
-            const suite = testSuiteEvents.find(({ content }) => content.meta[TEST_SUITE] === customEnvSuite).content
-            const testSession = events.find(event => event.type === 'test_session_end').content
+            if (source === 'config') {
+              env.VITEST_ENVIRONMENT = `./${environmentFile}`
+            } else {
+              // The comment only accepts package names.
+              fs.mkdirSync(environmentPackage, { recursive: true })
+              fs.writeFileSync(path.join(environmentPackage, 'package.json'), '{"type":"module","main":"index.js"}')
+              fs.writeFileSync(
+                path.join(environmentPackage, 'index.js'),
+                `export { default } from '../../${environmentFile}'\n`
+              )
+            }
 
-            assert.strictEqual(suite.meta[TEST_STATUS], 'pass', testOutput)
-            assert.strictEqual(suite.meta[TEST_SKIPPED_BY_ITR], undefined)
-            assert.strictEqual(testSession.metrics[TEST_ITR_SKIPPING_COUNT], 0)
-          }, {
-            env: { POOL_CONFIG: vmPool, TEST_DIR: customEnvSuite },
+            try {
+              await runTiaTests((payloads) => {
+                const { events, testSuiteEvents, coverageBySuite } = getTiaPayloads(payloads)
+                const testSession = events.find(event => event.type === 'test_session_end').content
+
+                assert.strictEqual(testSuiteEvents.length, 1, testOutput)
+                assert.strictEqual(testSuiteEvents[0].content.meta[TEST_STATUS], 'pass', testOutput)
+                assert.strictEqual(testSession.metrics[TEST_ITR_SKIPPING_COUNT], 0)
+                assert.strictEqual(coverageBySuite.has(suiteName), false)
+              }, { env })
+            } finally {
+              fs.rmSync(environmentPackage, { force: true, recursive: true })
+            }
+
+            assert.strictEqual(childProcess.exitCode, 0, testOutput)
           })
+        }
 
-          assert.strictEqual(childProcess.exitCode, 0, testOutput)
-        })
+        for (const [owner, getOwnerOptions] of v8CoverageOwners) {
+          const title = `does not report files of a suite that fails to load in the next suite in ${vmPool}`
+          vmPoolIt(`${title} when ${owner} owns V8 coverage`, async () => {
+            const ownerOptions = getOwnerOptions()
+            const suitePrefix = 'ci-visibility/vitest-tests/tia-collection-failure-'
 
-        vmPoolIt(`does not report files of a suite that fails to load in the next suite in ${vmPool}`, async () => {
-          const suitePrefix = 'ci-visibility/vitest-tests/tia-collection-failure-'
+            await runTiaTests((payloads) => {
+              const { testSuiteEvents, coverageBySuite } = getTiaPayloads(payloads)
+              const statuses = new Map(testSuiteEvents.map(({ content }) => [
+                content.meta[TEST_SUITE],
+                content.meta[TEST_STATUS],
+              ]))
 
-          await runTiaTests((payloads) => {
-            const { testSuiteEvents, coverageBySuite } = getTiaPayloads(payloads)
-            const statuses = new Map(testSuiteEvents.map(({ content }) => [
-              content.meta[TEST_SUITE],
-              content.meta[TEST_STATUS],
-            ]))
+              assert.strictEqual(statuses.get(`${suitePrefix}first.mjs`), 'fail', testOutput)
+              assert.strictEqual(statuses.get(`${suitePrefix}second.mjs`), 'pass', testOutput)
+              assert.strictEqual(coverageBySuite.has(`${suitePrefix}first.mjs`), false)
+              assert.deepStrictEqual(coverageBySuite.get(`${suitePrefix}second.mjs`), [`${suitePrefix}second.mjs`])
+            }, {
+              command: './node_modules/.bin/vitest run --maxWorkers=1 --no-file-parallelism',
+              ...ownerOptions,
+              env: { ...ownerOptions.env, POOL_CONFIG: vmPool, TEST_DIR: `${suitePrefix}*.mjs` },
+            })
 
-            assert.strictEqual(statuses.get(`${suitePrefix}first.mjs`), 'fail', testOutput)
-            assert.strictEqual(statuses.get(`${suitePrefix}second.mjs`), 'pass', testOutput)
-            assert.strictEqual(coverageBySuite.has(`${suitePrefix}first.mjs`), false)
-            assert.deepStrictEqual(coverageBySuite.get(`${suitePrefix}second.mjs`), [`${suitePrefix}second.mjs`])
-          }, {
-            command: './node_modules/.bin/vitest run --maxWorkers=1 --no-file-parallelism',
-            env: { POOL_CONFIG: vmPool, TEST_DIR: `${suitePrefix}*.mjs` },
+            assert.strictEqual(childProcess.exitCode, 1, testOutput)
           })
-
-          assert.strictEqual(childProcess.exitCode, 1, testOutput)
-        })
+        }
 
         vmPoolIt(`reports covered files in ${vmPool} when the repository path has a closing script tag`, async () => {
           const parentDirectory = path.join(cwd, '<')
@@ -1303,27 +1325,33 @@ versions.forEach((version) => {
           assert.strictEqual(childProcess.exitCode, 0, testOutput)
         })
 
-        vmPoolIt(`reports each suite's own coverage when suites reuse one ${vmPool} worker`, async () => {
-          const sharedFirstSuite = 'ci-visibility/vitest-tests/tia-shared-first.mjs'
-          const sharedSecondSuite = 'ci-visibility/vitest-tests/tia-shared-second.mjs'
-          const sharedSource = 'ci-visibility/vitest-tests/sum.mjs'
+        for (const [owner, getOwnerOptions] of v8CoverageOwners) {
+          const title = `reports each suite's own coverage when suites reuse one ${vmPool} worker`
+          vmPoolIt(`${title} when ${owner} owns V8 coverage`, async () => {
+            const ownerOptions = getOwnerOptions()
+            const sharedFirstSuite = 'ci-visibility/vitest-tests/tia-shared-first.mjs'
+            const sharedSecondSuite = 'ci-visibility/vitest-tests/tia-shared-second.mjs'
+            const sharedSource = 'ci-visibility/vitest-tests/sum.mjs'
 
-          await runTiaTests((payloads) => {
-            const { coverageBySuite } = getTiaPayloads(payloads)
+            await runTiaTests((payloads) => {
+              const { coverageBySuite } = getTiaPayloads(payloads)
 
-            // Each VM context evaluates its modules again, so the shared source is covered by both suites.
-            assert.deepStrictEqual(coverageBySuite.get(sharedFirstSuite), [sharedFirstSuite, sharedSource].sort())
-            assert.deepStrictEqual(coverageBySuite.get(sharedSecondSuite), [sharedSecondSuite, sharedSource].sort())
-          }, {
-            command: './node_modules/.bin/vitest run --maxWorkers=1 --no-file-parallelism',
-            env: {
-              POOL_CONFIG: vmPool,
-              TEST_DIR: 'ci-visibility/vitest-tests/tia-shared-{first,second}.mjs',
-            },
+              // Each VM context evaluates its modules again, so the shared source is covered by both suites.
+              assert.deepStrictEqual(coverageBySuite.get(sharedFirstSuite), [sharedFirstSuite, sharedSource].sort())
+              assert.deepStrictEqual(coverageBySuite.get(sharedSecondSuite), [sharedSecondSuite, sharedSource].sort())
+            }, {
+              command: './node_modules/.bin/vitest run --maxWorkers=1 --no-file-parallelism',
+              ...ownerOptions,
+              env: {
+                ...ownerOptions.env,
+                POOL_CONFIG: vmPool,
+                TEST_DIR: 'ci-visibility/vitest-tests/tia-shared-{first,second}.mjs',
+              },
+            })
+
+            assert.strictEqual(childProcess.exitCode, 0, testOutput)
           })
-
-          assert.strictEqual(childProcess.exitCode, 0, testOutput)
-        })
+        }
 
         vmPoolIt(`reports coverage for ${nodePool} and ${vmPool} projects in the same run`, async () => {
           await runTiaTests((payloads) => {

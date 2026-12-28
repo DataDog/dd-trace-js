@@ -1535,17 +1535,16 @@ function isVmTestSpecification (testSpecification, defaultPool) {
 const BUILTIN_VITEST_ENVIRONMENTS = new Set(['node', 'jsdom', 'happy-dom', 'edge-runtime'])
 
 /**
- * Reads a per-file `@vitest-environment` override pragma from a test file, if present.
+ * Reads the environment a test file selects with a comment, using the same pattern as Vitest.
  *
  * @param {string|undefined} filePath
+ * @returns {string|undefined}
  */
 function getTestFileEnvironmentOverride (filePath) {
   if (typeof filePath !== 'string') return
 
   try {
-    const content = fs.readFileSync(filePath, 'utf8')
-    const match = content.match(/@vitest-environment\s+(\S+)/)
-    return match ? match[1] : undefined
+    return fs.readFileSync(filePath, 'utf8').match(/@(?:vitest|jest)-environment\s+([\w-]+)\b/)?.[1]
   } catch {}
 }
 

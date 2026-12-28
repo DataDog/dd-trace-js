@@ -113,6 +113,10 @@ if (process.env.VITEST_SETUP_FILES_SEQUENCE) {
   }
 }
 
+if (process.env.VITEST_ENVIRONMENT) {
+  config.test.environment = process.env.VITEST_ENVIRONMENT
+}
+
 if (process.env.VITEST_RUNNER) {
   config.test.runner = process.env.VITEST_RUNNER
 }

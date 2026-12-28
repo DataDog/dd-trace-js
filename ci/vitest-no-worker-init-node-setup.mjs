@@ -3,6 +3,7 @@ import inspector from 'node:inspector'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import v8 from 'node:v8'
 
 import { captureDeclarations } from './vitest-no-worker-init-annotations.mjs'
 
@@ -65,16 +66,16 @@ function collectVmCoverage (vitest, parseProvidedContextValue) {
   } catch {}
   // Setup files evaluated in parallel or custom VM environments can execute repository code before coverage starts,
   // and their dependencies would be missing. The main process does not skip these suites either.
-  const environmentName = worker.environment?.name || worker.config?.environment
+  // The environment object can declare any name, so use the one Vitest resolved it from.
+  const environmentName = worker.ctx?.environment?.name
   if (!isCodeCoverageEnabled || typeof repositoryRoot !== 'string' ||
     worker.config?.sequence?.setupFiles === 'parallel' ||
     (typeof environmentName === 'string' && !BUILTIN_VITEST_ENVIRONMENTS.has(environmentName))) return
 
-  // Node (NODE_V8_COVERAGE) and Vitest's V8 provider can already own precise coverage. Read it without resetting
-  // their counters.
+  // Node.js (NODE_V8_COVERAGE) and Vitest's V8 provider can already own precise coverage. Only read their counters.
   const coverageOptions = worker.config?.coverage
-  const usesExternalV8Coverage = Boolean(NODE_V8_COVERAGE) ||
-    (coverageOptions?.enabled === true && coverageOptions.provider === 'v8')
+  const usesVitestV8Coverage = coverageOptions?.enabled === true && coverageOptions.provider === 'v8'
+  const usesExternalV8Coverage = usesVitestV8Coverage || Boolean(NODE_V8_COVERAGE)
   // Starting precise coverage walks the whole heap, so every suite in the worker shares one session.
   let session = process[COVERAGE_SESSION]
   try {
@@ -90,6 +91,9 @@ function collectVmCoverage (vitest, parseProvidedContextValue) {
     } else if (!usesExternalV8Coverage) {
       // Reading resets the counters, which drops what ran since the previous suite, even if that one failed to load.
       session.post('Profiler.takePreciseCoverage')
+    } else if (!usesVitestV8Coverage) {
+      // Node.js writes its counters before resetting them, so its report stays complete. Vitest resets its own.
+      v8.takeCoverage()
     }
   } catch {
     disconnect(session)
