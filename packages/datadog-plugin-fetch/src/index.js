@@ -1,11 +1,30 @@
 'use strict'
 
 const HttpClientPlugin = require('../../datadog-plugin-http/src/client')
+const { storage } = require('../../datadog-core')
 const { dsmBase64Name, readDsmBase64 } = require('../../dd-trace/src/carrier')
+
+const legacyStorage = storage('legacy')
 
 class FetchPlugin extends HttpClientPlugin {
   static id = 'fetch'
   static prefix = 'tracing:apm:fetch:request'
+
+  #callsByStore
+  #callsByRequest
+
+  constructor (...args) {
+    super(...args)
+
+    // fetch() resolves when the response headers arrive, before the body has been read. Native undici
+    // diagnostics report when the underlying request finishes, so the span can cover the response body.
+    this.#callsByStore = new WeakMap()
+    this.#callsByRequest = new WeakMap()
+
+    this.addSub('undici:request:create', this.#onNativeRequestCreate.bind(this))
+    this.addSub('undici:request:trailers', this.#onNativeRequestTrailers.bind(this))
+    this.addSub('undici:request:error', this.#onNativeRequestError.bind(this))
+  }
 
   bindStart (ctx) {
     const req = ctx.req
@@ -20,6 +39,7 @@ class FetchPlugin extends HttpClientPlugin {
 
     // Native undici diagnostics also fire for requests already traced by this wrapper.
     store.skipUndici = true
+    this.#callsByStore.set(store, ctx)
 
     for (const name in options.headers) {
       if (!req.headers.has(name)) {
@@ -43,7 +63,67 @@ class FetchPlugin extends HttpClientPlugin {
 
   asyncEnd (ctx) {
     ctx.res = ctx.result
-    return this.finish(ctx)
+
+    // A rejected fetch ends here. A fulfilled one may still be receiving its response body.
+    if (ctx.error) return this.finish(ctx)
+
+    const call = ctx.nativeCall
+    // Some fetch implementations and older runtimes do not emit undici diagnostics. Keep ending at the headers there.
+    if (!call) return this.finish(ctx)
+
+    if (call.done) return this.#finishNativeCall(call)
+    ctx.waitingForCall = call
+  }
+
+  #onNativeRequestCreate ({ request }) {
+    if (!request) return
+
+    const store = legacyStorage.getStore()
+    const ctx = store && this.#callsByStore.get(store)
+    if (!ctx) return
+
+    // Redirects create several requests for one fetch call. The last one starts before fetch() resolves.
+    const call = { ctx, done: false, error: undefined, finished: false }
+    this.#callsByRequest.set(request, call)
+    ctx.nativeCall = call
+  }
+
+  #onNativeRequestTrailers ({ request }) {
+    this.#onNativeRequestFinished(request)
+  }
+
+  #onNativeRequestError ({ request, error }) {
+    this.#onNativeRequestFinished(request, error)
+  }
+
+  #onNativeRequestFinished (request, error) {
+    const call = this.#callsByRequest.get(request)
+    if (!call) return
+
+    this.#callsByRequest.delete(request)
+    call.done = true
+    call.error = error
+
+    if (call.ctx.waitingForCall === call) {
+      this.#finishNativeCall(call)
+    }
+  }
+
+  #finishNativeCall (call) {
+    if (call.finished) return
+    call.finished = true
+
+    const { ctx, error } = call
+    // Native diagnostics may run under another request's store. Finish with the fetch span active for hooks and
+    // processors.
+    legacyStorage.run(ctx.currentStore, () => {
+      // Cancelling a response body is user-initiated, like aborting fetch, so it is not recorded as an error.
+      if (error && error.name !== 'AbortError') {
+        ctx.span.setTag('error', error)
+      }
+
+      this.finish(ctx)
+    })
   }
 }
 
