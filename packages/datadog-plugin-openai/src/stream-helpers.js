@@ -103,6 +103,10 @@ function constructCompletionResponseFromStreamedChunks (chunks) {
  * @returns {StreamResponseBody}
  */
 function constructChatCompletionResponseFromStreamedChunks (chunks) {
+  // Tool calls of each choice by their index, so that merging stays linear in the number of fragments.
+  /** @type {Map<StreamChoice, Map<number, ToolCall>>} */
+  const toolCallsByChoice = new Map()
+
   return constructResponseFromStreamedChunks(chunks, copyChatChoice, (choice, oldChoice) => {
     const delta = choice.delta
     if (!delta) return
@@ -114,10 +118,18 @@ function constructChatCompletionResponseFromStreamedChunks (chunks) {
     if (!delta.tool_calls) return
 
     const toolCalls = oldChoice.delta.tool_calls ??= []
+    let toolCallsByIndex = toolCallsByChoice.get(oldChoice)
+    if (!toolCallsByIndex) {
+      toolCallsByIndex = new Map(toolCalls.map(tool => [tool.index, tool]))
+      toolCallsByChoice.set(oldChoice, toolCallsByIndex)
+    }
+
     for (const tool of delta.tool_calls) {
-      const oldTool = toolCalls.find(({ index }) => index === tool.index)
+      const oldTool = toolCallsByIndex.get(tool.index)
       if (!oldTool) {
-        toolCalls.push(copyToolCall(tool))
+        const copy = copyToolCall(tool)
+        toolCalls.push(copy)
+        toolCallsByIndex.set(tool.index, copy)
       } else if (tool.function?.arguments) {
         oldTool.function.arguments = (oldTool.function.arguments ?? '') + tool.function.arguments
       }
