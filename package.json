@@ -275,6 +275,9 @@
     "workerpool": "^10.0.3",
     "yaml": "^2.9.1"
   },
+  "overrides": {
+    "tar": "^8.2.1"
+  },
   "trustedDependencies": [
     "bun"
   ]
