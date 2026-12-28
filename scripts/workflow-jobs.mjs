@@ -153,6 +153,9 @@ export async function getFailedJobIds (api, run) {
   return ids
 }
 
+// Octokit retries HTTP errors but surfaces an empty or unreadable HTTP 200 body as `data: ''`; retry malformed pages.
+const MALFORMED_PAGE_RETRIES = 2
+
 /**
  * @param {Pick<import('octokit').Octokit, 'rest'>} api
  * @param {WorkflowRun} run
@@ -165,24 +168,38 @@ export async function getRestJobs (api, run) {
   let expectedTotal
 
   for (let page = 1; ; page++) {
-    // eslint-disable-next-line no-await-in-loop -- the response determines whether another page is needed
-    const response = await api.rest.actions.listJobsForWorkflowRunAttempt({
-      owner: 'DataDog',
-      repo: 'dd-trace-js',
-      run_id: run.id,
-      attempt_number: attempt,
-      per_page: perPage,
-      page,
-    })
+    let batch
+    let total
 
-    const batch = response?.data?.jobs
-    const total = response?.data?.total_count
-    if (!Array.isArray(batch) || !Number.isSafeInteger(total) || total < 0 ||
-        (expectedTotal !== undefined && total !== expectedTotal)) {
-      throw new TypeError(
-        `Unexpected jobs response for workflow run ${run.id}, attempt ${attempt}, ` +
-        `page ${page}, per_page ${perPage} (HTTP ${response?.status}).`
-      )
+    for (let retry = 1; ; retry++) {
+      // eslint-disable-next-line no-await-in-loop -- each page and retry depends on the preceding response
+      const response = await api.rest.actions.listJobsForWorkflowRunAttempt({
+        owner: 'DataDog',
+        repo: 'dd-trace-js',
+        run_id: run.id,
+        attempt_number: attempt,
+        per_page: perPage,
+        page,
+      })
+
+      batch = response?.data?.jobs
+      total = response?.data?.total_count
+      const malformed = !Array.isArray(batch) || !Number.isSafeInteger(total) || total < 0
+      if (!malformed && (expectedTotal === undefined || total === expectedTotal)) break
+
+      const request = `workflow run ${run.id}, attempt ${attempt}, page ${page}, per_page ${perPage} ` +
+        `(HTTP ${response?.status})`
+      if (!malformed || retry > MALFORMED_PAGE_RETRIES) {
+        throw new TypeError(`Unexpected jobs response for ${request}.`)
+      }
+
+      // Matches the octokit retry plugin's quadratic backoff for transient HTTP errors.
+      const delayMs = retry ** 2 * 1000
+      // eslint-disable-next-line no-console
+      console.warn(`Retrying unexpected jobs response for ${request} in ${delayMs} ms ` +
+        `(retry ${retry} of ${MALFORMED_PAGE_RETRIES}).`)
+      // eslint-disable-next-line no-await-in-loop -- retries are sequential
+      await new Promise(resolve => setTimeout(resolve, delayMs))
     }
     expectedTotal ??= total
 

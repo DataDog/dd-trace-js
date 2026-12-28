@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 
-import { describe, it } from 'mocha'
+import { afterEach, beforeEach, describe, it } from 'mocha'
 import sinon from 'sinon'
 
 import { getCheckRuns, getFailedJobIds, getRestJobs } from './workflow-jobs.mjs'
@@ -145,6 +145,39 @@ describe('workflow jobs', () => {
   })
 
   describe('REST jobs', () => {
+    let clock
+    let warn
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers()
+      warn = sinon.stub(console, 'warn')
+    })
+
+    afterEach(() => {
+      clock.restore()
+      warn.restore()
+    })
+
+    it('recovers from a transient malformed HTTP 200 page by repeating the same request', async () => {
+      const jobs = [{ name: 'system', steps: [{ name: 'Run TEST scenario' }] }]
+      const listJobsForWorkflowRunAttempt = sinon.stub()
+      listJobsForWorkflowRunAttempt.onFirstCall().resolves({ status: 200, data: '' })
+      listJobsForWorkflowRunAttempt.onSecondCall().resolves({ status: 200, data: { total_count: 1, jobs } })
+
+      const [actual] = await Promise.all([
+        getRestJobs({ rest: { actions: { listJobsForWorkflowRunAttempt } } }, run),
+        clock.runAllAsync(),
+      ])
+
+      assert.deepStrictEqual(actual, jobs)
+      assert.strictEqual(clock.now, 1000)
+      const { firstCall, secondCall, callCount } = listJobsForWorkflowRunAttempt
+      assert.strictEqual(callCount, 2)
+      assert.deepStrictEqual(secondCall.args, firstCall.args)
+      sinon.assert.calledOnceWithExactly(warn, 'Retrying unexpected jobs response for workflow run 42, attempt 1, ' +
+        'page 1, per_page 100 (HTTP 200) in 1000 ms (retry 1 of 2).')
+    })
+
     it('keeps steps and requests the exact workflow attempt', async () => {
       const jobs = [{ name: 'system', steps: [{ name: 'Run TEST scenario' }] }]
       const listJobsForWorkflowRunAttempt = sinon.stub().resolves({ data: { total_count: jobs.length, jobs } })
@@ -215,18 +248,61 @@ describe('workflow jobs', () => {
       assert.strictEqual(listJobsForWorkflowRunAttempt.callCount, 1)
     })
 
-    it('fails on an empty later response instead of returning partial jobs or restarting', async () => {
-      const listJobsForWorkflowRunAttempt = sinon.stub()
+    it('recovers a later page on the last allowed retry without repeating earlier pages', async () => {
+      const jobs = Array.from({ length: 101 }, (_, id) => ({ id }))
+      const listJobsForWorkflowRunAttempt = sinon.stub().resolves({ status: 200, data: '' })
+      listJobsForWorkflowRunAttempt.onCall(0).resolves({ data: { total_count: 101, jobs: jobs.slice(0, 100) } })
+      listJobsForWorkflowRunAttempt.onCall(3).resolves({ data: { total_count: 101, jobs: jobs.slice(100) } })
+
+      const [actual] = await Promise.all([
+        getRestJobs({ rest: { actions: { listJobsForWorkflowRunAttempt } } }, run),
+        clock.runAllAsync(),
+      ])
+
+      assert.deepStrictEqual(actual, jobs)
+      assert.strictEqual(clock.now, 5000)
+      const requests = listJobsForWorkflowRunAttempt.args.map(([options]) => [options.per_page, options.page])
+      assert.deepStrictEqual(requests, [[100, 1], [100, 2], [100, 2], [100, 2]])
+      assert.strictEqual(warn.callCount, 2)
+    })
+
+    it('fails on a later page still empty after two retries without partial jobs or restarting', async () => {
+      const listJobsForWorkflowRunAttempt = sinon.stub().resolves({ status: 200, data: '' })
       const jobs = Array.from({ length: 100 }, (_, id) => ({ id }))
       listJobsForWorkflowRunAttempt.onFirstCall().resolves({ data: { total_count: 101, jobs } })
-      listJobsForWorkflowRunAttempt.onSecondCall().resolves({ status: 200, data: '' })
 
-      await assert.rejects(getRestJobs({ rest: { actions: { listJobsForWorkflowRunAttempt } } }, run), {
-        name: 'TypeError',
-        message: 'Unexpected jobs response for workflow run 42, attempt 1, page 2, per_page 100 (HTTP 200).',
-      })
+      await Promise.all([
+        assert.rejects(getRestJobs({ rest: { actions: { listJobsForWorkflowRunAttempt } } }, run), {
+          name: 'TypeError',
+          message: 'Unexpected jobs response for workflow run 42, attempt 1, page 2, per_page 100 (HTTP 200).',
+        }),
+        clock.runAllAsync(),
+      ])
+      assert.strictEqual(clock.now, 5000)
       const requests = listJobsForWorkflowRunAttempt.args.map(([options]) => [options.per_page, options.page])
-      assert.deepStrictEqual(requests, [[100, 1], [100, 2]])
+      assert.deepStrictEqual(requests, [[100, 1], [100, 2], [100, 2], [100, 2]])
+      const request = 'workflow run 42, attempt 1, page 2, per_page 100 (HTTP 200)'
+      assert.deepStrictEqual(warn.args, [
+        [`Retrying unexpected jobs response for ${request} in 1000 ms (retry 1 of 2).`],
+        [`Retrying unexpected jobs response for ${request} in 4000 ms (retry 2 of 2).`],
+      ])
+    })
+
+    it('rejects a retried page whose total differs from earlier pages', async () => {
+      const jobs = Array.from({ length: 100 }, (_, id) => ({ id }))
+      const listJobsForWorkflowRunAttempt = sinon.stub()
+      listJobsForWorkflowRunAttempt.onFirstCall().resolves({ status: 200, data: { total_count: 101, jobs } })
+      listJobsForWorkflowRunAttempt.onSecondCall().resolves({ status: 200, data: '' })
+      listJobsForWorkflowRunAttempt.onThirdCall().resolves({ status: 200, data: { total_count: 102, jobs: [] } })
+
+      await Promise.all([
+        assert.rejects(getRestJobs({ rest: { actions: { listJobsForWorkflowRunAttempt } } }, run), {
+          name: 'TypeError',
+          message: 'Unexpected jobs response for workflow run 42, attempt 1, page 2, per_page 100 (HTTP 200).',
+        }),
+        clock.runAllAsync(),
+      ])
+      assert.strictEqual(listJobsForWorkflowRunAttempt.callCount, 3)
     })
 
     for (const status of [403, 502]) {
@@ -237,18 +313,23 @@ describe('workflow jobs', () => {
         await assert.rejects(getRestJobs({ rest: { actions: { listJobsForWorkflowRunAttempt } } }, run), error)
         assert.strictEqual(listJobsForWorkflowRunAttempt.callCount, 1)
         assert.strictEqual(listJobsForWorkflowRunAttempt.firstCall.args[0].per_page, 100)
+        sinon.assert.notCalled(warn)
       })
     }
 
     for (const data of ['', {}, { jobs: {}, total_count: 0 }, { jobs: [] }, { jobs: [], total_count: -1 }]) {
-      it(`rejects malformed responses: ${JSON.stringify(data)}`, async () => {
+      it(`rejects malformed responses after two retries: ${JSON.stringify(data)}`, async () => {
         const listJobsForWorkflowRunAttempt = sinon.stub().resolves({ status: 200, data })
 
-        await assert.rejects(getRestJobs({ rest: { actions: { listJobsForWorkflowRunAttempt } } }, run), {
-          name: 'TypeError',
-          message: 'Unexpected jobs response for workflow run 42, attempt 1, page 1, per_page 100 (HTTP 200).',
-        })
-        assert.strictEqual(listJobsForWorkflowRunAttempt.callCount, 1)
+        await Promise.all([
+          assert.rejects(getRestJobs({ rest: { actions: { listJobsForWorkflowRunAttempt } } }, run), {
+            name: 'TypeError',
+            message: 'Unexpected jobs response for workflow run 42, attempt 1, page 1, per_page 100 (HTTP 200).',
+          }),
+          clock.runAllAsync(),
+        ])
+        assert.strictEqual(listJobsForWorkflowRunAttempt.callCount, 3)
+        assert.strictEqual(warn.callCount, 2)
       })
     }
 
