@@ -759,12 +759,17 @@ declare namespace tracer {
 
     /**
      * Connection settings for the requests the tracer sends to the agent or intake, such as traces,
-     * telemetry and remote configuration. Test Optimization keeps its own request timeout and buffer limit.
+     * telemetry and remote configuration. Direct OTLP exports, profile uploads and direct agentless trace export
+     * use their own transports; through an HTTPS proxy, OTLP and agentless trace export use `connectTimeoutMs`.
+     * Test Optimization keeps its own request timeout, but `maxBufferBytes` applies to it.
      */
     exporter?: {
       /**
        * Milliseconds a socket may take to connect before it is destroyed and the request is retried.
        * Through an HTTPS proxy, this covers connecting to the proxy and opening the tunnel.
+       * It covers DNS resolution and every address tried, so for a hostname with several addresses allow more than
+       * `net.getDefaultAutoSelectFamilyAttemptTimeout()` per address. Most requests share one socket per origin and
+       * wait for their own connect attempt in turn, so keep this well below the flush interval.
        * `0` disables the timeout, leaving connects to the operating system's timeout.
        * @default 0
        * @env DD_TRACE_AGENT_CONNECT_TIMEOUT_MS
@@ -781,7 +786,8 @@ declare namespace tracer {
       timeoutMs?: number
 
       /**
-       * Maximum payload bytes of requests that are queued or in flight. Payloads beyond it are dropped.
+       * Maximum payload bytes of requests that are queued or in flight. Payloads beyond it are dropped, and so is
+       * any single payload larger than it. Payloads waiting to be retried are not counted.
        * @default 67108864
        * @env DD_TRACE_AGENT_MAX_BUFFER_BYTES
        * Programmatic configuration takes precedence over the environment variables listed above.
