@@ -1,6 +1,6 @@
 'use strict'
 
-const { addHook, channel, getHooks } = require('./helpers/instrument')
+const { addHook, getHooks } = require('./helpers/instrument')
 
 // Orchestrion rewriter handles wrapping of:
 // - graphql: execute, locatedError, parse, validate (CJS + ESM)
@@ -54,14 +54,16 @@ for (const extension of ['js', 'mjs']) {
   })
 }
 
-// GraphQL 17 traces itself through its `graphql:*` tracing channels, which the plugin subscribes to. A require() of
-// its ES module build shows module hooks only the entry, so this hook loads the plugin and hands it the entry, which
-// re-exports the printer, visitor and utilities functions the per-file hooks above capture otherwise.
-const entryLoadCh = channel('apm:graphql:entry:load')
-
-for (const file of ['index.js', 'index.mjs']) {
-  addHook({ name: 'graphql', file, versions: ['>=17'] }, graphql => {
-    entryLoadCh.publish({ graphql })
+// A require() of GraphQL 17's ES module build shows module hooks only the requested entry point, not the files above.
+// Hooking the entry points loads the plugin, and they re-export the functions captured above.
+for (const entry of ['index', 'graphql', 'execution/index', 'language/index', 'validation/index']) {
+  addHook({ name: 'graphql', file: `${entry}.mjs`, versions: ['>=17'] }, graphql => {
+    const ddGlobal = globalThis[Symbol.for('dd-trace')]
+    if (ddGlobal) {
+      if (graphql.print) ddGlobal.graphql_printer = graphql
+      if (graphql.visit) ddGlobal.graphql_visitor = graphql
+      if (graphql.getOperationAST) ddGlobal.graphql_utilities = graphql
+    }
     return graphql
   })
 }

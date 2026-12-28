@@ -72,10 +72,11 @@ function publishGraphqlExecutionContext (state, node, _parent, ancestry) {
  * @param {import('estree').Node} node
  */
 function usesGraphqlVariableContainer (node) {
-  // Executor v2 uses the v17 variable container with both GraphQL.js 16 and 17.
+  // Executor v2+ uses the v17 variable container with both GraphQL.js 16 and 17.
   return query(node,
     'Property[key.name="variableValues"] > ' +
-    'MemberExpression[object.name="coercedVariableValues"][property.name="variableValues"]'
+    'MemberExpression[object.name="coercedVariableValues"][property.name="variableValues"], ' +
+    'Property[key.name="resolveInfoVariableValues"]'
   ).length > 0
 }
 
@@ -148,6 +149,7 @@ function configureGraphqlRootExecution (_state, node, _parent, ancestry) {
     ({
       ddNativeArgs: this.validatedExecutionArgs,
       ddExecutionKey: this.getAbortSignal,
+      ddLegacyExecutionKey: this.validatedExecutionArgs.variableValues.coerced,
     })
   `).body
 

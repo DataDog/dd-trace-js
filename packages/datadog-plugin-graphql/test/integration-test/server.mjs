@@ -1,12 +1,12 @@
 import 'dd-trace/init.js'
-import { GraphQLSchema, GraphQLString, graphql, GraphQLObjectType } from 'graphql'
+import graphqlLib from 'graphql'
 
-const schema = new GraphQLSchema({
-  query: new GraphQLObjectType({
+const schema = new graphqlLib.GraphQLSchema({
+  query: new graphqlLib.GraphQLObjectType({
     name: 'test',
     fields: {
       hello: {
-        type: GraphQLString,
+        type: graphqlLib.GraphQLString,
         resolve (obj, args) {
           return args.name
         },
@@ -15,7 +15,7 @@ const schema = new GraphQLSchema({
   }),
 })
 
-await graphql({
+await graphqlLib.graphql({
   schema,
   source: 'query MyQuery { hello(name: "world") }',
   variableValues: { who: 'world' },

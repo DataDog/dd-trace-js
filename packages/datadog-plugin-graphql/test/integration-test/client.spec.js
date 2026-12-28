@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict')
 const { inspect } = require('node:util')
 
+const semver = require('semver')
+
 const {
   FakeAgent,
   sandboxCwd,
@@ -17,7 +19,7 @@ describe('esm', () => {
   let agent
   let proc
 
-  withVersions('graphql', 'graphql', version => {
+  withVersions('graphql', 'graphql', (version, moduleName, resolvedVersion) => {
     useSandbox([`'graphql@${version}'`], false, [
       './packages/datadog-plugin-graphql/test/integration-test/*'])
 
@@ -28,9 +30,9 @@ describe('esm', () => {
     const variants = varySandbox('server.mjs', {
       bindingName: 'graphqlLib',
       packageName: 'graphql',
-      defaultExport: false,
+      defaultExport: true,
       namedExports: ['GraphQLSchema', 'GraphQLString', 'graphql', 'GraphQLObjectType'],
-      namedExportBinding: 'destructure',
+      namedExportBinding: 'namespace',
     })
 
     afterEach(async () => {
@@ -39,6 +41,9 @@ describe('esm', () => {
     })
 
     for (const variant of Object.keys(variants)) {
+      // GraphQL 17 has no default export.
+      if (variant.startsWith('default') && semver.gte(resolvedVersion, '17.0.0')) continue
+
       it(`is instrumented ${variant}`, async () => {
         const res = agent.assertMessageReceived(({ headers, payload }) => {
           assert.strictEqual(headers.host, `127.0.0.1:${agent.port}`)

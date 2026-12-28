@@ -1,16 +1,10 @@
 'use strict'
 
-/* eslint n/no-unsupported-features/node-builtins: ['error', { ignores: ['process.getBuiltinModule'] }] */
-
-// GraphQL 17 publishes its own `graphql:*` tracing channels, which the plugin subscribes to. It skips them where
-// `process.getBuiltinModule` is missing (Node.js <20.16), so the rewriter keeps instrumenting it there.
-const versionRange = typeof process.getBuiltinModule === 'function' ? '>=0.10 <17' : '>=0.10'
-
 const instrumentations = [
   {
     module: {
       name: 'graphql',
-      versionRange,
+      versionRange: '>=0.10',
       filePath: 'execution/execute.js',
     },
     functionQuery: {
@@ -22,7 +16,7 @@ const instrumentations = [
   {
     module: {
       name: 'graphql',
-      versionRange,
+      versionRange: '>=0.10',
       filePath: 'execution/execute.mjs',
     },
     functionQuery: {
@@ -58,7 +52,7 @@ const instrumentations = [
   {
     module: {
       name: 'graphql',
-      versionRange,
+      versionRange: '>=0.10',
       filePath: 'error/locatedError.js',
     },
     functionQuery: {
@@ -70,7 +64,7 @@ const instrumentations = [
   {
     module: {
       name: 'graphql',
-      versionRange,
+      versionRange: '>=0.10',
       filePath: 'error/locatedError.mjs',
     },
     functionQuery: {
@@ -82,7 +76,7 @@ const instrumentations = [
   {
     module: {
       name: 'graphql',
-      versionRange,
+      versionRange: '>=0.10',
       filePath: 'language/parser.js',
     },
     functionQuery: {
@@ -94,7 +88,7 @@ const instrumentations = [
   {
     module: {
       name: 'graphql',
-      versionRange,
+      versionRange: '>=0.10',
       filePath: 'language/parser.mjs',
     },
     functionQuery: {
@@ -106,7 +100,7 @@ const instrumentations = [
   {
     module: {
       name: 'graphql',
-      versionRange,
+      versionRange: '>=0.10',
       filePath: 'validation/validate.js',
     },
     functionQuery: {
@@ -118,7 +112,7 @@ const instrumentations = [
   {
     module: {
       name: 'graphql',
-      versionRange,
+      versionRange: '>=0.10',
       filePath: 'validation/validate.mjs',
     },
     functionQuery: {
@@ -256,7 +250,7 @@ for (const instrumentation of instrumentations) {
 const toolsExecutionFiles = ['cjs/execution/execute.js', 'esm/execution/execute.js']
 const buildExecutionContext = 'FunctionDeclaration[id.name="buildExecutionContext"]'
 for (const [name, files, versionRange] of [
-  ['graphql', graphqlExecutionFiles, '>=0.10 <17'],
+  ['graphql', graphqlExecutionFiles, '>=0.10'],
   ['@graphql-tools/executor', toolsExecutionFiles, '>=0.0.14'],
 ]) {
   for (const filePath of files) {

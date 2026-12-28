@@ -3007,6 +3007,10 @@ declare namespace tracer {
      * request text. This span is produced even when mercurius serves the query
      * from its JIT-compiled path, where `graphql.execute` does not run.
      *
+     * GraphQL 17 loaded with `require()` is traced on Node.js 22.22.3+, 24.11.1+,
+     * 25.1+ and 26+. On older releases from Node.js 22.15, 24.0 and 25.0, start the
+     * application with `--import dd-trace/register.js`.
+     *
      * The `graphql` integration uses the operation name as the span resource name.
      * If no operation name is set, the resource name will always be just `query`,
      * `mutation` or `subscription`.
