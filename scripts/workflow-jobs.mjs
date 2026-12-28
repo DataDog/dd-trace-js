@@ -153,8 +153,10 @@ export async function getFailedJobIds (api, run) {
   return ids
 }
 
-// Octokit retries HTTP errors but surfaces an empty or unreadable HTTP 200 body as `data: ''`; retry malformed pages.
-const MALFORMED_PAGE_RETRIES = 2
+// @octokit/request returns an empty or unreadable HTTP 200 JSON body as a string, such as `data: ''`, instead of
+// throwing, and @octokit/plugin-retry does not retry an HTTP 200. Retry only that unparsed body; parsed JSON with the
+// wrong shape fails immediately.
+const UNPARSED_PAGE_RETRIES = 2
 
 /**
  * @param {Pick<import('octokit').Octokit, 'rest'>} api
@@ -182,22 +184,27 @@ export async function getRestJobs (api, run) {
         page,
       })
 
-      batch = response?.data?.jobs
-      total = response?.data?.total_count
-      const malformed = !Array.isArray(batch) || !Number.isSafeInteger(total) || total < 0
-      if (!malformed && (expectedTotal === undefined || total === expectedTotal)) break
-
-      const request = `workflow run ${run.id}, attempt ${attempt}, page ${page}, per_page ${perPage} ` +
-        `(HTTP ${response?.status})`
-      if (!malformed || retry > MALFORMED_PAGE_RETRIES) {
-        throw new TypeError(`Unexpected jobs response for ${request}.`)
+      const data = response?.data
+      batch = data?.jobs
+      total = data?.total_count
+      if (Array.isArray(batch) && Number.isSafeInteger(total) && total >= 0 &&
+          (expectedTotal === undefined || total === expectedTotal)) {
+        break
       }
 
-      // Matches the octokit retry plugin's quadratic backoff for transient HTTP errors.
+      const request = `workflow run ${run.id}, attempt ${attempt}, page ${page}, per_page ${perPage}`
+      if (typeof data !== 'string' || retry > UNPARSED_PAGE_RETRIES) {
+        throw new TypeError(`Unexpected jobs response for ${request} (HTTP ${response?.status}).`)
+      }
+
+      // Same quadratic delays as the first two retries of @octokit/plugin-retry.
       const delayMs = retry ** 2 * 1000
+      const requestId = response.headers?.['x-github-request-id']
+      let details = `HTTP ${response.status}, body length ${data.length}`
+      if (requestId) details += `, request ID ${requestId}`
       // eslint-disable-next-line no-console
-      console.warn(`Retrying unexpected jobs response for ${request} in ${delayMs} ms ` +
-        `(retry ${retry} of ${MALFORMED_PAGE_RETRIES}).`)
+      console.warn(`Retrying unparsed jobs response for ${request} (${details}) in ${delayMs} ms ` +
+        `(retry ${retry} of ${UNPARSED_PAGE_RETRIES}).`)
       // eslint-disable-next-line no-await-in-loop -- retries are sequential
       await new Promise(resolve => setTimeout(resolve, delayMs))
     }
