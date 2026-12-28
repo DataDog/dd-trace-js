@@ -215,12 +215,12 @@ class BaseAwsSdkPlugin extends ClientPlugin {
   }
 
   operationFromRequest (request, serviceIdentifier) {
-    // can be overriden by subclasses
+    // Subclasses can use the request and SDK service identifier to select a naming rule.
     return this.operationName({
       id: 'aws',
       type: 'web',
       kind: 'client',
-      awsService: serviceIdentifier === 'kms' ? serviceIdentifier : this.serviceIdentifier,
+      awsService: this.serviceIdentifier,
     })
   }
 

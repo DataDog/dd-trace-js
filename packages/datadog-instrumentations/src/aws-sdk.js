@@ -1,7 +1,5 @@
 'use strict'
 
-const { AsyncLocalStorage } = require('node:async_hooks')
-
 const shimmer = require('../../datadog-shimmer')
 const { channel, addHook } = require('./helpers/instrument')
 const sendSonic = require('./nova-sonic')
@@ -10,9 +8,11 @@ const patchedClientConfigProtocols = new WeakSet()
 const patchedCommandPrototypes = new WeakSet()
 const patchedSmithyClients = new WeakSet()
 const patchedKmsStacks = new WeakSet()
-const kmsRequestStorage = new AsyncLocalStorage()
 const kmsEndpointChannel = channel('apm:aws:kms:request:endpoint')
 const sqsConsumerHandlerStart = channel('apm:aws:sqs:handler:start')
+
+/** @type {import('node:async_hooks').AsyncLocalStorage<object> | undefined} */
+let kmsRequestStorage
 
 // Resource identifiers that already match the channel-suffix slug. Anything
 // else falls back to `'aws'`. Hoisted out of the per-call hot path so we
@@ -168,18 +168,28 @@ function wrapDeserialize (deserialize, headersCh, responseIndex = 0) {
   }
 }
 
+function getKmsRequestStorage () {
+  if (kmsRequestStorage === undefined) {
+    const { AsyncLocalStorage } = require('node:async_hooks')
+    kmsRequestStorage = new AsyncLocalStorage()
+  }
+  return kmsRequestStorage
+}
+
 function wrapSmithySend (send) {
   return function (command, ...args) {
     const cb = args.at(-1)
     const cbExists = typeof cb === 'function'
     const serviceIdentifier = this.config.serviceId.toLowerCase()
-    const trackKmsEndpoint = serviceIdentifier === 'kms' && kmsEndpointChannel.hasSubscribers
-    if (trackKmsEndpoint && !patchedKmsStacks.has(this.middlewareStack)) {
+    const endpointStorage = serviceIdentifier === 'kms' && kmsEndpointChannel.hasSubscribers
+      ? getKmsRequestStorage()
+      : undefined
+    if (endpointStorage && !patchedKmsStacks.has(this.middlewareStack)) {
       // Smithy can cache the resolved handler by command class. Read the context when the
       // middleware runs so each send (including retries) updates its own span.
       this.middlewareStack.add(next => args => {
         if (kmsEndpointChannel.hasSubscribers) {
-          const ctx = kmsRequestStorage.getStore()
+          const ctx = endpointStorage.getStore()
           const hostname = args.request?.hostname
           if (ctx && hostname) kmsEndpointChannel.publish({ ctx, hostname })
         }
@@ -255,8 +265,8 @@ function wrapSmithySend (send) {
         })
       }
 
-      const sendResult = trackKmsEndpoint
-        ? kmsRequestStorage.run(ctx, send.bind(this), command, ...args)
+      const sendResult = endpointStorage
+        ? endpointStorage.run(ctx, send.bind(this), command, ...args)
         : send.call(this, command, ...args)
       if (cbExists) return sendResult
 

@@ -28,6 +28,21 @@ class Default extends BaseAwsSdkPlugin {
       if (kmsPeerStore) delete kmsPeerStore.peerHostname
     })
   }
+
+  /**
+   * @param {{ operation: string }} request
+   * @param {string} serviceIdentifier
+   */
+  operationFromRequest (request, serviceIdentifier) {
+    if (serviceIdentifier !== 'kms') return super.operationFromRequest(request, serviceIdentifier)
+
+    return this.operationName({
+      id: 'aws',
+      type: 'web',
+      kind: 'client',
+      awsService: serviceIdentifier,
+    })
+  }
 }
 
 module.exports = Default
