@@ -10,6 +10,9 @@ const { satisfies } = require('semver')
 const agent = require('../../../dd-trace/test/plugins/agent')
 const { callViaCallback, callViaPromise, withAwsSdkVersions } = require('../spec_helpers')
 
+const isNamingSchemaV1 = process.env.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA === 'v1'
+const kmsSpanName = isNamingSchemaV1 ? 'aws.kms.request' : 'aws.request'
+const httpSpanName = isNamingSchemaV1 ? 'http.client.request' : 'http.request'
 const decryptInput = { CiphertextBlob: Buffer.from('encrypted') }
 const plaintext = Buffer.from('decrypted')
 const responseBody = JSON.stringify({ Plaintext: plaintext.toString('base64') })
@@ -111,7 +114,7 @@ describe('Plugin', () => {
 
             for (let i = 0; i < 2; i++) {
               await agent.assertFirstTraceSpan({
-                name: 'aws.request',
+                name: kmsSpanName,
                 resource: 'decrypt',
                 meta: { 'peer.service': hostname },
               }, { operation: () => callViaPromise(client, 'decrypt', decryptInput) })
@@ -126,15 +129,18 @@ describe('Plugin', () => {
 function expectKmsTrace (hostname, statuses, operation) {
   return agent.assertSomeTraces(traces => {
     const trace = traces.find(trace => trace.some(span => {
-      return span.name === 'http.request' && span.meta['out.host'] === hostname
+      return span.name === httpSpanName && span.meta['out.host'] === hostname
     }))
     assert.ok(trace, `missing trace to ${hostname}`)
-    const kmsSpans = trace.filter(span => span.name === 'aws.request' && span.resource === 'decrypt')
+    const kmsSpans = trace.filter(span => span.meta.component === 'aws-sdk')
     assert.strictEqual(kmsSpans.length, 1)
     const [kmsSpan] = kmsSpans
+    assert.strictEqual(kmsSpan.name, kmsSpanName)
+    assert.strictEqual(kmsSpan.resource, 'decrypt')
+    assert.strictEqual(kmsSpan.meta['aws.operation'], 'decrypt')
     assert.strictEqual(kmsSpan.meta['peer.service'], hostname)
 
-    const transports = trace.filter(span => span.name === 'http.request')
+    const transports = trace.filter(span => span.name === httpSpanName)
     const directTransport = transports.find(span => span.parent_id === kmsSpan.span_id)
     assert.ok(directTransport, 'missing a direct HTTP child of the KMS span')
     assert.deepStrictEqual(transports.map(span => span.meta['http.status_code']).sort(), statuses)

@@ -104,7 +104,7 @@ class BaseAwsSdkPlugin extends ClientPlugin {
       }
       if (this.requestTags) this.requestTags.set(request, meta)
 
-      const span = this.startSpan(this.operationFromRequest(request), {
+      const span = this.startSpan(this.operationFromRequest(request, ctx.serviceIdentifier), {
         childOf,
         meta,
         service: this.serviceName(request),
@@ -214,13 +214,13 @@ class BaseAwsSdkPlugin extends ClientPlugin {
     // Optionally implemented by subclasses, for services where we're unable to inject trace context
   }
 
-  operationFromRequest (request) {
+  operationFromRequest (request, serviceIdentifier) {
     // can be overriden by subclasses
     return this.operationName({
       id: 'aws',
       type: 'web',
       kind: 'client',
-      awsService: this.serviceIdentifier,
+      awsService: serviceIdentifier === 'kms' ? serviceIdentifier : this.serviceIdentifier,
     })
   }
 
