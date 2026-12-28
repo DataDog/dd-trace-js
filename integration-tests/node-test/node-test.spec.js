@@ -422,6 +422,19 @@ describe(`node:test ${process.version}`, function () {
       })
     }
 
+    for (const [name, flags] of Object.entries({ 'with --test': ['--test'], 'without --test': [] })) {
+      it(`reports the setup of a file that fails when the name filter does not select any test ${name}`, async () => {
+        const { suites, sessions, tests } = await run([
+          ...flags, '--test-name-pattern=^nothing$', fixture('quarantined-setup.js'),
+        ])
+
+        assert.equal(tests.length, 0)
+        assert.deepEqual(tagValues(suites, 'test.status'), ['fail'])
+        assert.deepEqual(tagValues(suites, 'error.message'), ['setup failed'])
+        assert.deepEqual(tagValues(sessions, 'test.status'), ['fail'])
+      })
+    }
+
     it('reports the tests of files that are being watched', async () => {
       const { exitCode, suites, sessions, tests } = await run([fixture('programmatic-watch.js')])
 

@@ -592,8 +592,8 @@ function hasOwnFailure (test) {
 function getFailedRootHooks (root) {
   // The reporter is on hold by now, so an error here would hang the process of the user.
   const { before, after } = root.hooks ?? {}
-  // The first test fails if there is one.
-  const hooks = root.subtests?.length > 0 ? [after] : [before, after]
+  // The first test that runs fails if there is one.
+  const hooks = root.subtests?.every(isFilteredTest) ? [before, after] : [after]
   return /** @type {NodeTest[]} */ (hooks.flat()).filter(hook => hook?.error)
 }
 
