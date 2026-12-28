@@ -11,7 +11,7 @@ const path = require('path')
 const { once } = require('events')
 
 const { BUN, BUN_CONFIG, withBun } = require('../../../../integration-tests/helpers/bun')
-const latests = require('../plugins/versions/package.json').dependencies
+const { latests } = require('./versions')
 
 process.env.DD_INSTRUMENTATION_TELEMETRY_ENABLED = 'false'
 

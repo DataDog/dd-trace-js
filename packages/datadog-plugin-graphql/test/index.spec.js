@@ -15,7 +15,6 @@ const { assertObjectContains } = require('../../../integration-tests/helpers')
 const { DD_MAJOR } = require('../../../version')
 const { storage } = require('../../datadog-core')
 const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
-const { isSyncLoaderHookVersionSupported } = require('../../dd-trace/src/register-loader')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { withNamingSchema, withVersions } = require('../../dd-trace/test/setup/mocha')
 const httpRequest = require('../../dd-trace/test/setup/helpers/http-client')
@@ -221,15 +220,6 @@ describe('Plugin', () => {
 
   describe('graphql', () => {
     withVersions('graphql', 'graphql', (version, moduleName, graphqlVersion) => {
-      // With require(esm), require() loads GraphQL 17's ES module build. The rewriter sees its files only through
-      // synchronous loader hooks, which older Node.js releases do not support safely.
-      if (semver.gte(graphqlVersion, '17.0.0') && !isSyncLoaderHookVersionSupported() &&
-          // eslint-disable-next-line n/no-unsupported-features/node-builtins -- Feature detection for require(esm).
-          process.features.require_module) {
-        it.skip('needs synchronous loader hooks to trace a required GraphQL 17', () => {})
-        return
-      }
-
       before(() => {
         sort = spans => spans.sort((a, b) => {
           const order = [

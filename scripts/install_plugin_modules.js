@@ -359,7 +359,7 @@ module.exports = {
 
 // graphql-jit and graphql-yoga are hoisted to the root next to the root `graphql`, which would otherwise be the latest
 // major they do not support. A root dependency decides the hoisted version; each `graphql` workspace keeps its own.
-const hoistedGraphqlRange = '^16.6.0'
+const hoistedGraphqlRange = getCappedRange('graphql', '^16.6.0')
 
 async function assertWorkspaces () {
   await assertFolder()

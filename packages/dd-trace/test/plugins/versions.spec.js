@@ -11,10 +11,9 @@ const externals = require('./externals')
 const {
   brokenVersionReason,
   getVersionList,
+  latests,
   resolvePluginVersions,
 } = require('./versions')
-
-const latests = require('./versions/package.json').dependencies
 
 const keys = (name, versions, nonConsecutive) =>
   getVersionList(name, versions, nonConsecutive).map(({ versionKey }) => versionKey)

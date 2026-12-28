@@ -2,7 +2,14 @@
 
 const { Range, clean, coerce, intersects, satisfies, subset, validRange } = require('semver')
 
-const latests = require('./package.json').dependencies
+const { isSyncLoaderHookVersionSupported } = require('../../../src/register-loader')
+
+const pins = require('./package.json').dependencies
+const latests = { ...pins }
+
+// GraphQL 17 does not support Node.js 18 and 20, and the tracer cannot see the ES module build that its require() loads
+// on Node.js releases without safe synchronous loader hooks.
+if (latests.graphql && !isSyncLoaderHookVersionSupported()) latests.graphql = '16.14.2'
 
 // Exclude majors without stable releases so published releases on either side of a gap retain test coverage.
 const nonConsecutiveMajorPackages = new Map([
@@ -96,6 +103,9 @@ function getVersionList (name, versions, nonConsecutiveMajors = nonConsecutiveMa
     if (!range) {
       throw new Error(`Empty version entry declared for '${name}'. Each declared version must be a non-empty range.`)
     }
+
+    // Nothing above a pin lowered for this Node.js version can be installed.
+    if (latests[name] !== pins[name] && !intersects(range, `<=${latests[name]}`)) continue
 
     if (range === '*') {
       add(latestMajor(name), range)
@@ -272,5 +282,6 @@ module.exports = {
   brokenVersionReason,
   getCappedRange,
   getVersionList,
+  latests,
   resolvePluginVersions,
 }
