@@ -31,6 +31,7 @@ describe('getDebuggerConfig', function () {
       'debug',
       'dynamicInstrumentation',
       'env',
+      'exporter',
       'hostname',
       'logLevel',
       'port',
@@ -48,6 +49,7 @@ describe('getDebuggerConfig', function () {
       debug: tracerConfig.debug,
       dynamicInstrumentation: tracerConfig.dynamicInstrumentation,
       env: tracerConfig.resource.DD_ENV,
+      exporter: tracerConfig.exporter,
       hostname: tracerConfig.agent.DD_AGENT_HOST,
       logLevel: tracerConfig.logging.DD_TRACE_LOG_LEVEL,
       port: tracerConfig.agent.DD_TRACE_AGENT_PORT,
@@ -91,20 +93,28 @@ describe('Debugger worker config', () => {
       initialize: sinon.spy(),
       '@noCallThru': true,
     }
+    const exporterSettings = { configure: sinon.spy(), '@noCallThru': true }
+    const parentConfig = {
+      url: 'http://localhost:8126',
+      dynamicInstrumentation: {
+        DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS: 15,
+        DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS: 50,
+      },
+      exporter: {
+        DD_TRACE_AGENT_CONNECT_TIMEOUT_MS: 250,
+        DD_TRACE_AGENT_TIMEOUT_MS: 3000,
+        DD_TRACE_AGENT_MAX_BUFFER_BYTES: 16_777_216,
+      },
+    }
     const config = proxyquire('../../src/debugger/devtools_client/config', {
       'node:worker_threads': {
         workerData: {
-          config: {
-            url: 'http://localhost:8126',
-            dynamicInstrumentation: {
-              DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS: 15,
-              DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS: 50,
-            },
-          },
+          config: parentConfig,
           parentThreadId: 42,
           configPort,
         },
       },
+      '../../exporters/common/settings': exporterSettings,
       '../../process-tags': processTags,
       './log': {
         error: sinon.spy(),
@@ -125,5 +135,32 @@ describe('Debugger worker config', () => {
     assert.strictEqual(config.dynamicInstrumentation.captureTimeoutNs, 30_000_000n)
     assert.strictEqual(config.dynamicInstrumentation.evaluationTimeoutNs, 20_000_000n)
     sinon.assert.calledOnce(processTags.initialize)
+  })
+
+  // The worker has no tracer config of its own, so it takes the exporter settings from the parent's.
+  it('applies the exporter settings of the parent config', () => {
+    const exporterSettings = { configure: sinon.spy(), '@noCallThru': true }
+    const parentConfig = {
+      url: 'http://localhost:8126',
+      dynamicInstrumentation: {
+        DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS: 15,
+        DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS: 50,
+      },
+      exporter: {
+        DD_TRACE_AGENT_CONNECT_TIMEOUT_MS: 250,
+        DD_TRACE_AGENT_TIMEOUT_MS: 3000,
+        DD_TRACE_AGENT_MAX_BUFFER_BYTES: 16_777_216,
+      },
+    }
+    proxyquire('../../src/debugger/devtools_client/config', {
+      'node:worker_threads': {
+        workerData: { config: parentConfig, parentThreadId: 42, configPort: { on () {} } },
+      },
+      '../../exporters/common/settings': exporterSettings,
+      '../../process-tags': { initialize () {}, '@noCallThru': true },
+      './log': { error () {}, '@noCallThru': true },
+    })
+
+    sinon.assert.calledOnceWithExactly(exporterSettings.configure, parentConfig)
   })
 })
