@@ -8,5 +8,5 @@ packages:
 category:
 - messaging.producer
 systems:
-- servicebus
+- azure.servicebus
 creation_date: '2025-07-14'

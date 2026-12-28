@@ -8,5 +8,5 @@ packages:
 category:
 - messaging.producer
 systems:
-- eventhubs
+- azure.eventhubs
 creation_date: '2025-10-15'
