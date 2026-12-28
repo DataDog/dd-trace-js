@@ -3521,6 +3521,13 @@ describe('Plugin', () => {
               'friends.1.name',
               'friends.1.pets',
             ])
+
+            const execute = spans.find(span => span.name === expectedSchema.server.opName)
+            const friends = resolveSpans.find(span => span.meta['graphql.field.path'] === 'friends')
+            for (const span of resolveSpans) {
+              const parent = span === friends ? execute : friends
+              assert.strictEqual(span.parent_id.toString(), parent.span_id.toString())
+            }
           })
 
           return Promise.all([assertion, graphql.graphql({ schema, source })])

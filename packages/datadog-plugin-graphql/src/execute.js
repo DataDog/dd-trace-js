@@ -1304,7 +1304,7 @@ function callCompiledJitInAsyncScope (resolve, self, source, args, contextValue,
  * @param {object} store
  * @param {(error: unknown, result?: unknown, failed?: boolean) => void} callback
  * @param {boolean} isJit
- * @param {boolean} isNative Whether graphql's own tracing channels drive this operation.
+ * @param {boolean} [isNative] Whether graphql's own tracing channels drive this operation.
  * @returns {unknown}
  */
 function callInAsyncScope (fn, thisArg, args, store, callback, isJit, isNative) {
