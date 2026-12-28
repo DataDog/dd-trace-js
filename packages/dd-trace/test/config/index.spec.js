@@ -5330,6 +5330,30 @@ describe('Config', () => {
     }
   })
 
+  it('should keep sampling rule tag names as written', () => {
+    const tags = { 'http.status_code': '5??', customer_tier: 'free' }
+    process.env.DD_TRACE_SAMPLING_RULES = JSON.stringify([{ tags, sample_rate: 0 }])
+    process.env.DD_SPAN_SAMPLING_RULES = JSON.stringify([{ tags, sample_rate: 0, max_per_second: 5 }])
+
+    const config = getConfig()
+
+    assert.deepStrictEqual(config.sampling.DD_TRACE_SAMPLING_RULES, [{ tags, sampleRate: 0 }])
+    assert.deepStrictEqual(config.sampling.DD_SPAN_SAMPLING_RULES, [{ tags, sampleRate: 0, maxPerSecond: 5 }])
+  })
+
+  it('should keep programmatic sampling rule tag names as written', () => {
+    const pattern = /^5/
+    const tags = { 'http.status_code': pattern, customer_tier: 'free' }
+
+    const config = getConfig({ samplingRules: [{ tags, sampleRate: 0 }] })
+    const ruleTags = config.sampling.DD_TRACE_SAMPLING_RULES[0].tags
+
+    assert.deepStrictEqual(Object.keys(ruleTags), ['http.status_code', 'customer_tier'])
+    assert.strictEqual(ruleTags.customer_tier, 'free')
+    assert.ok(ruleTags['http.status_code'] instanceof RegExp)
+    assert.notStrictEqual(ruleTags['http.status_code'], pattern)
+  })
+
   it('should load span sampling rules from json file', () => {
     const path = '../fixtures/config/span-sampling-rules.json'
     process.env.DD_SPAN_SAMPLING_RULES_FILE = require.resolve(path)
