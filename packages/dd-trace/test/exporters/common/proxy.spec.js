@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const https = require('node:https')
+const net = require('node:net')
 const { once } = require('node:events')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
@@ -274,6 +275,47 @@ describe('HTTPS proxy agent selection', () => {
 
       clock.tick(1)
       assert.strictEqual((await failed).code, 'ETIMEDOUT')
+    })
+
+    it('times out a stalled TLS connection to an https:// proxy', async () => {
+      agent.destroy()
+      process.env.HTTPS_PROXY = process.env.HTTPS_PROXY.replace('http:', 'https:')
+      agent = getHttpsProxyAgent('https://intake.example/path', directAgent)
+      settings.connectTimeoutMs = 50
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      // Accepts the TCP connection but never answers the TLS handshake.
+      const tlsProxy = net.createServer(socket => proxySockets.push(socket))
+      tlsProxy.listen(0, '127.0.0.1')
+      await once(tlsProxy, 'listening')
+      agent.connectOpts.port = tlsProxy.address().port
+
+      try {
+        const connected = once(tlsProxy, 'connection')
+        request = httpsRequest({ agent, hostname: 'intake.example', path: '/path', port: 443 })
+        const failed = once(request, 'error')
+        request.end()
+        await connected
+        clock.tick(50)
+
+        const [error] = await failed
+        assert.strictEqual(error.code, 'ETIMEDOUT')
+      } finally {
+        // Closing waits for the accepted connection, which afterEach would only destroy later.
+        for (const socket of proxySockets) socket.destroy()
+        await new Promise(resolve => tlsProxy.close(resolve))
+      }
+    })
+
+    it('keeps the error of a proxy connection that fails before the timeout', async () => {
+      settings.connectTimeoutMs = 60_000
+      await new Promise(resolve => proxy.close(resolve))
+
+      request = httpsRequest({ agent, hostname: 'intake.example', path: '/path', port: 443 })
+      const failed = once(request, 'error')
+      request.end()
+
+      const [error] = await failed
+      assert.strictEqual(error.code, 'ECONNREFUSED')
     })
 
     it('leaves an established proxy connection alone', async () => {

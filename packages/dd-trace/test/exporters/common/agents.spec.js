@@ -84,6 +84,13 @@ describe('exporter agents', () => {
         sinon.assert.calledOnce(socket.destroy)
       })
 
+      it('applies the connect timeout to pools with several sockets', () => {
+        const socket = createAgents(16)[name].createConnection({})
+        clock.tick(250)
+
+        sinon.assert.calledOnce(socket.destroy)
+      })
+
       it('leaves a socket alone once it connects', () => {
         const agent = createAgents(1)[name]
 

@@ -1202,10 +1202,13 @@ describe('request', function () {
       pending = []
 
       /**
-       * @returns {EventEmitter} A request that never receives a socket
+       * @param {object} options
+       * @param {(response: EventEmitter) => void} onResponse
+       * @returns {EventEmitter} A request that never receives a socket unless it is given a response
        */
-      function createRequest () {
+      function createRequest (options, onResponse) {
         const request = new EventEmitter()
+        request.respond = onResponse
         request.setTimeout = sinon.spy()
         request.write = sinon.spy()
         request.end = sinon.spy()
@@ -1240,6 +1243,16 @@ describe('request', function () {
 
       sinon.assert.calledWith(pending[0].setTimeout, 5000)
       sinon.assert.calledWith(pending[1].setTimeout, 100)
+    })
+
+    it('uses the configured timeout for a stalled response', () => {
+      settings.timeoutMs = 5000
+      const response = Object.assign(new EventEmitter(), { setTimeout: sinon.spy() })
+
+      configuredRequest('', { method: 'GET' }, sinon.stub())
+      pending[0].respond(response)
+
+      sinon.assert.calledOnceWithExactly(response.setTimeout, 5000)
     })
 
     it('drops payloads beyond the configured buffer cap', () => {
