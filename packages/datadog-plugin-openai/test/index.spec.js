@@ -13,6 +13,9 @@ const { assertObjectContains, useEnv } = require('../../../integration-tests/hel
 const { DogStatsDClient } = require('../../dd-trace/src/dogstatsd')
 const { NoopExternalLogger } = require('../../dd-trace/src/external-logger/src')
 const Sampler = require('../../dd-trace/src/sampler')
+const toolStreamCassette =
+  require('../../dd-trace/test/llmobs/cassettes/openai/openai_chat_completions_post_219658cc.json')
+const { readChatChunks, chatStreamResponse } = require('../../dd-trace/test/llmobs/openai-cassette')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { withVersions } = require('../../dd-trace/test/setup/mocha')
 const tracerRequirePath = '../../dd-trace'
@@ -1509,6 +1512,38 @@ describe('Plugin', () => {
         // These streaming response semantics require OpenAI newer than 4.1.0.
         describe('streamed responses', function () {
           const chatStreamingResponseTest = semver.satisfies(realVersion, '>4.1.0') ? it : it.skip
+
+          if (semver.satisfies(realVersion, '>=5')) {
+            for (const outcome of ['reaches EOF', 'rejects']) {
+              it(`finishes the request span when the chat completion iterator ${outcome}`, async () => {
+                const rejects = outcome === 'rejects'
+                const [chunk] = readChatChunks(toolStreamCassette)
+                const chunks = rejects ? [chunk, { error: { message: 'chat stream failed' } }] : [chunk]
+                const { constructor: OpenAI } = openai
+                const client = new OpenAI({
+                  apiKey: 'test',
+                  fetch: async () => chatStreamResponse(chunks, false),
+                })
+                const checkTraces = agent.assertSomeTraces(traces => {
+                  const [span] = traces[0]
+                  assert.strictEqual(span.name, 'openai.request')
+                  assert.strictEqual(span.error, rejects ? 1 : 0)
+                  if (rejects) assert.match(span.meta['error.message'], /chat stream failed/)
+                })
+
+                const stream = await client.chat.completions.create(JSON.parse(toolStreamCassette.request.body))
+                const iterator = stream[Symbol.asyncIterator]()
+                assert.deepStrictEqual(await iterator.next(), { value: chunk, done: false })
+                if (rejects) {
+                  await assert.rejects(iterator.next(), /chat stream failed/)
+                } else {
+                  assert.deepStrictEqual(await iterator.next(), { value: undefined, done: true })
+                }
+
+                await checkTraces
+              })
+            }
+          }
 
           chatStreamingResponseTest('makes a successful call', async () => {
             const checkTraces = agent

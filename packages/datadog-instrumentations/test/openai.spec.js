@@ -122,10 +122,13 @@ function applyApiPromiseShim (hookCallbacks) {
   applyShim(hookCallbacks, 'core/api-promise', 'APIPromise', FakeAPIPromise)
 }
 
+// The fakes mirror the SDK before 7.80, whose chat streams do not read the response through an own iterator.
+const SDK_VERSION = '7.79.0'
+
 function applyShim (hookCallbacks, filePath, targetClass, TargetClass) {
   for (const { spec, hook } of hookCallbacks) {
     if (spec.file === `${filePath}.js`) {
-      hook({ [targetClass]: TargetClass })
+      hook({ [targetClass]: TargetClass }, SDK_VERSION)
       return
     }
   }

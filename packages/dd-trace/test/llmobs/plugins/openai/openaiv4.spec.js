@@ -6,6 +6,9 @@ const { describe, it, beforeEach } = require('mocha')
 const semifies = require('semifies')
 
 const { withVersions } = require('../../../setup/mocha')
+const toolStreamCassette = require('../../cassettes/openai/openai_chat_completions_post_219658cc.json')
+const textStreamCassette = require('../../cassettes/openai/openai_chat_completions_post_d98ce00d.json')
+const { readChatChunks, chatStreamResponse } = require('../../openai-cassette')
 
 const {
   useLlmObs,
@@ -422,6 +425,87 @@ describe('integrations', () => {
           if (semifies(realVersion, '<=4.1.0')) {
             this.skip()
           }
+        })
+
+        async function readChunks (stream) {
+          const chunks = []
+          for await (const chunk of stream) {
+            chunks.push(chunk)
+          }
+          return chunks
+        }
+
+        function requestCannedChatStream (cassette, chunks) {
+          const { constructor: OpenAI } = openai
+          const client = new OpenAI({ apiKey: 'test', fetch: async () => chatStreamResponse(chunks) })
+          return client.chat.completions.create(JSON.parse(cassette.request.body))
+        }
+
+        it('submits one span for a chat stream that is awaited twice', async () => {
+          const request = openai.chat.completions.create(JSON.parse(textStreamCassette.request.body))
+          const [stream, { data }] = await Promise.all([request, request.withResponse()])
+          assert.strictEqual(data, stream)
+          await readChunks(stream)
+
+          const { apmSpans, llmobsSpans } = await getEvents()
+          assert.strictEqual(apmSpans.length, 1)
+          assert.strictEqual(llmobsSpans.length, 1)
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [
+            { role: 'assistant', content: 'Hello! How can I assist you today?' },
+          ])
+        })
+
+        it('leaves the chunks unchanged for the slower branch of a teed chat stream', async () => {
+          const chunks = readChatChunks(toolStreamCassette)
+          const stream = await openai.chat.completions.create(JSON.parse(toolStreamCassette.request.body))
+          const [fast, slow] = stream.tee()
+          assert.deepStrictEqual(await readChunks(fast), chunks)
+          assert.deepStrictEqual(await readChunks(slow), chunks)
+
+          const { llmobsSpans } = await getEvents()
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [{
+            role: 'assistant',
+            content: '',
+            tool_calls: [{
+              name: 'get_weather',
+              arguments: { city: 'New York City' },
+              type: 'function',
+              tool_id: chunks[0].choices[0].delta.tool_calls[0].id,
+            }],
+          }])
+        })
+
+        it('skips chat stream records without choices', async () => {
+          const chunks = [{ type: 'ping' }, ...readChatChunks(textStreamCassette)]
+          const stream = await requestCannedChatStream(textStreamCassette, chunks)
+          assert.deepStrictEqual(await readChunks(stream), chunks)
+
+          const { llmobsSpans } = await getEvents()
+          assert.strictEqual(llmobsSpans[0].meta.model_name, chunks[1].model)
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [
+            { role: 'assistant', content: 'Hello! How can I assist you today?' },
+          ])
+        })
+
+        it('merges parallel streamed tool calls by their index', async () => {
+          const chunks = readChatChunks(toolStreamCassette)
+          const [first] = chunks
+          const [call] = first.choices[0].delta.tool_calls
+          // Interleave a second call: each later chunk carries fragments of both calls.
+          first.choices[0].delta.tool_calls.push({ ...call, index: 1, id: 'call_second' })
+          for (const chunk of chunks.slice(1)) {
+            const tools = chunk.choices[0]?.delta.tool_calls
+            if (tools) tools.unshift({ index: 1, function: { arguments: tools[0].function.arguments } })
+          }
+          const stream = await requestCannedChatStream(toolStreamCassette, chunks)
+          await readChunks(stream)
+
+          const { llmobsSpans } = await getEvents()
+          const toolCall = { name: 'get_weather', arguments: { city: 'New York City' }, type: 'function' }
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages[0].tool_calls, [
+            { ...toolCall, tool_id: call.id },
+            { ...toolCall, tool_id: 'call_second' },
+          ])
         })
 
         it('submits a streamed completion span', async () => {
