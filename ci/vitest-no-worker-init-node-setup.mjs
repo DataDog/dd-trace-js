@@ -64,20 +64,20 @@ function collectVmCoverage (vitest, parseProvidedContextValue) {
     isCodeCoverageEnabled = vitest.inject('_ddIsCodeCoverageEnabled') === true
     repositoryRoot = parseProvidedContextValue(vitest.inject('_ddRepositoryRoot'))
   } catch {}
-  // Setup files evaluated in parallel, custom VM environments, or custom runners can execute repository code outside
-  // the suite's coverage window, so their dependencies would be missing. The main process does not skip them either.
+  // Setup files evaluated in parallel, custom VM environments, custom runners, or custom coverage providers can execute
+  // repository code outside the suite's coverage window or own V8 counters, so skip VM coverage collection.
+  // The main process does not skip these suites either.
   // The environment object can declare any name, so use the one Vitest resolved it from.
   const environmentName = worker.ctx?.environment?.name
+  const coverageOptions = worker.config?.coverage
   if (!isCodeCoverageEnabled || typeof repositoryRoot !== 'string' ||
     worker.config?.sequence?.setupFiles === 'parallel' ||
     Boolean(worker.config?.runner) ||
+    (coverageOptions?.enabled === true && coverageOptions.provider === 'custom') ||
     (typeof environmentName === 'string' && !BUILTIN_VITEST_ENVIRONMENTS.has(environmentName))) return
 
-  // Node.js (NODE_V8_COVERAGE), Vitest's V8 provider, or a custom coverage provider can already own precise coverage.
-  // Only read their counters.
-  const coverageOptions = worker.config?.coverage
-  const usesVitestV8Coverage = coverageOptions?.enabled === true &&
-    (coverageOptions.provider === 'v8' || coverageOptions.provider === 'custom')
+  // Node.js (NODE_V8_COVERAGE) and Vitest's V8 provider can already own precise coverage. Only read their counters.
+  const usesVitestV8Coverage = coverageOptions?.enabled === true && coverageOptions.provider === 'v8'
   const usesExternalV8Coverage = usesVitestV8Coverage || Boolean(NODE_V8_COVERAGE)
   // Starting precise coverage walks the whole heap, so every suite in the worker shares one session.
   let session = process[COVERAGE_SESSION]
