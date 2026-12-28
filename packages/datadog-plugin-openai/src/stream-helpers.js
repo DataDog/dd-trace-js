@@ -53,8 +53,8 @@ function convertBuffersToObjects (chunks) {
  * @returns {StreamResponseBody}
  */
 function constructResponseFromStreamedChunks (chunks, copyChoice, onChoice) {
-  /** @type {StreamChoice[]} */
-  const choices = []
+  /** @type {Map<number, StreamChoice>} */
+  const choices = new Map()
   let body
 
   for (const chunk of chunks) {
@@ -65,10 +65,10 @@ function constructResponseFromStreamedChunks (chunks, copyChoice, onChoice) {
     body.usage = chunk.usage
 
     for (const choice of chunk.choices) {
-      const oldChoice = choices[choice.index]
+      const oldChoice = choices.get(choice.index)
 
       if (!oldChoice) {
-        choices[choice.index] = copyChoice(choice)
+        choices.set(choice.index, copyChoice(choice))
         continue
       }
 
@@ -78,7 +78,8 @@ function constructResponseFromStreamedChunks (chunks, copyChoice, onChoice) {
     }
   }
 
-  return { ...body, choices: choices.filter(Boolean) }
+  // A Map, as the provider controls the indexes: a huge index would make a sparse array slow to walk.
+  return { ...body, choices: [...choices.values()].sort((a, b) => a.index - b.index) }
 }
 
 /**

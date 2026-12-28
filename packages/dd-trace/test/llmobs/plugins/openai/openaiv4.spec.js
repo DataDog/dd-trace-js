@@ -487,6 +487,19 @@ describe('integrations', () => {
           ])
         })
 
+        it('aggregates a chat stream choice with a very large index', async () => {
+          const chunks = readChatChunks(textStreamCassette)
+          chunks[0].choices.push({ index: 4_294_967_294, delta: { role: 'assistant', content: 'Far' } })
+          const stream = await requestCannedChatStream(textStreamCassette, chunks)
+          await readChunks(stream)
+
+          const { llmobsSpans } = await getEvents()
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [
+            { role: 'assistant', content: 'Hello! How can I assist you today?' },
+            { role: 'assistant', content: 'Far' },
+          ])
+        })
+
         it('merges parallel streamed tool calls by their index', async () => {
           const chunks = readChatChunks(toolStreamCassette)
           const [first] = chunks
