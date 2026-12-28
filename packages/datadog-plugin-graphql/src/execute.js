@@ -666,8 +666,13 @@ function wrapResolve (resolve, isJit = false) {
     let collapsedKey
     if (infoPath && traceResolver) {
       const pathCache = rootCtx.pathCache ??= new Map()
-      pathString = buildCachedPathString(infoPath, pathCache, config.collapse)
-      if (config.collapse) collapsedKey = pathString
+      if (config.collapse) {
+        rootCtx.collapsedPaths ??= new Map()
+        pathString = buildCollapsedPathString(infoPath, pathCache, rootCtx.collapsedPaths)
+        collapsedKey = pathString
+      } else {
+        pathString = buildCachedPathString(infoPath, pathCache)
+      }
     }
 
     // IAST and AppSec subscribers see EVERY resolver call, regardless of
@@ -696,7 +701,7 @@ function wrapResolve (resolve, isJit = false) {
     // descriptor. Their resolver-info path nodes are recreated for each
     // resolver, so use the stable path string to preserve span parenting.
     // GraphQL 17's resolve channel keys the default-resolver fields by their path string.
-    const useStringKey = config.collapse || isJit || rootCtx.native
+    const useStringKey = config.collapse || isJit || rootCtx.resolveChannel
     const fieldKey = useStringKey ? pathString : infoPath
     const parentTypeName = info.parentType.name
     const collapsedField = rootCtx.fields.get(fieldKey)
@@ -744,7 +749,7 @@ function wrapResolve (resolve, isJit = false) {
     const finishField = (error, res, failed) => {
       rootCtx.plugin?.completeResolveSpan(rootCtx, field, error, res, failed)
     }
-    return callInAsyncScope(resolve, this, arguments, field.currentStore, finishField, isJit)
+    return callInAsyncScope(resolve, this, arguments, field.currentStore, finishField, isJit, rootCtx.native)
   }
 
   if (isJit) {
@@ -1299,12 +1304,17 @@ function callCompiledJitInAsyncScope (resolve, self, source, args, contextValue,
  * @param {object} store
  * @param {(error: unknown, result?: unknown, failed?: boolean) => void} callback
  * @param {boolean} isJit
+ * @param {boolean} isNative Whether graphql's own tracing channels drive this operation.
  * @returns {unknown}
  */
-function callInAsyncScope (fn, thisArg, args, store, callback, isJit) {
+function callInAsyncScope (fn, thisArg, args, store, callback, isJit, isNative) {
   try {
     const result = legacyStorage.run(store, invokeResolver, fn, thisArg, args, isJit)
     if (typeof result?.then === 'function' && (!isJit || (result !== null && typeof result === 'object'))) {
+      // GraphQL 17 awaits the result, and awaiting an adapter instead of a promise costs extra promises per field.
+      if (isNative && result.constructor === Promise && result.then === Promise.prototype.then) {
+        return observePromise(result, callback)
+      }
       return observeThenable(result, callback)
     }
     callback(null, result)
@@ -1313,6 +1323,23 @@ function callInAsyncScope (fn, thisArg, args, store, callback, isJit) {
     callback(error, undefined, true)
     throw error
   }
+}
+
+/**
+ * @param {Promise<unknown>} promise
+ * @param {(error: unknown, result?: unknown, failed?: boolean) => void} callback
+ */
+function observePromise (promise, callback) {
+  return promise.then(
+    result => {
+      callback(null, result)
+      return result
+    },
+    error => {
+      callback(error, undefined, true)
+      throw error
+    }
+  )
 }
 
 /**
@@ -1380,20 +1407,45 @@ function pathToArray (path) {
 // Build the dotted pathString for a resolver's path node, caching per node on
 // rootCtx.pathCache so each call reuses the parent's already-built string
 // instead of re-walking the whole path linked-list (O(1) amortized per call).
-// Collapse-aware: numeric (list-index) segments become '*'. The recursion
-// handles the cold path where a parent node never hit a resolver (graphql
-// inserts a synthetic array-index node between a list field and its items).
-function buildCachedPathString (path, cache, collapse) {
+// The recursion handles the cold path where a parent node never hit a resolver
+// (graphql inserts a synthetic array-index node between a list field and its items).
+function buildCachedPathString (path, cache) {
   const cached = cache.get(path)
   if (cached !== undefined) return cached
 
-  const key = path.key
-  const segment = collapse && typeof key !== 'string' ? '*' : key
-  const prev = path.prev
-
+  const { key, prev } = path
   const pathString = prev === undefined
-    ? String(segment)
-    : `${buildCachedPathString(prev, cache, collapse)}.${segment}`
+    ? String(key)
+    : `${buildCachedPathString(prev, cache)}.${key}`
+  cache.set(path, pathString)
+  return pathString
+}
+
+/**
+ * The collapsed form of `buildCachedPathString()`: list indices become '*'. Every item of a list shares one string per
+ * path, because a copy per item survives until the operation ends and dominates the garbage collection cost.
+ *
+ * @param {import('graphql').GraphQLResolveInfo['path']} path
+ * @param {Map<object, string>} cache
+ * @param {Map<string | undefined, Map<string, string>>} collapsedPaths Path strings by parent path and segment.
+ */
+function buildCollapsedPathString (path, cache, collapsedPaths) {
+  const cached = cache.get(path)
+  if (cached !== undefined) return cached
+
+  const { key, prev } = path
+  const segment = typeof key === 'string' ? key : '*'
+  const parent = prev && buildCollapsedPathString(prev, cache, collapsedPaths)
+  let siblings = collapsedPaths.get(parent)
+  if (siblings === undefined) {
+    siblings = new Map()
+    collapsedPaths.set(parent, siblings)
+  }
+  let pathString = siblings.get(segment)
+  if (pathString === undefined) {
+    pathString = parent === undefined ? segment : `${parent}.${segment}`
+    siblings.set(segment, pathString)
+  }
   cache.set(path, pathString)
   return pathString
 }
@@ -1435,7 +1487,7 @@ function shouldInstrumentNode (config, path) {
 
 function getParentField (rootCtx, field) {
   for (let curr = field.infoPath?.prev; curr; curr = curr.prev) {
-    const fieldKey = rootCtx.config.collapse || field.jitPathKey || rootCtx.native
+    const fieldKey = rootCtx.config.collapse || field.jitPathKey || rootCtx.resolveChannel
       ? rootCtx.pathCache.get(curr)
       : curr
     const innerField = rootCtx.fields.get(fieldKey)
