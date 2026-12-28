@@ -173,16 +173,20 @@ function wrapSmithySend (send) {
     const cb = args.at(-1)
     const cbExists = typeof cb === 'function'
     const serviceIdentifier = this.config.serviceId.toLowerCase()
-    const isKms = serviceIdentifier === 'kms'
-    if (isKms && !patchedKmsStacks.has(this.middlewareStack)) {
+    const trackKmsEndpoint = serviceIdentifier === 'kms' && kmsEndpointChannel.hasSubscribers
+    if (trackKmsEndpoint && !patchedKmsStacks.has(this.middlewareStack)) {
       // Smithy can cache the resolved handler by command class. Read the context when the
       // middleware runs so each send (including retries) updates its own span.
       this.middlewareStack.add(next => args => {
-        const ctx = kmsRequestStorage.getStore()
-        const hostname = args.request?.hostname
-        if (ctx && hostname) kmsEndpointChannel.publish({ ctx, hostname })
+        if (kmsEndpointChannel.hasSubscribers) {
+          const ctx = kmsRequestStorage.getStore()
+          const hostname = args.request?.hostname
+          if (ctx && hostname) kmsEndpointChannel.publish({ ctx, hostname })
+        }
         return next(args)
       }, { name: 'datadogKmsEndpointMiddleware', step: 'finalizeRequest', priority: 'low', override: true })
+      // Rebuild any Smithy handlers resolved before endpoint tracking was enabled.
+      if (this.config.cacheMiddleware === true) delete this.handlers
       patchedKmsStacks.add(this.middlewareStack)
     }
     const channelSuffix = getChannelSuffix(serviceIdentifier)
@@ -251,7 +255,7 @@ function wrapSmithySend (send) {
         })
       }
 
-      const sendResult = isKms && kmsEndpointChannel.hasSubscribers
+      const sendResult = trackKmsEndpoint
         ? kmsRequestStorage.run(ctx, send.bind(this), command, ...args)
         : send.call(this, command, ...args)
       if (cbExists) return sendResult

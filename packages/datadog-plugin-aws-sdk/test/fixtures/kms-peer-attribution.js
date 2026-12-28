@@ -4,12 +4,14 @@ const assert = require('node:assert/strict')
 const { once } = require('node:events')
 const http = require('node:http')
 
+const { channel } = require('dc-polyfill')
 const { after, before, describe, it } = require('mocha')
 const { satisfies } = require('semver')
 
 const agent = require('../../../dd-trace/test/plugins/agent')
 const { callViaCallback, callViaPromise, withAwsSdkVersions } = require('../spec_helpers')
 
+const isLambda = process.env.AWS_LAMBDA_FUNCTION_NAME !== undefined
 const isNamingSchemaV1 = process.env.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA === 'v1'
 const kmsSpanName = isNamingSchemaV1 ? 'aws.kms.request' : 'aws.request'
 const httpSpanName = isNamingSchemaV1 ? 'http.client.request' : 'http.request'
@@ -23,7 +25,7 @@ const clientConfig = {
 }
 
 describe('Plugin', () => {
-  describe('aws-sdk KMS in Serverless', () => {
+  describe('aws-sdk KMS', () => {
     withAwsSdkVersions('@aws-sdk/client-kms', '>=2.3.0', (version, moduleName, resolvedVersion) => {
       let AWS
       let server
@@ -61,6 +63,35 @@ describe('Plugin', () => {
         return client
       }
 
+      const supportsCachedMiddleware = moduleName === '@aws-sdk/client-kms' && satisfies(resolvedVersion, '>=3.785.0')
+      if (!isLambda) {
+        it('traces KMS without installing inactive endpoint middleware', async () => {
+          const endpointChannel = channel('apm:aws:kms:request:endpoint')
+          const client = createClient({
+            endpoint: `http://127.0.0.1:${server.address().port}`,
+            cacheMiddleware: supportsCachedMiddleware,
+          })
+          const decrypt = () => callViaPromise(client, 'decrypt', decryptInput)
+
+          assert.strictEqual(endpointChannel.hasSubscribers, false)
+          await agent.assertFirstTraceSpan({ name: kmsSpanName, resource: 'decrypt' }, { operation: decrypt })
+          if (!supportsCachedMiddleware) return
+
+          assert.ok(!client.middlewareStack.identify().some(name => name.startsWith('datadogKmsEndpointMiddleware')))
+
+          const endpoints = []
+          const captureEndpoint = ({ hostname }) => endpoints.push(hostname)
+          endpointChannel.subscribe(captureEndpoint)
+          try {
+            await decrypt()
+            assert.deepStrictEqual(endpoints, ['127.0.0.1'])
+          } finally {
+            endpointChannel.unsubscribe(captureEndpoint)
+          }
+        })
+        return
+      }
+
       it('uses each resolved custom hostname for concurrent promise and callback calls', async () => {
         const port = server.address().port
         const numeric = createClient({ endpoint: `http://127.0.0.1:${port}` })
@@ -92,7 +123,7 @@ describe('Plugin', () => {
         assert.strictEqual(failuresRemaining, 0)
       })
 
-      if (moduleName === '@aws-sdk/client-kms' && satisfies(resolvedVersion, '>=3.785.0')) {
+      if (supportsCachedMiddleware) {
         for (const [endpointConfig, hostname] of [
           [{ useFipsEndpoint: false, useDualstackEndpoint: false }, 'kms.us-east-1.amazonaws.com'],
           [{ useFipsEndpoint: true }, 'kms-fips.us-east-1.amazonaws.com'],
