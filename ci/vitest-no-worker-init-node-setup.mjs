@@ -64,17 +64,20 @@ function collectVmCoverage (vitest, parseProvidedContextValue) {
     isCodeCoverageEnabled = vitest.inject('_ddIsCodeCoverageEnabled') === true
     repositoryRoot = parseProvidedContextValue(vitest.inject('_ddRepositoryRoot'))
   } catch {}
-  // Setup files evaluated in parallel or custom VM environments can execute repository code before coverage starts,
-  // and their dependencies would be missing. The main process does not skip these suites either.
+  // Setup files evaluated in parallel, custom VM environments, or custom runners can execute repository code outside
+  // the suite's coverage window, so their dependencies would be missing. The main process does not skip them either.
   // The environment object can declare any name, so use the one Vitest resolved it from.
   const environmentName = worker.ctx?.environment?.name
   if (!isCodeCoverageEnabled || typeof repositoryRoot !== 'string' ||
     worker.config?.sequence?.setupFiles === 'parallel' ||
+    Boolean(worker.config?.runner) ||
     (typeof environmentName === 'string' && !BUILTIN_VITEST_ENVIRONMENTS.has(environmentName))) return
 
-  // Node.js (NODE_V8_COVERAGE) and Vitest's V8 provider can already own precise coverage. Only read their counters.
+  // Node.js (NODE_V8_COVERAGE), Vitest's V8 provider, or a custom coverage provider can already own precise coverage.
+  // Only read their counters.
   const coverageOptions = worker.config?.coverage
-  const usesVitestV8Coverage = coverageOptions?.enabled === true && coverageOptions.provider === 'v8'
+  const usesVitestV8Coverage = coverageOptions?.enabled === true &&
+    (coverageOptions.provider === 'v8' || coverageOptions.provider === 'custom')
   const usesExternalV8Coverage = usesVitestV8Coverage || Boolean(NODE_V8_COVERAGE)
   // Starting precise coverage walks the whole heap, so every suite in the worker shares one session.
   let session = process[COVERAGE_SESSION]

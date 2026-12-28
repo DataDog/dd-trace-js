@@ -1562,7 +1562,7 @@ function isVmTestSpecificationWithoutCoverage (testSpecification, defaultPool, t
   if (!isVmTestSpecification(testSpecification, defaultPool)) return false
 
   const config = safeConfig(getTestSpecificationProject(testSpecification))
-  if (config?.sequence?.setupFiles === 'parallel') return true
+  if (config?.sequence?.setupFiles === 'parallel' || Boolean(config?.runner)) return true
 
   const environment = getTestFileEnvironmentOverride(testSuiteAbsolutePath) || config?.environment || 'node'
   return !BUILTIN_VITEST_ENVIRONMENTS.has(environment)
