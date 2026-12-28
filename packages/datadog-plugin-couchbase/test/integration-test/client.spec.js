@@ -22,8 +22,7 @@ describe('esm', () => {
   let proc
 
   // test against later versions because server.mjs uses newer package syntax
-  const range = `>=4.0.0 ${process.env.COUCHBASE_TEST_VERSION ?? ''}`
-  withVersions('couchbase', 'couchbase', range, (_versionKey, _moduleName, resolvedVersion) => {
+  withVersions('couchbase', 'couchbase', '>=4.0.0', (_versionKey, _moduleName, resolvedVersion) => {
     useSandbox([`couchbase@${resolvedVersion}`], false, [
       './packages/datadog-plugin-couchbase/test/integration-test/*'])
 
