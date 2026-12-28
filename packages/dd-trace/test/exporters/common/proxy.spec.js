@@ -278,6 +278,66 @@ describe('HTTPS proxy agent selection', () => {
       assert.strictEqual(proxySocket.destroyed, false)
     })
 
+    it('times out the requests queued behind a proxy connection that is not established', async () => {
+      settings.connectTimeoutMs = 50
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const { failed } = await connectThroughProxy()
+      const queued = httpsRequest({ agent, hostname: 'intake.example', method: 'POST', path: '/path', port: 443 })
+      const queuedFailed = once(queued, 'error').then(([error]) => error)
+      queued.end()
+
+      const reconnected = once(proxy, 'connect')
+      clock.tick(50)
+      assert.strictEqual((await failed).code, 'ETIMEDOUT')
+      const [, proxySocket] = await reconnected
+      proxySockets.push(proxySocket)
+      assert.strictEqual(await outcome(queuedFailed), 'pending')
+
+      clock.tick(50)
+      assert.strictEqual((await queuedFailed).code, 'ETIMEDOUT')
+      assert.deepStrictEqual(Object.keys(agent.requests), [])
+    })
+
+    it('removes a queued request whose reconnect fails after a tunnel closes', async () => {
+      settings.connectTimeoutMs = 50
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const { failed, proxySocket } = await connectThroughProxy()
+      const tunnelled = once(request, 'proxyConnect')
+      proxySocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      await tunnelled
+
+      const queued = httpsRequest({ agent, hostname: 'intake.example', method: 'POST', path: '/path', port: 443 })
+      const queuedFailed = once(queued, 'error')
+      queued.end()
+      const reconnected = once(proxy, 'connect')
+      proxySocket.destroy()
+      await failed
+      proxySockets.push((await reconnected)[1])
+      clock.tick(50)
+
+      const [error] = await queuedFailed
+      assert.strictEqual(error.code, 'ETIMEDOUT')
+      // Node.js would otherwise hand the failed request a later socket, raising a second, unhandled error.
+      assert.deepStrictEqual(Object.keys(agent.requests), [])
+    })
+
+    // The same queue is stranded by any proxy connection that fails, not only by a timeout.
+    it('fails the requests queued behind a refused proxy connection', async () => {
+      settings.connectTimeoutMs = 0
+      await new Promise(resolve => proxy.close(resolve))
+
+      request = httpsRequest({ agent, hostname: 'intake.example', method: 'POST', path: '/path', port: 443 })
+      const queued = httpsRequest({ agent, hostname: 'intake.example', method: 'POST', path: '/path', port: 443 })
+      const errors = Promise.all([once(request, 'error'), once(queued, 'error')])
+      request.end()
+      queued.end()
+
+      const [[error], [queuedError]] = await errors
+      assert.strictEqual(error.code, 'ECONNREFUSED')
+      assert.strictEqual(queuedError.code, 'ECONNREFUSED')
+      assert.deepStrictEqual(Object.keys(agent.requests), [])
+    })
+
     it('does not time out proxy connections when the connect timeout is 0', async () => {
       settings.connectTimeoutMs = 0
       clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })

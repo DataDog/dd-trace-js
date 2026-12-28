@@ -52,6 +52,43 @@ function getProxyAgentClass () {
         clearTimeout(timer)
       }
     }
+
+    /**
+     * @param {import('node:http').ClientRequest} request
+     * @param {import('node:https').RequestOptions} options
+     * @param {(error: Error | null, socket?: import('node:net').Socket) => void} callback
+     */
+    createSocket (request, options, callback) {
+      super.createSocket(request, options, (error, socket) => {
+        // Node.js can reconnect twice for one queued request when several pooled sockets close together. Only
+        // report a failure to a request that has neither failed already nor received the other connection.
+        if (!error || (!request.closed && !request.socket)) callback(error, socket)
+        if (error) this.#serveNextRequest(request, options)
+      })
+    }
+
+    /**
+     * Node.js serves queued requests when a pooled socket is freed or closes. A connection that fails before
+     * `connect()` returns a socket never joins the pool, so the requests queued behind it are served here.
+     *
+     * @param {import('node:http').ClientRequest} failedRequest
+     * @param {import('node:https').RequestOptions} options
+     */
+    #serveNextRequest (failedRequest, options) {
+      // AgentBase otherwise infers this from the node:https call stack, which is gone by now.
+      options = { ...options, secureEndpoint: true }
+      const name = this.getName(options)
+      const queue = this.requests[name]
+      if (queue === undefined) return
+
+      // Node.js leaves the request in the queue when it reconnects for it after a pooled socket closed.
+      const failedIndex = queue.indexOf(failedRequest)
+      if (failedIndex !== -1) queue.splice(failedIndex, 1)
+
+      const next = queue.shift()
+      if (queue.length === 0) delete this.requests[name]
+      if (next !== undefined) this.addRequest(next, options)
+    }
   }
 
   return ProxyAgent
