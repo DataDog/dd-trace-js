@@ -447,7 +447,7 @@ function applySuiteSkipping (ctx, testSpecifications, frameworkVersion) {
 
     const { testSuite, testSuiteAbsolutePath } = testSpecificationSuite
     const shouldSkip = !typecheckTestSuites.has(testSuite) && skippableSuiteSet.has(testSuite) &&
-      !isVmTestSpecificationWithoutCoverage(testSpecification, defaultPool, testSuiteAbsolutePath)
+      !isVmTestSpecificationWithoutCoverage(testSpecification, defaultPool, testSuiteAbsolutePath, ctx)
     const isUnskippable = isMarkedAsUnskippable({ path: testSuiteAbsolutePath })
 
     if (isUnskippable) {
@@ -1557,14 +1557,19 @@ function getTestFileEnvironmentOverride (filePath) {
  * @param {object} testSpecification
  * @param {string|undefined} defaultPool
  * @param {string|undefined} testSuiteAbsolutePath
+ * @param {object} [ctx]
  */
-function isVmTestSpecificationWithoutCoverage (testSpecification, defaultPool, testSuiteAbsolutePath) {
+function isVmTestSpecificationWithoutCoverage (testSpecification, defaultPool, testSuiteAbsolutePath, ctx) {
   if (!isVmTestSpecification(testSpecification, defaultPool)) return false
 
   const config = safeConfig(getTestSpecificationProject(testSpecification))
+  const rootCoverage = safeConfig(ctx)?.coverage
+  const isCustomCoverageEnabled =
+    (config?.coverage?.enabled === true || rootCoverage?.enabled === true) &&
+    (config?.coverage?.provider === 'custom' || rootCoverage?.provider === 'custom')
   if (config?.sequence?.setupFiles === 'parallel' ||
     Boolean(config?.runner) ||
-    (config?.coverage?.enabled === true && config.coverage.provider === 'custom')) return true
+    isCustomCoverageEnabled) return true
 
   const environment = getTestFileEnvironmentOverride(testSuiteAbsolutePath) || config?.environment || 'node'
   return !BUILTIN_VITEST_ENVIRONMENTS.has(environment)
