@@ -50,15 +50,19 @@ function convertBuffersToObjects (chunks) {
  * @param {StreamChunk[]} chunks
  * @param {(choice: StreamChoice) => StreamChoice} copyChoice
  * @param {(newChoice: StreamChoice, existingChoice: StreamChoice) => void} onChoice
- * @returns {StreamResponseBody}
+ * @returns {StreamResponseBody | undefined}
  */
 function constructResponseFromStreamedChunks (chunks, copyChoice, onChoice) {
-  const body = { ...chunks[0] }
+  let body
   // The provider controls the indexes. A huge one would make a sparse array slow to walk.
   /** @type {Map<number, StreamChoice>} */
   const choices = new Map()
 
   for (const chunk of chunks) {
+    // The SDK passes through provider records that are not completion chunks.
+    if (!Array.isArray(chunk.choices)) continue
+
+    body ??= { ...chunk }
     body.usage = chunk.usage
     for (const choice of chunk.choices) {
       const oldChoice = choices.get(choice.index)
@@ -76,6 +80,8 @@ function constructResponseFromStreamedChunks (chunks, copyChoice, onChoice) {
     }
   }
 
+  if (!body) return
+
   body.choices = [...choices.values()].sort((a, b) => a.index - b.index)
   return body
 }
@@ -84,7 +90,7 @@ function constructResponseFromStreamedChunks (chunks, copyChoice, onChoice) {
  * Constructs the entire response from a stream of OpenAI completion chunks,
  * mainly combining the text choices of each chunk into a single string per choice.
  * @param {StreamChunk[]} chunks
- * @returns {StreamResponseBody}
+ * @returns {StreamResponseBody | undefined}
  */
 function constructCompletionResponseFromStreamedChunks (chunks) {
   return constructResponseFromStreamedChunks(chunks, choice => ({ ...choice }), (choice, oldChoice) => {
@@ -103,7 +109,7 @@ function constructCompletionResponseFromStreamedChunks (chunks) {
  * Constructs the entire response from a stream of OpenAI chat completion chunks,
  * mainly combining the text choices of each chunk into a single string per choice.
  * @param {StreamChunk[]} chunks
- * @returns {StreamResponseBody}
+ * @returns {StreamResponseBody | undefined}
  */
 function constructChatCompletionResponseFromStreamedChunks (chunks) {
   /** @type {Map<StreamChoice, Map<number, ToolCall>>} */

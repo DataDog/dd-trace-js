@@ -561,6 +561,69 @@ describe('integrations', () => {
           ])
         })
 
+        const recordsWithoutChoices = [
+          { id: 'ping', model: 'ping' },
+          { id: 'ping', model: 'ping', choices: null },
+          { id: 'ping', model: 'ping', choices: 'none' },
+        ]
+
+        async function assertNextRequestIsTraced () {
+          await readChunks(await createCannedChatStream([
+            chatChunk({ index: 0, delta: { role: 'assistant', content: 'Next' }, finish_reason: 'stop' }),
+          ]))
+
+          const { apmSpans, llmobsSpans } = await getEvents()
+          assert.strictEqual(apmSpans.length, 1)
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [{ role: 'assistant', content: 'Next' }])
+        }
+
+        for (const [position, index] of [['first', 0], ['in the middle', 1], ['last', 3]]) {
+          it(`skips records without choices that arrive ${position} and traces the next request`, async () => {
+            const chunks = [
+              chatChunk({ index: 0, delta: { role: 'assistant', content: 'Hel' } }),
+              chatChunk({ index: 0, delta: { content: 'lo' }, finish_reason: 'stop' }),
+              { ...chatChunk(), usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 } },
+            ]
+            chunks.splice(index, 0, ...recordsWithoutChoices)
+            const received = await readChunks(await createCannedChatStream(chunks))
+            assert.strictEqual(received.length, chunks.length)
+
+            const { apmSpans, llmobsSpans } = await getEvents()
+            assert.strictEqual(apmSpans[0].meta['openai.response.id'], 'chat')
+            assert.strictEqual(llmobsSpans[0].meta.model_name, 'gpt-4o')
+            assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [{ role: 'assistant', content: 'Hello' }])
+            assert.strictEqual(llmobsSpans[0].metrics.input_tokens, 1)
+            assert.strictEqual(llmobsSpans[0].metrics.output_tokens, 2)
+
+            await assertNextRequestIsTraced()
+          })
+        }
+
+        it('finishes a stream that only has records without choices and traces the next request', async () => {
+          await readChunks(await createCannedChatStream(recordsWithoutChoices))
+
+          const { apmSpans, llmobsSpans } = await getEvents()
+          assert.strictEqual(apmSpans[0].error, 0)
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [{ content: '', role: '' }])
+
+          await assertNextRequestIsTraced()
+        })
+
+        it('skips completion records without choices and traces the next request', async () => {
+          const chunk = { id: 'text', object: 'text_completion', model: 'gpt-3.5-turbo-instruct' }
+          await readChunks(await createCannedClient([
+            ...recordsWithoutChoices,
+            { ...chunk, choices: [{ index: 0, text: 'Hel' }] },
+            { ...chunk, choices: [{ index: 0, text: 'lo' }] },
+          ]).completions.create({ model: 'gpt-3.5-turbo-instruct', prompt: 'a', stream: true }))
+
+          const { llmobsSpans } = await getEvents()
+          assert.strictEqual(llmobsSpans[0].meta.model_name, 'gpt-3.5-turbo-instruct')
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [{ content: 'Hello', role: '' }])
+
+          await assertNextRequestIsTraced()
+        })
+
         it('records a choice with a very large index', async () => {
           await readChunks(await createCannedChatStream([
             chatChunk(
