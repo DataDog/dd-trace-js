@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { channel } = require('node:diagnostics_channel')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
 
@@ -921,6 +922,58 @@ describe('Plugin', function () {
 
         assert.strictEqual(await body, 'firstlast')
         await Promise.all([spanFinished, traceReceived])
+      })
+
+      it('should ignore proxy CONNECT requests while waiting for the response body', async () => {
+        let endResponse
+        const app = express()
+
+        app.get('/stream', (req, res) => {
+          endResponse = () => res.end('last')
+          res.write('first')
+        })
+
+        const url = await listen(app)
+        const requestCreate = channel('undici:request:create')
+        let proxyConnects = 0
+        // Undici also publishes its auxiliary proxy CONNECT tunnel on the same channel and store.
+        const publishProxyConnect = ({ request }) => {
+          if (request.method === 'CONNECT') {
+            proxyConnects++
+          } else {
+            queueMicrotask(() => requestCreate.publish({ request: { method: 'CONNECT' } }))
+          }
+        }
+
+        requestCreate.subscribe(publishProxyConnect)
+        let res
+        try {
+          res = await fetch(`${url}/stream`)
+        } finally {
+          requestCreate.unsubscribe(publishProxyConnect)
+        }
+
+        assert.strictEqual(proxyConnects, 1)
+        assert.strictEqual(finished, false, 'should keep the span open after headers')
+
+        const traceReceived = agent.assertFirstTraceSpan({
+          error: 0,
+          meta: {
+            component: 'fetch',
+            'http.status_code': '200',
+          },
+        })
+        try {
+          const body = res.text()
+
+          endResponse()
+
+          assert.strictEqual(await body, 'firstlast')
+          assert.strictEqual(finished, true, 'should finish the span when the response body completes')
+          await traceReceived
+        } finally {
+          traceReceived.cancel()
+        }
       })
     })
 

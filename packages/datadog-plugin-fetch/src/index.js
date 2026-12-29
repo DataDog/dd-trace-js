@@ -6,6 +6,36 @@ const { dsmBase64Name, readDsmBase64 } = require('../../dd-trace/src/carrier')
 
 const legacyStorage = storage('legacy')
 
+/**
+ * @typedef {object} FetchStore
+ * @property {import('../../..').Span} span
+ * @property {boolean} [skipUndici]
+ *
+ * @typedef {object} FetchContext
+ * @property {FetchStore} currentStore
+ * @property {unknown} [error]
+ * @property {FetchCall} [nativeCall]
+ * @property {unknown} [result]
+ * @property {import('../../..').Span} span
+ * @property {FetchCall} [waitingForCall]
+ *
+ * @typedef {object} FetchCall
+ * @property {FetchContext} ctx
+ * @property {boolean} done
+ * @property {boolean} finished
+ * @property {Error} [error]
+ *
+ * @typedef {object} FetchRequest
+ * @property {string} [method]
+ *
+ * @typedef {object} FetchRequestEvent
+ * @property {FetchRequest} [request]
+ *
+ * @typedef {object} FetchRequestErrorEvent
+ * @property {FetchRequest} [request]
+ * @property {Error} [error]
+ */
+
 class FetchPlugin extends HttpClientPlugin {
   static id = 'fetch'
   static prefix = 'tracing:apm:fetch:request'
@@ -57,12 +87,15 @@ class FetchPlugin extends HttpClientPlugin {
   }
 
   error (ctx) {
+    this.#callsByStore.delete(ctx.currentStore)
     if (ctx.error.name === 'AbortError') return
     return super.error(ctx)
   }
 
   asyncEnd (ctx) {
     ctx.res = ctx.result
+    // The request is already selected once fetch() settles, so late diagnostic events don't need this lookup.
+    this.#callsByStore.delete(ctx.currentStore)
 
     // A rejected fetch ends here. A fulfilled one may still be receiving its response body.
     if (ctx.error) return this.finish(ctx)
@@ -75,8 +108,13 @@ class FetchPlugin extends HttpClientPlugin {
     ctx.waitingForCall = call
   }
 
-  #onNativeRequestCreate ({ request }) {
-    if (!request) return
+  /**
+   * @param {FetchRequestEvent} event
+   */
+  #onNativeRequestCreate (event) {
+    const { request } = event
+    // Proxy tunnels emit an auxiliary CONNECT request under the same store. It is not the fetch request itself.
+    if (!request || request.method?.toUpperCase() === 'CONNECT') return
 
     const store = legacyStorage.getStore()
     const ctx = store && this.#callsByStore.get(store)
@@ -88,15 +126,27 @@ class FetchPlugin extends HttpClientPlugin {
     ctx.nativeCall = call
   }
 
-  #onNativeRequestTrailers ({ request }) {
-    this.#onNativeRequestFinished(request)
+  /**
+   * @param {FetchRequestEvent} event
+   */
+  #onNativeRequestTrailers (event) {
+    this.#onNativeRequestFinished(event.request)
   }
 
-  #onNativeRequestError ({ request, error }) {
-    this.#onNativeRequestFinished(request, error)
+  /**
+   * @param {FetchRequestErrorEvent} event
+   */
+  #onNativeRequestError (event) {
+    this.#onNativeRequestFinished(event.request, event.error)
   }
 
+  /**
+   * @param {FetchRequest} [request]
+   * @param {Error} [error]
+   */
   #onNativeRequestFinished (request, error) {
+    if (!request) return
+
     const call = this.#callsByRequest.get(request)
     if (!call) return
 
@@ -109,6 +159,9 @@ class FetchPlugin extends HttpClientPlugin {
     }
   }
 
+  /**
+   * @param {FetchCall} call
+   */
   #finishNativeCall (call) {
     if (call.finished) return
     call.finished = true
