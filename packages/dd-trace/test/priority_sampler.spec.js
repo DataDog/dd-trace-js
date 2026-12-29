@@ -20,6 +20,7 @@ const {
   SAMPLING_MECHANISM_APPSEC,
   SAMPLING_MECHANISM_AI_GUARD,
   SAMPLING_KNUTH_RATE,
+  TRACE_SOURCE_PROPAGATION_KEY,
 } = require('../src/constants')
 const { AI_GUARD, ASM } = require('../src/standalone/product')
 
@@ -742,24 +743,93 @@ describe('PrioritySampler', () => {
       assert.strictEqual(context._sampling.mechanism, SAMPLING_MECHANISM_MANUAL)
     })
 
-    it('should override previous priority but mantain previous decision maker tag', () => {
+    it('should override previous priority and decision maker tag', () => {
       prioritySampler.sample(span)
 
       prioritySampler.setPriority(span, USER_KEEP, ASM)
 
       assert.strictEqual(context._sampling.priority, USER_KEEP)
       assert.strictEqual(context._sampling.mechanism, SAMPLING_MECHANISM_APPSEC)
+      assert.strictEqual(context._trace.tags[DECISION_MAKER_KEY], '-5')
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], '02')
+    })
+
+    it('should set _dd.p.dm and _dd.p.ts when AI Guard keeps a trace with no prior decision', () => {
+      prioritySampler.setPriority(span, USER_KEEP, AI_GUARD)
+
+      assert.strictEqual(context._sampling.priority, USER_KEEP)
+      assert.strictEqual(context._sampling.mechanism, SAMPLING_MECHANISM_AI_GUARD)
+      assert.strictEqual(context._trace.tags[DECISION_MAKER_KEY], '-13')
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], '20')
+    })
+
+    it('should replace an upstream _dd.p.dm and set _dd.p.ts when AI Guard keeps a trace', () => {
+      context._sampling.priority = AUTO_KEEP
+      context._trace.tags[DECISION_MAKER_KEY] = '-0'
+
+      prioritySampler.setPriority(span, USER_KEEP, AI_GUARD)
+
+      assert.strictEqual(context._sampling.priority, USER_KEEP)
+      assert.strictEqual(context._sampling.mechanism, SAMPLING_MECHANISM_AI_GUARD)
+      assert.strictEqual(context._trace.tags[DECISION_MAKER_KEY], '-13')
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], '20')
+    })
+
+    it('should replace a local auto-sampling _dd.p.dm and set _dd.p.ts when AI Guard keeps a trace', () => {
+      prioritySampler.sample(span)
       assert.strictEqual(context._trace.tags[DECISION_MAKER_KEY], '-0')
+
+      prioritySampler.setPriority(span, USER_KEEP, AI_GUARD)
+
+      assert.strictEqual(context._sampling.priority, USER_KEEP)
+      assert.strictEqual(context._sampling.mechanism, SAMPLING_MECHANISM_AI_GUARD)
+      assert.strictEqual(context._trace.tags[DECISION_MAKER_KEY], '-13')
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], '20')
+    })
+
+    it('should replace an earlier ASM _dd.p.dm and combine _dd.p.ts bits when AI Guard keeps a trace', () => {
+      prioritySampler.setPriority(span, USER_KEEP, ASM)
+      assert.strictEqual(context._trace.tags[DECISION_MAKER_KEY], '-5')
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], '02')
+
+      prioritySampler.setPriority(span, USER_KEEP, AI_GUARD)
+
+      assert.strictEqual(context._sampling.priority, USER_KEEP)
+      assert.strictEqual(context._sampling.mechanism, SAMPLING_MECHANISM_AI_GUARD)
+      assert.strictEqual(context._trace.tags[DECISION_MAKER_KEY], '-13')
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], '22')
+    })
+
+    it('should not set _dd.p.ts when product is not provided', () => {
+      prioritySampler.setPriority(span, USER_KEEP)
+
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], undefined)
+    })
+
+    it('should not set _dd.p.ts on invalid priorities', () => {
+      prioritySampler.setPriority(span, 42, AI_GUARD)
+
+      assert.strictEqual(context._sampling.priority, undefined)
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], undefined)
+    })
+
+    it('should not set _dd.p.ts when priority is a reject', () => {
+      prioritySampler.setPriority(span, USER_REJECT, AI_GUARD)
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], undefined)
+
+      prioritySampler.setPriority(span, AUTO_REJECT, ASM)
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], undefined)
     })
 
     it('should ignore noop spans', () => {
       context._trace.started[0] = undefined // noop
 
-      prioritySampler.setPriority(span, USER_KEEP, SAMPLING_MECHANISM_APPSEC)
+      prioritySampler.setPriority(span, USER_KEEP, ASM)
 
       assert.strictEqual(context._sampling.priority, undefined)
       assert.strictEqual(context._sampling.mechanism, undefined)
       assert.strictEqual(context._trace.tags[DECISION_MAKER_KEY], undefined)
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], undefined)
     })
   })
 

@@ -27,7 +27,13 @@ const telemetryMetrics = require('../../src/telemetry/metrics')
 const aiguardMetrics = telemetryMetrics.manager.namespace('ai_guard')
 const { USER_KEEP } = require('../../../../ext/priority')
 const { HTTP_CLIENT_IP, NETWORK_CLIENT_IP } = require('../../../../ext/tags')
-const { SAMPLING_MECHANISM_AI_GUARD, DECISION_MAKER_KEY } = require('../../src/constants')
+const {
+  SAMPLING_MECHANISM_AI_GUARD,
+  DECISION_MAKER_KEY,
+  TRACE_SOURCE_PROPAGATION_KEY,
+} = require('../../src/constants')
+const { keepTrace } = require('../../src/priority_sampler')
+const { ASM } = require('../../src/standalone/product')
 const {
   EVENT_TAG_KEY,
   SOURCE_SDK,
@@ -1884,12 +1890,21 @@ describe('AIGuard SDK', () => {
   }
 
   describe('manual keep on root span', () => {
-    const assertRootSpanKept = async () => {
+    const assertRootSpanKept = async (expectedTraceSource = '20') => {
       await agent.assertSomeTraces(traces => {
         const rootSpan = traces[0][0]
         assert.strictEqual(rootSpan.metrics._sampling_priority_v1, USER_KEEP)
         assert.strictEqual(rootSpan.meta[DECISION_MAKER_KEY], `-${SAMPLING_MECHANISM_AI_GUARD}`)
+        assert.strictEqual(rootSpan.meta[TRACE_SOURCE_PROPAGATION_KEY], expectedTraceSource)
       })
+    }
+
+    const assertPropagatedHeaders = (carrier, expectedTraceSource = '20') => {
+      assert.strictEqual(carrier['x-datadog-sampling-priority'], '2')
+      assert.match(carrier['x-datadog-tags'], /(^|,)_dd\.p\.dm=-13(,|$)/)
+      assert.match(carrier['x-datadog-tags'], new RegExp(`(^|,)_dd\\.p\\.ts=${expectedTraceSource}(,|$)`))
+      assert.match(carrier.tracestate, /dd=[^,]*t\.dm:-13/)
+      assert.match(carrier.tracestate, new RegExp(`dd=[^,]*t\\.ts:${expectedTraceSource}`))
     }
 
     it('sets USER_KEEP on root span after ALLOW evaluation', async () => {
@@ -1953,6 +1968,82 @@ describe('AIGuard SDK', () => {
       })
 
       await assertRootSpanKept()
+    })
+
+    it('propagates _dd.p.dm=-13 and _dd.p.ts=20 with no prior decision', async () => {
+      mockRequest({
+        body: { data: { attributes: { action: 'ALLOW', reason: 'OK', tags: [], is_blocking_enabled: false } } },
+      })
+
+      const carrier = {}
+      await tracer.trace('root', async span => {
+        await aiguard.evaluate(prompt)
+        tracer.inject(span, 'http_headers', carrier)
+      })
+
+      assertPropagatedHeaders(carrier, '20')
+      await assertRootSpanKept('20')
+    })
+
+    it('replaces upstream _dd.p.dm=-0 and propagates _dd.p.dm=-13 and _dd.p.ts=20', async () => {
+      mockRequest({
+        body: { data: { attributes: { action: 'ALLOW', reason: 'OK', tags: [], is_blocking_enabled: false } } },
+      })
+
+      const parent = tracer.extract('http_headers', {
+        'x-datadog-trace-id': '123',
+        'x-datadog-parent-id': '456',
+        'x-datadog-sampling-priority': '1',
+        'x-datadog-tags': '_dd.p.dm=-0',
+        traceparent: '00-0000000000000000000000000000007b-00000000000001c8-01',
+        tracestate: 'dd=s:1;t.dm:-0',
+      })
+      const carrier = {}
+      await tracer.trace('root', { childOf: parent }, async span => {
+        await aiguard.evaluate(prompt)
+        tracer.inject(span, 'http_headers', carrier)
+      })
+
+      assertPropagatedHeaders(carrier, '20')
+      await assertRootSpanKept('20')
+    })
+
+    it('replaces earlier outgoing call _dd.p.dm=-0 and propagates _dd.p.dm=-13 and _dd.p.ts=20', async () => {
+      mockRequest({
+        body: { data: { attributes: { action: 'ALLOW', reason: 'OK', tags: [], is_blocking_enabled: false } } },
+      })
+
+      const firstCarrier = {}
+      const secondCarrier = {}
+      await tracer.trace('root', async span => {
+        tracer.inject(span, 'http_headers', firstCarrier)
+        assert.match(firstCarrier['x-datadog-tags'], /(^|,)_dd\.p\.dm=-0(,|$)/)
+
+        await aiguard.evaluate(prompt)
+
+        tracer.inject(span, 'http_headers', secondCarrier)
+      })
+
+      assertPropagatedHeaders(secondCarrier, '20')
+      await assertRootSpanKept('20')
+    })
+
+    it('replaces earlier ASM _dd.p.dm=-5 and combines _dd.p.ts bits into 22', async () => {
+      mockRequest({
+        body: { data: { attributes: { action: 'ALLOW', reason: 'OK', tags: [], is_blocking_enabled: false } } },
+      })
+
+      const carrier = {}
+      await tracer.trace('root', async span => {
+        keepTrace(span, ASM)
+
+        await aiguard.evaluate(prompt)
+
+        tracer.inject(span, 'http_headers', carrier)
+      })
+
+      assertPropagatedHeaders(carrier, '22')
+      await assertRootSpanKept('22')
     })
   })
 })
