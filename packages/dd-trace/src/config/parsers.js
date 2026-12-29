@@ -34,6 +34,22 @@ function toCase (value, methodName) {
   return value[methodName]()
 }
 
+/**
+ * Transforms the patterns of a sampling rule's `tags` and keeps its tag names as written.
+ *
+ * @param {unknown} tags
+ */
+function transformTagPatterns (tags) {
+  if (typeof tags !== 'object' || tags === null || Array.isArray(tags) || isRegExp(tags)) {
+    return transformers.toCamelCase(tags)
+  }
+
+  // `Object.fromEntries` defines own properties, so a tag named `__proto__` is kept as well.
+  return Object.fromEntries(
+    Object.entries(tags).map(([name, pattern]) => [name, transformers.toCamelCase(pattern)])
+  )
+}
+
 const transformers = {
   setGRPCRange (value) {
     if (value == null) {
@@ -90,7 +106,10 @@ const transformers = {
       const result = {}
       for (const [key, innerValue] of Object.entries(value)) {
         const camelCaseKey = key.replaceAll(/_(\w)/g, (_, letter) => letter.toUpperCase())
-        result[camelCaseKey] = transformers.toCamelCase(innerValue)
+        // Tag names are user data, so `http.status_code` must not become `http.statusCode`.
+        result[camelCaseKey] = key === 'tags'
+          ? transformTagPatterns(innerValue)
+          : transformers.toCamelCase(innerValue)
       }
       return result
     }
