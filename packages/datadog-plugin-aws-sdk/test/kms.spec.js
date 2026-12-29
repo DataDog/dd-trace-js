@@ -18,6 +18,7 @@ describe('KMS peer attribution', () => {
       const env = {
         ...process.env,
         DD_TRACE_EXPERIMENTAL_EXPORTER: 'agent',
+        DD_TRACE_PEER_SERVICE_MAPPING: serverless && schema === 'v1' ? 'localhost:my-kms' : '',
         DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: schema,
         DD_TRACE_STARTUP_LOGS: 'false',
         MOCHA_RUN_FILE_CONFIG: JSON.stringify({ reporter: 'dot' }),

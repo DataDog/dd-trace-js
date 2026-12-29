@@ -21,11 +21,11 @@ class Default extends BaseAwsSdkPlugin {
       if (!ctx.kmsPeerStore) return
 
       ctx.currentStore.span.setTag('peer.service', hostname)
-      ctx.kmsPeerStore.peerHostname = hostname
+      ctx.kmsPeerStore.peerServiceFallback = hostname
     })
 
     this.addSub('apm:aws:request:complete:aws', ({ kmsPeerStore }) => {
-      if (kmsPeerStore) delete kmsPeerStore.peerHostname
+      if (kmsPeerStore) delete kmsPeerStore.peerServiceFallback
     })
   }
 

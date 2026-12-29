@@ -1,7 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { once } = require('node:events')
+const { EventEmitter, once } = require('node:events')
 const http = require('node:http')
 
 const { channel } = require('dc-polyfill')
@@ -9,6 +9,7 @@ const { after, before, describe, it } = require('mocha')
 const { satisfies } = require('semver')
 
 const agent = require('../../../dd-trace/test/plugins/agent')
+const httpRequest = require('../../../dd-trace/test/setup/helpers/http-client')
 const { callViaCallback, callViaPromise, withAwsSdkVersions } = require('../spec_helpers')
 
 const isLambda = process.env.AWS_LAMBDA_FUNCTION_NAME !== undefined
@@ -30,14 +31,16 @@ describe('Plugin', () => {
       let AWS
       let server
       let failuresRemaining = 0
+      let beforeResponse
       const clients = []
 
       before(async () => {
         await agent.load(['aws-sdk', 'http'], [{}, { server: false }])
         AWS = require(`../../../../versions/${moduleName}@${version}`).get()
 
-        server = http.createServer((request, response) => {
+        server = http.createServer(async (request, response) => {
           request.resume()
+          if (beforeResponse) await beforeResponse(request)
           if (failuresRemaining > 0) {
             failuresRemaining--
             response.writeHead(500, responseHeaders)
@@ -112,15 +115,47 @@ describe('Plugin', () => {
 
       it('uses the same peer for the SDK span and both transport attempts on retry', async () => {
         const client = createClient({
-          endpoint: `http://127.0.0.1:${server.address().port}`,
+          endpoint: `http://localhost:${server.address().port}`,
           maxAttempts: 2,
           maxRetries: 1,
         })
         failuresRemaining = 1
 
-        const trace = expectKmsTrace('127.0.0.1', ['200', '500'])
+        const trace = expectKmsTrace('localhost', ['200', '500'])
         await Promise.all([trace, callViaPromise(client, 'decrypt', decryptInput)])
         assert.strictEqual(failuresRemaining, 0)
+      })
+
+      it('preserves the peer of an unrelated HTTP call in flight alongside KMS', async () => {
+        const port = server.address().port
+        const client = createClient({ endpoint: `http://localhost:${port}` })
+        const gate = new EventEmitter()
+        const kmsStarted = once(gate, 'kms-started')
+        const releaseKms = once(gate, 'release-kms')
+        beforeResponse = request => {
+          if (request.url === '/unrelated') return kmsStarted
+          gate.emit('kms-started')
+          return releaseKms
+        }
+
+        try {
+          const calls = Promise.resolve().then(() => Promise.all([
+            callViaPromise(client, 'decrypt', decryptInput),
+            httpRequest.get(`http://127.0.0.1:${port}/unrelated`).finally(() => gate.emit('release-kms')),
+          ]))
+          await Promise.all([
+            calls,
+            expectKmsTrace('localhost', ['200'], () => calls),
+            agent.assertSomeTraces(traces => {
+              const span = traces.flat().find(span => span.meta['http.url']?.endsWith('/unrelated'))
+              assert.ok(span, 'missing unrelated HTTP span')
+              assert.strictEqual(span.meta['peer.service'], isNamingSchemaV1 ? '127.0.0.1' : undefined)
+            }, { operation: () => calls }),
+          ])
+        } finally {
+          gate.emit('release-kms')
+          beforeResponse = undefined
+        }
       })
 
       if (supportsCachedMiddleware) {
@@ -158,6 +193,8 @@ describe('Plugin', () => {
 })
 
 function expectKmsTrace (hostname, statuses, operation) {
+  const remappedFrom = isNamingSchemaV1 && hostname === 'localhost' ? hostname : undefined
+  const peerService = remappedFrom ? 'my-kms' : hostname
   return agent.assertSomeTraces(traces => {
     const trace = traces.find(trace => trace.some(span => {
       return span.name === httpSpanName && span.meta['out.host'] === hostname
@@ -169,7 +206,8 @@ function expectKmsTrace (hostname, statuses, operation) {
     assert.strictEqual(kmsSpan.name, kmsSpanName)
     assert.strictEqual(kmsSpan.resource, 'decrypt')
     assert.strictEqual(kmsSpan.meta['aws.operation'], 'decrypt')
-    assert.strictEqual(kmsSpan.meta['peer.service'], hostname)
+    assert.strictEqual(kmsSpan.meta['peer.service'], peerService)
+    assert.strictEqual(kmsSpan.meta['_dd.peer.service.remapped_from'], remappedFrom)
 
     const transports = trace.filter(span => span.name === httpSpanName)
     const directTransport = transports.find(span => span.parent_id === kmsSpan.span_id)
@@ -178,7 +216,8 @@ function expectKmsTrace (hostname, statuses, operation) {
     for (const span of transports) {
       // AWS SDK v2 retries can run under the preceding HTTP attempt's context.
       assert.ok(span.parent_id === kmsSpan.span_id || span.parent_id === directTransport.span_id)
-      assert.strictEqual(span.meta['peer.service'], hostname)
+      assert.strictEqual(span.meta['peer.service'], peerService)
+      assert.strictEqual(span.meta['_dd.peer.service.remapped_from'], remappedFrom)
     }
   }, { operation })
 }

@@ -13,6 +13,8 @@ const sqsConsumerHandlerStart = channel('apm:aws:sqs:handler:start')
 
 /** @type {import('node:async_hooks').AsyncLocalStorage<object> | undefined} */
 let kmsRequestStorage
+/** @type {ReturnType<typeof import('../../datadog-core').storage> | undefined} */
+let kmsPeerStorage
 
 // Resource identifiers that already match the channel-suffix slug. Anything
 // else falls back to `'aws'`. Hoisted out of the per-call hot path so we
@@ -134,7 +136,8 @@ function wrapRequest (send) {
       cbExists,
     }
 
-    if (serviceIdentifier === 'kms' && kmsEndpointChannel.hasSubscribers) {
+    const trackKmsEndpoint = serviceIdentifier === 'kms' && kmsEndpointChannel.hasSubscribers
+    if (trackKmsEndpoint) {
       // The SDK resolves the endpoint before signing and signs each retry before sending it.
       this.on('sign', () => {
         const hostname = this.httpRequest?.endpoint?.hostname
@@ -151,9 +154,14 @@ function wrapRequest (send) {
     })
 
     if (cbExists) {
-      return channels.start.runStores(ctx, send, this, wrapCb(cb, channels, ctx))
+      const wrappedCb = wrapCb(cb, channels, ctx)
+      return trackKmsEndpoint
+        ? withKmsPeerScope(() => channels.start.runStores(ctx, send, this, wrappedCb))
+        : channels.start.runStores(ctx, send, this, wrappedCb)
     }
-    return channels.start.runStores(ctx, send, this)
+    return trackKmsEndpoint
+      ? withKmsPeerScope(() => channels.start.runStores(ctx, send, this))
+      : channels.start.runStores(ctx, send, this)
   }
 }
 
@@ -174,6 +182,17 @@ function getKmsRequestStorage () {
     kmsRequestStorage = new AsyncLocalStorage()
   }
   return kmsRequestStorage
+}
+
+/**
+ * @template T
+ * @param {() => T} runRequest
+ * @returns {T}
+ */
+function withKmsPeerScope (runRequest) {
+  kmsPeerStorage ??= require('../../datadog-core').storage('peerServerless')
+  // Scope the start subscribers' enterWith as well as the SDK's asynchronous work.
+  return kmsPeerStorage.run({}, runRequest)
 }
 
 function wrapSmithySend (send) {
@@ -242,7 +261,7 @@ function wrapSmithySend (send) {
       cbExists,
     }
 
-    return channels.start.runStores(ctx, () => {
+    const runRequest = () => {
       // Resolve region tags independently; send reports provider failures through its promise or callback.
       this.config.region().then(region => {
         ctx.region = region
@@ -282,7 +301,10 @@ function wrapSmithySend (send) {
           throw error
         }
       )
-    })
+    }
+    return endpointStorage
+      ? withKmsPeerScope(() => channels.start.runStores(ctx, runRequest))
+      : channels.start.runStores(ctx, runRequest)
   }
 }
 
