@@ -8,6 +8,7 @@ const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
 const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { breakThen, unbreakThen } = require('../../dd-trace/test/plugins/helpers')
+const httpRequest = require('../../dd-trace/test/setup/helpers/http-client')
 const { withNamingSchema, withPeerService, withVersions } = require('../../dd-trace/test/setup/mocha')
 const { expectedSchema, rawExpectedSchema } = require('./naming')
 describe('Plugin', () => {
@@ -57,6 +58,40 @@ describe('Plugin', () => {
             index: 'logstash-2000.01.01',
             body: {},
           })
+        })
+
+        describe('with a per-request ID in the path', () => {
+          const id = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d'
+
+          // The update API auto-creates its index, and its unassigned replica would keep the single-node test
+          // cluster yellow. Delete it without the traced client so no span leaks into later assertions.
+          after(() => httpRequest.delete('http://127.0.0.1:9201/updates', { validateStatus: null }))
+
+          for (const { name, resource, request } of [
+            {
+              name: 'document ID',
+              resource: 'GET /logstash-?.?.?/_doc/?',
+              request: () => client.get({ index: 'logstash-2000.01.01', id }),
+            },
+            {
+              name: 'document ID on update',
+              resource: 'POST /updates/_update/?',
+              request: () => client.update({ index: 'updates', id, body: { doc: {} } }),
+            },
+            {
+              name: 'task ID',
+              resource: 'GET /_tasks/?',
+              request: () => client.tasks.get({ task_id: `${id}:1` }),
+            },
+          ]) {
+            it(`should replace the ${name} in the resource name`, async () => {
+              await Promise.all([
+                agent.assertFirstTraceSpan({ resource }, { spanResourceMatch: /\/_(?:doc|update|tasks)\// }),
+                // The ID does not exist, so the request is expected to fail after the span is created.
+                request().catch(() => {}),
+              ])
+            })
+          }
         })
 
         it('should set the correct tags', done => {
