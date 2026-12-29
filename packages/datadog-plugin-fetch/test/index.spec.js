@@ -774,6 +774,25 @@ describe('Plugin', function () {
         return new Promise(resolve => { onFinish = resolve })
       }
 
+      async function startStream (app) {
+        const url = await listen(app)
+        let request
+        const requestCreate = channel('undici:request:create')
+        const captureRequest = (event) => {
+          if (event.request.method !== 'CONNECT') {
+            request = event.request
+          }
+        }
+
+        requestCreate.subscribe(captureRequest)
+        try {
+          const res = await fetch(`${url}/stream`)
+          return { request, res }
+        } finally {
+          requestCreate.unsubscribe(captureRequest)
+        }
+      }
+
       it('should keep the span open until the response body completes', async () => {
         let endResponse
         const app = express()
@@ -973,6 +992,69 @@ describe('Plugin', function () {
           await traceReceived
         } finally {
           traceReceived.cancel()
+        }
+      })
+
+      it('should process terminal diagnostics published under a noop store', async () => {
+        const app = express()
+
+        app.get('/stream', (req, res) => {
+          res.write('first')
+        })
+
+        const { request, res } = await startStream(app)
+
+        assert.ok(request, 'should capture the undici request')
+        assert.strictEqual(finished, false, 'should keep the span open after headers')
+
+        const traceReceived = agent.assertFirstTraceSpan({
+          error: 0,
+          meta: {
+            component: 'fetch',
+            'http.status_code': '200',
+          },
+        })
+        try {
+          // A reused keep-alive socket publishes terminal events under the store of the fetch that opened it,
+          // which is a noop store when that fetch was skipped.
+          storage('legacy').run({ noop: true }, () => {
+            channel('undici:request:trailers').publish({ request })
+          })
+
+          assert.strictEqual(finished, true, 'should finish the span when the response body completes')
+          await traceReceived
+        } finally {
+          traceReceived.cancel()
+          await res.body.cancel().catch(() => {})
+        }
+      })
+
+      it('should process terminal errors published under a noop store', async () => {
+        const app = express()
+
+        app.get('/stream', (req, res) => {
+          res.write('first')
+        })
+
+        const { request, res } = await startStream(app)
+
+        assert.ok(request, 'should capture the undici request')
+        assert.strictEqual(finished, false, 'should keep the span open after headers')
+
+        const traceReceived = agent.assertFirstTraceSpan(span => {
+          assert.strictEqual(span.error, 1)
+          assert.strictEqual(span.meta['http.status_code'], '200')
+        })
+        try {
+          storage('legacy').run({ noop: true }, () => {
+            channel('undici:request:error').publish({ request, error: new Error('stream failed') })
+          })
+
+          assert.strictEqual(finished, true, 'should finish the span when the response body fails')
+          await traceReceived
+        } finally {
+          traceReceived.cancel()
+          await res.body.cancel().catch(() => {})
         }
       })
     })

@@ -124,4 +124,35 @@ describe('Plugin', () => {
     channel('apm:noopAware:start').publish({ outside: 'again' })
     sinon.assert.calledOnce(handler)
   })
+
+  it('should allow subscribers to opt out of noop suppression', () => {
+    const handler = sinon.spy()
+
+    class NoopOptOutPlugin extends Plugin {
+      static id = 'noopOptOut'
+
+      constructor () {
+        super()
+        this.addSub('apm:noopOptOut:start', handler, { allowNoop: true })
+      }
+    }
+
+    plugin = new NoopOptOutPlugin()
+    plugin.configure({ enabled: true })
+
+    channel('apm:noopOptOut:start').publish({ outside: true })
+    sinon.assert.calledOnce(handler)
+    handler.resetHistory()
+
+    storage('legacy').run({ noop: true }, () => {
+      channel('apm:noopOptOut:start').publish({ inside: true })
+    })
+    sinon.assert.calledOnce(handler)
+
+    plugin.configure({ enabled: false })
+    storage('legacy').run({ noop: true }, () => {
+      channel('apm:noopOptOut:start').publish({ disabled: true })
+    })
+    sinon.assert.calledOnce(handler)
+  })
 })

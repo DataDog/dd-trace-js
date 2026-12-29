@@ -27,10 +27,16 @@ const legacyStorage = storage('legacy')
  */
 
 class Subscription {
-  constructor (event, handler) {
+  /**
+   * @param {string} event Diagnostic channel name.
+   * @param {(message: unknown, name: string) => unknown} handler Message handler.
+   * @param {object} [options]
+   * @param {boolean} [options.allowNoop] Invoke the handler even while a noop store is active.
+   */
+  constructor (event, handler, { allowNoop = false } = {}) {
     this._channel = dc.channel(event)
     this._handler = (message, name) => {
-      if (!legacyStorage.getHandle()?.noop) {
+      if (allowNoop || !legacyStorage.getHandle()?.noop) {
         handler(message, name)
       }
     }
@@ -112,8 +118,10 @@ module.exports = class Plugin {
    * @template T
    * @param {string} channelName Diagnostic channel name.
    * @param {(message: T, name: string) => unknown} handler Handler invoked on messages.
+   * @param {object} [options]
+   * @param {boolean} [options.allowNoop] Invoke the handler even while a noop store is active.
    */
-  addSub (channelName, handler) {
+  addSub (channelName, handler, options) {
     const wrappedHandler = (message, name) => {
       try {
         return handler.call(this, message, name)
@@ -123,7 +131,7 @@ module.exports = class Plugin {
         this.configure(false)
       }
     }
-    this._subscriptions.push(new Subscription(channelName, wrappedHandler))
+    this._subscriptions.push(new Subscription(channelName, wrappedHandler, options))
   }
 
   /**

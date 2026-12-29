@@ -52,8 +52,10 @@ class FetchPlugin extends HttpClientPlugin {
     this.#callsByRequest = new WeakMap()
 
     this.addSub('undici:request:create', this.#onNativeRequestCreate.bind(this))
-    this.addSub('undici:request:trailers', this.#onNativeRequestTrailers.bind(this))
-    this.addSub('undici:request:error', this.#onNativeRequestError.bind(this))
+    // Terminal events are published from the socket's async context. A connection opened by an earlier fetch
+    // under a noop store emits them in that store, so correlate these events by request instead of store.
+    this.addSub('undici:request:trailers', this.#onNativeRequestTrailers.bind(this), { allowNoop: true })
+    this.addSub('undici:request:error', this.#onNativeRequestError.bind(this), { allowNoop: true })
   }
 
   bindStart (ctx) {
