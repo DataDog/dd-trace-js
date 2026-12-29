@@ -40,6 +40,25 @@ jobs:
         with:
           id: ${{ github.job }}
 
+  rolldown:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/node/oldest-maintenance-lts
+      - uses: ./.github/actions/install
+      - run: npm run test:rolldown:ci
+      - uses: ./.github/actions/node/latest
+      - run: npm run test:rolldown:ci
+      - uses: ./.github/actions/coverage
+        with:
+          flags: platform-rolldown
+      - uses: ./.github/actions/upload-junit-artifacts
+        if: "!cancelled()"
+        with:
+          id: ${{ github.job }}
+
   turbopack:
     runs-on: ubuntu-latest
     permissions:
@@ -752,6 +771,37 @@ jobs:
       - uses: ./.github/actions/coverage
         with:
           flags: instrumentations-integration-esbuild-${{ matrix.esbuild_version }}-${{ matrix.version }}
+      - uses: ./.github/actions/upload-junit-artifacts
+        if: "!cancelled()"
+        with:
+          id: ${{ github.job }}-${{ strategy.job-index }}
+
+  integration-rolldown:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Rolldown requires Node.js ^20.19.0 || >=22.12.0.
+        include:
+          - version: maintenance
+          - version: active
+          - version: latest
+          # The oldest version defining `__dirname` and `__filename` for bundled CommonJS modules in ESM output.
+          - version: active
+            rolldown_version: '1.3.2'
+    name: ${{ github.workflow }} / integration-rolldown (node-${{ matrix.version }}${{ matrix.rolldown_version && format(', rolldown-{0}', matrix.rolldown_version) || '' }})
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/node
+        with:
+          version: ${{ matrix.version }}
+      - uses: ./.github/actions/install
+      # Rolldown bundles dd-trace into a single file with the application, like webpack, so coverage is not collected.
+      - run: npm run test:integration:rolldown
+        env:
+          ROLLDOWN_PLUGIN_TEST_VERSION: ${{ matrix.rolldown_version }}
       - uses: ./.github/actions/upload-junit-artifacts
         if: "!cancelled()"
         with:
