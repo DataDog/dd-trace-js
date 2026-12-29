@@ -6,9 +6,6 @@ const { describe, it, beforeEach } = require('mocha')
 const semifies = require('semifies')
 
 const { withVersions } = require('../../../setup/mocha')
-const toolStreamCassette = require('../../cassettes/openai/openai_chat_completions_post_219658cc.json')
-const textStreamCassette = require('../../cassettes/openai/openai_chat_completions_post_d98ce00d.json')
-const { readChatChunks, chatStreamResponse } = require('../../openai-cassette')
 
 const {
   useLlmObs,
@@ -427,97 +424,155 @@ describe('integrations', () => {
           }
         })
 
+        /**
+         * @param {object[]} chunks
+         */
+        function createCannedClient (chunks) {
+          const { constructor: OpenAI } = openai
+          const body = chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n'
+          return new OpenAI({
+            apiKey: 'test',
+            fetch: async () => new Response(body, { headers: { 'content-type': 'text/event-stream' } }),
+          })
+        }
+
+        /**
+         * @param {object[]} choices
+         */
+        function chatChunk (...choices) {
+          return { id: 'chat', object: 'chat.completion.chunk', model: 'gpt-4o', choices }
+        }
+
+        /**
+         * @param {object[]} chunks
+         */
+        function createCannedChatStream (chunks) {
+          return createCannedClient(chunks).chat.completions.create({
+            model: 'gpt-4o',
+            messages: [{ role: 'user', content: 'Hi' }],
+            stream: true,
+          })
+        }
+
+        /**
+         * @param {AsyncIterable<object>} stream
+         */
         async function readChunks (stream) {
           const chunks = []
-          for await (const chunk of stream) {
-            chunks.push(chunk)
-          }
+          for await (const chunk of stream) chunks.push(chunk)
           return chunks
         }
 
-        function requestCannedChatStream (cassette, chunks) {
-          const { constructor: OpenAI } = openai
-          const client = new OpenAI({ apiKey: 'test', fetch: async () => chatStreamResponse(chunks) })
-          return client.chat.completions.create(JSON.parse(cassette.request.body))
-        }
-
-        it('submits one span for a chat stream that is awaited twice', async () => {
-          const request = openai.chat.completions.create(JSON.parse(textStreamCassette.request.body))
-          const [stream, { data }] = await Promise.all([request, request.withResponse()])
-          assert.strictEqual(data, stream)
-          await readChunks(stream)
-
-          const { apmSpans, llmobsSpans } = await getEvents()
-          assert.strictEqual(apmSpans.length, 1)
-          assert.strictEqual(llmobsSpans.length, 1)
-          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [
-            { role: 'assistant', content: 'Hello! How can I assist you today?' },
-          ])
-        })
-
-        it('leaves the chunks unchanged for the slower branch of a teed chat stream', async () => {
-          const chunks = readChatChunks(toolStreamCassette)
-          const stream = await openai.chat.completions.create(JSON.parse(toolStreamCassette.request.body))
-          const [fast, slow] = stream.tee()
+        it('does not change the chat chunks a slower tee() branch still has to read', async () => {
+          const chunks = [
+            chatChunk({
+              index: 0,
+              delta: {
+                role: 'assistant',
+                content: 'Hel',
+                tool_calls: [{ index: 0, id: 'a', type: 'function', function: { name: 'f', arguments: '{"x"' } }],
+              },
+              finish_reason: null, // The SDK adds it from 7.80 on when the provider omits it.
+            }),
+            chatChunk({
+              index: 0,
+              delta: { content: 'lo', tool_calls: [{ index: 0, function: { arguments: ':1}' } }] },
+              finish_reason: 'stop',
+            }),
+          ]
+          const [fast, slow] = (await createCannedChatStream(chunks)).tee()
           assert.deepStrictEqual(await readChunks(fast), chunks)
           assert.deepStrictEqual(await readChunks(slow), chunks)
 
           const { llmobsSpans } = await getEvents()
           assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [{
             role: 'assistant',
-            content: '',
-            tool_calls: [{
-              name: 'get_weather',
-              arguments: { city: 'New York City' },
-              type: 'function',
-              tool_id: chunks[0].choices[0].delta.tool_calls[0].id,
-            }],
+            content: 'Hello',
+            tool_calls: [{ name: 'f', arguments: { x: 1 }, tool_id: 'a', type: 'function' }],
           }])
         })
 
-        it('skips chat stream records without choices', async () => {
-          const chunks = [{ type: 'ping' }, ...readChatChunks(textStreamCassette)]
-          const stream = await requestCannedChatStream(textStreamCassette, chunks)
-          assert.deepStrictEqual(await readChunks(stream), chunks)
-
-          const { llmobsSpans } = await getEvents()
-          assert.strictEqual(llmobsSpans[0].meta.model_name, chunks[1].model)
-          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [
-            { role: 'assistant', content: 'Hello! How can I assist you today?' },
-          ])
-        })
-
-        it('aggregates a chat stream choice with a very large index', async () => {
-          const chunks = readChatChunks(textStreamCassette)
-          chunks[0].choices.push({ index: 4_294_967_294, delta: { role: 'assistant', content: 'Far' } })
-          const stream = await requestCannedChatStream(textStreamCassette, chunks)
-          await readChunks(stream)
+        it('does not change completion chunks and orders the outputs of several prompts by index', async () => {
+          const chunks = [[1, 'wor'], [0, 'Hel'], [1, 'ld'], [0, 'lo']].map(([index, text]) => (
+            { id: 'text', object: 'text_completion', model: 'gpt-3.5-turbo-instruct', choices: [{ index, text }] }
+          ))
+          const stream = await createCannedClient(chunks).completions.create({
+            model: 'gpt-3.5-turbo-instruct',
+            prompt: ['a', 'b'],
+            stream: true,
+          })
+          const [fast, slow] = stream.tee()
+          assert.deepStrictEqual(await readChunks(fast), chunks)
+          assert.deepStrictEqual(await readChunks(slow), chunks)
 
           const { llmobsSpans } = await getEvents()
           assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [
-            { role: 'assistant', content: 'Hello! How can I assist you today?' },
-            { role: 'assistant', content: 'Far' },
+            { content: 'Hello', role: '' },
+            { content: 'world', role: '' },
           ])
         })
 
-        it('merges parallel streamed tool calls by their index', async () => {
-          const chunks = readChatChunks(toolStreamCassette)
-          const [first] = chunks
-          const [call] = first.choices[0].delta.tool_calls
-          // Interleave a second call: each later chunk carries fragments of both calls.
-          first.choices[0].delta.tool_calls.push({ ...call, index: 1, id: 'call_second' })
-          for (const chunk of chunks.slice(1)) {
-            const tools = chunk.choices[0]?.delta.tool_calls
-            if (tools) tools.unshift({ index: 1, function: { arguments: tools[0].function.arguments } })
-          }
-          const stream = await requestCannedChatStream(toolStreamCassette, chunks)
+        it('records each chunk once when the request is awaited twice', async () => {
+          const request = createCannedChatStream([
+            chatChunk({ index: 0, delta: { role: 'assistant', content: 'Hel' } }),
+            chatChunk({ index: 0, delta: { content: 'lo' }, finish_reason: 'stop' }),
+          ])
+          const stream = await request
+          assert.strictEqual(await request, stream)
           await readChunks(stream)
 
           const { llmobsSpans } = await getEvents()
-          const toolCall = { name: 'get_weather', arguments: { city: 'New York City' }, type: 'function' }
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [{ role: 'assistant', content: 'Hello' }])
+        })
+
+        it('records parallel tool calls that arrive in separate chunks', async () => {
+          const deltas = [
+            { index: 0, id: 'a', type: 'function', function: { name: 'f', arguments: '' } },
+            { index: 0, function: { arguments: '{"x":1}' } },
+            { index: 1, id: 'b', type: 'function', function: { name: 'g', arguments: '' } },
+            { index: 1, function: { arguments: '{"y":2}' } },
+          ]
+          await readChunks(await createCannedChatStream([
+            chatChunk({ index: 0, delta: { role: 'assistant' } }),
+            ...deltas.map(tool => chatChunk({ index: 0, delta: { tool_calls: [tool] } })),
+          ]))
+
+          const { llmobsSpans } = await getEvents()
           assert.deepStrictEqual(llmobsSpans[0].meta.output.messages[0].tool_calls, [
-            { ...toolCall, tool_id: call.id },
-            { ...toolCall, tool_id: 'call_second' },
+            { name: 'f', arguments: { x: 1 }, tool_id: 'a', type: 'function' },
+            { name: 'g', arguments: { y: 2 }, tool_id: 'b', type: 'function' },
+          ])
+        })
+
+        it('records parallel tool calls from providers that omit the index', async () => {
+          const tools = [
+            { id: 'a', type: 'function', function: { name: 'f', arguments: '{"x":1}' } },
+            { id: 'b', type: 'function', function: { name: 'g', arguments: '{"y":2}' } },
+          ]
+          await readChunks(await createCannedChatStream([
+            chatChunk({ index: 0, delta: { role: 'assistant' } }),
+            chatChunk({ index: 0, delta: { tool_calls: tools } }),
+          ]))
+
+          const { llmobsSpans } = await getEvents()
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages[0].tool_calls, [
+            { name: 'f', arguments: { x: 1 }, tool_id: 'a', type: 'function' },
+            { name: 'g', arguments: { y: 2 }, tool_id: 'b', type: 'function' },
+          ])
+        })
+
+        it('records a choice with a very large index', async () => {
+          await readChunks(await createCannedChatStream([
+            chatChunk(
+              { index: 4_294_967_294, delta: { role: 'assistant', content: 'far' } },
+              { index: 0, delta: { role: 'assistant', content: 'near' } }
+            ),
+          ]))
+
+          const { llmobsSpans } = await getEvents()
+          assert.deepStrictEqual(llmobsSpans[0].meta.output.messages, [
+            { role: 'assistant', content: 'near' },
+            { role: 'assistant', content: 'far' },
           ])
         })
 

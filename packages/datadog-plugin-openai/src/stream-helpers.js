@@ -3,7 +3,7 @@
 /**
  * @typedef {Record<string, unknown>} JsonObject
  *
- * @typedef {{ index: number, function: { name?: string, arguments?: string } }} ToolCall
+ * @typedef {{ index?: number, function: { name?: string, arguments?: string } }} ToolCall
  * @typedef {{ content?: string, tool_calls?: ToolCall[] }} ChatDelta
  *
  * @typedef {{
@@ -43,9 +43,9 @@ function convertBuffersToObjects (chunks) {
 }
 
 /**
- * Combines streamed chunks into a single response body. The first chunk of each choice index is copied through
- * copyChoice, and later chunks of that index are merged into the copy by onChoice. Copying keeps the chunks the
- * application reads unchanged, as it may hold on to them (for example through tee()).
+ * Common function for combining chunks into a single response body.
+ * The first chunk of each choice index is copied through copyChoice, as the application may still hold the original.
+ * Later chunks of that index are handed off to onChoice, which merges them into the copy.
  *
  * @param {StreamChunk[]} chunks
  * @param {(choice: StreamChoice) => StreamChoice} copyChoice
@@ -53,17 +53,13 @@ function convertBuffersToObjects (chunks) {
  * @returns {StreamResponseBody}
  */
 function constructResponseFromStreamedChunks (chunks, copyChoice, onChoice) {
+  const body = { ...chunks[0] }
+  // The provider controls the indexes. A huge one would make a sparse array slow to walk.
   /** @type {Map<number, StreamChoice>} */
   const choices = new Map()
-  let body
 
   for (const chunk of chunks) {
-    // The SDK passes through provider records that have no choices.
-    if (!Array.isArray(chunk.choices)) continue
-
-    body ??= { ...chunk }
     body.usage = chunk.usage
-
     for (const choice of chunk.choices) {
       const oldChoice = choices.get(choice.index)
 
@@ -72,14 +68,16 @@ function constructResponseFromStreamedChunks (chunks, copyChoice, onChoice) {
         continue
       }
 
-      oldChoice.finish_reason ||= choice.finish_reason
+      if (!oldChoice.finish_reason) {
+        oldChoice.finish_reason = choice.finish_reason
+      }
 
       onChoice(choice, oldChoice)
     }
   }
 
-  // A Map, as the provider controls the indexes: a huge index would make a sparse array slow to walk.
-  return { ...body, choices: [...choices.values()].sort((a, b) => a.index - b.index) }
+  body.choices = [...choices.values()].sort((a, b) => a.index - b.index)
+  return body
 }
 
 /**
@@ -90,20 +88,24 @@ function constructResponseFromStreamedChunks (chunks, copyChoice, onChoice) {
  */
 function constructCompletionResponseFromStreamedChunks (chunks) {
   return constructResponseFromStreamedChunks(chunks, choice => ({ ...choice }), (choice, oldChoice) => {
-    if (choice.text) {
-      oldChoice.text = (oldChoice.text ?? '') + choice.text
+    const text = choice.text
+    if (text) {
+      if (oldChoice.text) {
+        oldChoice.text += text
+      } else {
+        oldChoice.text = text
+      }
     }
   })
 }
 
 /**
  * Constructs the entire response from a stream of OpenAI chat completion chunks,
- * mainly combining the content and tool call arguments of each chunk per choice.
+ * mainly combining the text choices of each chunk into a single string per choice.
  * @param {StreamChunk[]} chunks
  * @returns {StreamResponseBody}
  */
 function constructChatCompletionResponseFromStreamedChunks (chunks) {
-  // Tool calls of each choice by their index, so that merging stays linear in the number of fragments.
   /** @type {Map<StreamChoice, Map<number, ToolCall>>} */
   const toolCallsByChoice = new Map()
 
@@ -111,27 +113,35 @@ function constructChatCompletionResponseFromStreamedChunks (chunks) {
     const delta = choice.delta
     if (!delta) return
 
-    if (delta.content) {
-      oldChoice.delta.content = (oldChoice.delta.content ?? '') + delta.content
+    const content = delta.content
+    if (content) {
+      if (oldChoice.delta.content) {
+        oldChoice.delta.content += content
+      } else {
+        oldChoice.delta.content = content
+      }
     }
 
-    if (!delta.tool_calls) return
+    const tools = delta.tool_calls
+    if (!tools) return
 
-    const toolCalls = oldChoice.delta.tool_calls ??= []
+    const oldTools = oldChoice.delta.tool_calls ??= []
     let toolCallsByIndex = toolCallsByChoice.get(oldChoice)
     if (!toolCallsByIndex) {
-      toolCallsByIndex = new Map(toolCalls.map(tool => [tool.index, tool]))
+      toolCallsByIndex = new Map(oldTools.map((tool, position) => [tool.index ?? position, tool]))
       toolCallsByChoice.set(oldChoice, toolCallsByIndex)
     }
 
-    for (const tool of delta.tool_calls) {
-      const oldTool = toolCallsByIndex.get(tool.index)
+    for (const [position, newTool] of tools.entries()) {
+      // Some OpenAI-compatible providers omit the index.
+      const index = newTool.index ?? position
+      const oldTool = toolCallsByIndex.get(index)
       if (!oldTool) {
-        const copy = copyToolCall(tool)
-        toolCalls.push(copy)
-        toolCallsByIndex.set(tool.index, copy)
-      } else if (tool.function?.arguments) {
-        oldTool.function.arguments = (oldTool.function.arguments ?? '') + tool.function.arguments
+        const tool = copyToolCall(newTool)
+        oldTools.push(tool)
+        toolCallsByIndex.set(index, tool)
+      } else if (newTool.function?.arguments) {
+        oldTool.function.arguments = (oldTool.function.arguments ?? '') + newTool.function.arguments
       }
     }
   })
