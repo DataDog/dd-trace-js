@@ -5341,6 +5341,15 @@ describe('Config', () => {
     assert.deepStrictEqual(config.sampling.DD_SPAN_SAMPLING_RULES, [{ tags, sampleRate: 0, maxPerSecond: 5 }])
   })
 
+  it('should keep a sampling rule tag named __proto__ as an own property', () => {
+    process.env.DD_TRACE_SAMPLING_RULES = '[{"tags":{"__proto__":"restricted"},"sample_rate":0}]'
+
+    const ruleTags = getConfig().sampling.DD_TRACE_SAMPLING_RULES[0].tags
+
+    assert.deepStrictEqual(Object.keys(ruleTags), ['__proto__'])
+    assert.strictEqual(Object.getOwnPropertyDescriptor(ruleTags, '__proto__')?.value, 'restricted')
+  })
+
   it('should keep programmatic sampling rule tag names as written', () => {
     const pattern = /^5/
     const tags = { 'http.status_code': pattern, customer_tier: 'free' }

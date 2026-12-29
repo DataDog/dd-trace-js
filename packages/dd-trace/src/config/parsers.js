@@ -44,11 +44,10 @@ function transformTagPatterns (tags) {
     return transformers.toCamelCase(tags)
   }
 
-  const result = {}
-  for (const [name, pattern] of Object.entries(tags)) {
-    result[name] = transformers.toCamelCase(pattern)
-  }
-  return result
+  // `Object.fromEntries` defines own properties, so a tag named `__proto__` is kept as well.
+  return Object.fromEntries(
+    Object.entries(tags).map(([name, pattern]) => [name, transformers.toCamelCase(pattern)])
+  )
 }
 
 const transformers = {
