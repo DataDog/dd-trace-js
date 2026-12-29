@@ -288,6 +288,49 @@ app.get('/openai-chat-tool', async (req, res) => {
   }
 })
 
+app.get('/openai-chat-custom-tool', async (req, res) => {
+  const deny = req.query.deny === 'true'
+  try {
+    const result = await openaiClient.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: [
+        { role: 'system', content: 'You are a helpful AI that may use custom tools' },
+        { role: 'user', content: 'Please use custom tool' },
+      ],
+      ...(deny ? { metadata: { mock_response: 'deny' } } : {}),
+    })
+    res.status(200).json({ blocked: false, message: result.choices[0].message })
+  } catch (error) {
+    handleOpenAIError(error, res)
+  }
+})
+
+app.get('/openai-chat-custom-tool-result', async (req, res) => {
+  const deny = req.query.deny === 'true'
+  try {
+    const result = await openaiClient.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: [
+        { role: 'system', content: 'You are a helpful AI' },
+        { role: 'user', content: 'Run the script' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{
+            id: 'call_custom_1',
+            type: 'custom',
+            custom: { name: 'code_exec', input: 'print(1)' },
+          }],
+        },
+        { role: 'tool', tool_call_id: 'call_custom_1', content: deny ? 'leaked secret [deny]' : '1' },
+      ],
+    })
+    res.status(200).json({ blocked: false, message: result.choices[0].message })
+  } catch (error) {
+    handleOpenAIError(error, res)
+  }
+})
+
 app.get('/openai-chat-after-deny', async (req, res) => {
   try {
     const result = await openaiClient.chat.completions.create({
@@ -556,6 +599,24 @@ app.get('/openai-stream-tool-after-deny', async (req, res) => {
     const stream = await openaiClient.chat.completions.create({
       model: 'gpt-4o-mini',
       messages: [{ role: 'user', content: 'Please use tool' }],
+      metadata: { mock_response: 'deny' },
+      stream: true,
+    })
+    for await (const chunk of stream) {
+      if (chunk !== undefined) chunks++
+    }
+    res.status(200).json({ blocked: false, streamed: true, chunks })
+  } catch (error) {
+    handleStreamError(error, res, chunks)
+  }
+})
+
+app.get('/openai-stream-custom-tool-after-deny', async (req, res) => {
+  let chunks = 0
+  try {
+    const stream = await openaiClient.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: [{ role: 'user', content: 'Please use custom tool' }],
       metadata: { mock_response: 'deny' },
       stream: true,
     })

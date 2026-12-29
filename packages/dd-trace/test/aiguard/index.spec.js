@@ -13,6 +13,7 @@ const sinon = require('sinon')
 
 const { storage } = require('../../../datadog-core')
 const aiguardAutoInstrumentation = require('../../src/aiguard')
+const { EvaluationReporter } = require('../../src/aiguard/evaluation')
 const mcpIntegration = require('../../src/aiguard/integrations/mcp')
 const { RequestServers, createClientServer } = require('../../src/aiguard/mcp-servers')
 const { getChatCompletionsOutputEvaluations } = require('../../src/aiguard/messages/openai')
@@ -1294,6 +1295,78 @@ describe('AIGuard SDK', () => {
     assert.strictEqual(result.reason, 'AI Guard is not enabled')
     assert.strictEqual(result.messages, prompt)
     assert.deepStrictEqual(result.redactionReplacements, [])
+  })
+
+  it('evaluates an empty message list without throwing', async () => {
+    mockRequest({
+      body: { data: { attributes: { action: 'ALLOW', reason: 'Empty', is_blocking_enabled: false } } },
+    })
+
+    const evaluation = await aiguard.evaluate([])
+    const noopEvaluation = await new NoopAIGuard().evaluate([])
+
+    assert.strictEqual(evaluation.action, 'ALLOW')
+    assert.deepStrictEqual(evaluation.messages, [])
+    assert.strictEqual(noopEvaluation.action, 'ALLOW')
+    assert.deepStrictEqual(noopEvaluation.messages, [])
+    assertRequest([])
+    await assertAIGuardSpan({ 'ai_guard.target': 'prompt', 'ai_guard.action': 'ALLOW' }, { messages: [] })
+  })
+
+  it('records ai_guard.error when an error is thrown before the HTTP request starts', async () => {
+    const boom = new Error('pre-request failure')
+    sinon.stub(EvaluationReporter.prototype, 'start').throws(boom)
+
+    await rejects(() => aiguard.evaluate(prompt), err => err === boom)
+
+    sinon.assert.notCalled(request)
+    assertTelemetry('requests', { error: true, ...sdkTags })
+    assertTelemetry('error', { type: ERROR_TYPE_CLIENT, ...sdkTags })
+    await assertAIGuardSpan({ 'error.type': 'Error', 'error.message': 'pre-request failure' })
+  })
+
+  it('resolves tool names for custom tool calls, tool outputs, and malformed tool_calls entries', async () => {
+    const customToolCall = [
+      { role: 'user', content: 'Run the script' },
+      {
+        role: 'assistant',
+        tool_calls: [
+          { id: 'call_missing' },
+          { id: 'call_custom', type: 'custom', custom: { name: 'code_exec', input: 'print(1)' } },
+        ],
+      },
+    ]
+    mockRequest({
+      body: { data: { attributes: { action: 'DENY', reason: 'Blocked custom tool', is_blocking_enabled: true } } },
+    })
+
+    await rejects(
+      () => aiguard.evaluate(customToolCall, { block: true }),
+      err => err.name === 'AIGuardAbortError' && err.reason === 'Blocked custom tool'
+    )
+
+    await assertAIGuardSpan({
+      'ai_guard.target': 'tool',
+      'ai_guard.tool_name': 'code_exec',
+      'ai_guard.action': 'DENY',
+      'ai_guard.blocked': 'true',
+    })
+
+    const customToolOutput = [
+      ...customToolCall,
+      { role: 'tool', tool_call_id: 'call_custom', content: '1' },
+    ]
+    await rejects(
+      () => aiguard.evaluate(customToolOutput, { block: true }),
+      err => err.name === 'AIGuardAbortError' && err.reason === 'Blocked custom tool'
+    )
+
+    await assertAIGuardSpan({
+      'ai_guard.target': 'tool',
+      'ai_guard.tool_name': 'code_exec',
+      'ai_guard.action': 'DENY',
+      'ai_guard.blocked': 'true',
+    })
   })
 
   it('test message length truncation', async () => {

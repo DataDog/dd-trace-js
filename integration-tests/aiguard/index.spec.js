@@ -477,6 +477,64 @@ describe('AIGuard SDK integration tests', () => {
     })
   })
 
+  it('evaluates and preserves non-streamed custom tool calls for chat.completions', async () => {
+    const response = await executeRequest(`${url}/openai-chat-custom-tool?deny=false`)
+    assert.strictEqual(response.status, 200)
+    assert.strictEqual(response.body.blocked, false)
+    assert.deepStrictEqual(response.body.message.tool_calls, [{
+      id: 'call_custom_mock',
+      type: 'custom',
+      custom: { name: 'code_exec', input: 'print(1)' },
+    }])
+
+    await agent.assertMessageReceived(({ payload }) => {
+      const guardSpans = payload[0].filter(span => span.name === 'ai_guard')
+      assert.strictEqual(guardSpans.length, 2)
+      assertHasGuardSpan(payload, span =>
+        span.meta['ai_guard.target'] === 'tool' &&
+        span.meta['ai_guard.tool_name'] === 'code_exec' &&
+        span.meta['ai_guard.action'] === 'ALLOW'
+      )
+      assertGuardSpansChildOf(payload, 'openai.request')
+    })
+  })
+
+  it('blocks non-streamed custom tool calls at After Model when denied', async () => {
+    const response = await executeRequest(`${url}/openai-chat-custom-tool?deny=true`)
+    assert.strictEqual(response.status, 403)
+    assert.deepStrictEqual(JSON.parse(response.body), { blocked: true, reason: 'Blocked by policy' })
+
+    await agent.assertMessageReceived(({ payload }) => {
+      const guardSpans = payload[0].filter(span => span.name === 'ai_guard')
+      assert.strictEqual(guardSpans.length, 2)
+      assertHasGuardSpan(payload, span =>
+        span.meta['ai_guard.target'] === 'tool' &&
+        span.meta['ai_guard.tool_name'] === 'code_exec' &&
+        span.meta['ai_guard.action'] === 'DENY' &&
+        span.meta['ai_guard.blocked'] === 'true'
+      )
+      assertGuardSpansChildOf(payload, 'openai.request')
+      assertLlmSpanErrored(payload, 'openai.request')
+    })
+  })
+
+  it('evaluates and blocks follow-up custom tool results in chat.completions history', async () => {
+    const response = await executeRequest(`${url}/openai-chat-custom-tool-result?deny=true`)
+    assert.strictEqual(response.status, 403)
+    assert.deepStrictEqual(JSON.parse(response.body), { blocked: true, reason: 'Blocked by policy' })
+
+    await agent.assertMessageReceived(({ payload }) => {
+      assertHasGuardSpan(payload, span =>
+        span.meta['ai_guard.target'] === 'tool' &&
+        span.meta['ai_guard.tool_name'] === 'code_exec' &&
+        span.meta['ai_guard.action'] === 'DENY' &&
+        span.meta['ai_guard.blocked'] === 'true'
+      )
+      assertGuardSpansChildOf(payload, 'openai.request')
+      assertLlmSpanErrored(payload, 'openai.request')
+    })
+  })
+
   it('handles multimodal user content (text + image) without breaking the call', async () => {
     const response = await executeRequest(`${url}/openai-chat-multimodal?deny=false`)
     assert.strictEqual(response.status, 200)
@@ -589,9 +647,10 @@ describe('AIGuard SDK integration tests', () => {
     })
   })
 
-  for (const [endpoint, output, target] of [
+  for (const [endpoint, output, target, toolName] of [
     ['/openai-stream-after-deny', 'chat completion text', 'prompt'],
-    ['/openai-stream-tool-after-deny', 'chat completion tool call', 'tool'],
+    ['/openai-stream-tool-after-deny', 'chat completion tool call', 'tool', 'search'],
+    ['/openai-stream-custom-tool-after-deny', 'chat completion custom tool call', 'tool', 'code_exec'],
     ['/openai-responses-stream-after-deny', 'Responses API text', 'prompt'],
   ]) {
     it(`blocks streamed ${output} at After Model before exposing any chunks`, async () => {
@@ -608,6 +667,7 @@ describe('AIGuard SDK integration tests', () => {
         assert.strictEqual(guardSpans.length, 2)
         assertHasGuardSpan(payload, span =>
           span.meta['ai_guard.target'] === target &&
+          (!toolName || span.meta['ai_guard.tool_name'] === toolName) &&
           span.meta['ai_guard.action'] === 'DENY' &&
           span.meta['ai_guard.blocked'] === 'true'
         )
