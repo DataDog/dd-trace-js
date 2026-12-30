@@ -2,6 +2,7 @@
 
 const { getWrappedHandler, wrapHandler } = require('../../../datadog-instrumentations/src/aws-lambda')
 const { datadog: monitor } = require('./handler')
+const { ownInvocation } = require('./index')
 
 /**
  * Reuses a raw timeout monitor, or its invocation wrapper after facade promotion.
@@ -35,6 +36,7 @@ function withTimeoutMonitor (handler) {
  * @returns {Function} Instrumented handler.
  */
 function wrapLambdaHandler (handler, config) {
+  ownInvocation()
   // Normalize the original so a hook-first call has the same completion boundary as facade-first.
   // forceWrap(raw) replaces its wrapper; explicitly force-wrapping a span wrapper still nests it.
   const originals = globalThis[Symbol.for('dd-trace')]?.lambda?.originals

@@ -6,6 +6,7 @@ const { getEnvironmentVariable, getValueFromEnvSources } = require('../config/he
 
 const loadChannel = channel('dd-trace:instrumentation:load')
 let initialized = false
+let owned = false
 
 // Called during tracer configuration so importing the facade early does not freeze Lambda detection.
 module.exports = function initialize () {
@@ -14,7 +15,18 @@ module.exports = function initialize () {
 
   registerHooks()
   initialized = true
+  if (owned) loadPlugin()
+}
 
+// Only handlers dd-trace wraps publish to the invocation plugin; the released shim's monitor-only hooks
+// never do. Load the plugin once dd-trace owns a handler so those functions do not pay for it at startup.
+module.exports.ownInvocation = function ownInvocation () {
+  if (owned) return
+  owned = true
+  if (initialized) loadPlugin()
+}
+
+function loadPlugin () {
   // Plugin disabling must leave the legacy shim's timeout hooks active. Handle the legacy alias
   // here without changing the plugin manager's disabled-plugin registry.
   if (!isDisabled(getValueFromEnvSources('DD_TRACE_DISABLED_PLUGINS'))) {

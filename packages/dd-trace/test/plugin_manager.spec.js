@@ -30,6 +30,7 @@ describe('Plugin Manager', () => {
   let Nine
   let Graphql
   let AwsLambda
+  let initializeLambda
   let pm
   let registeredDefaults
   let subscriptionCalls
@@ -215,7 +216,7 @@ describe('Plugin Manager', () => {
       },
     })
     const loadPluginManager = proxyquire.noPreserveCache()
-    const initializeLambda = loadPluginManager('../src/lambda', {
+    initializeLambda = loadPluginManager('../src/lambda', {
       '../../../datadog-instrumentations/src/helpers/hook': () => {},
     })
     PluginManager = loadPluginManager('../src/plugin_manager', {
@@ -427,6 +428,26 @@ describe('Plugin Manager', () => {
   })
 
   describe('configure', () => {
+    describe('in an AWS Lambda environment before dd-trace owns a handler', () => {
+      before(() => {
+        process.env.AWS_LAMBDA_FUNCTION_NAME = 'test-function'
+      })
+
+      after(() => {
+        delete process.env.AWS_LAMBDA_FUNCTION_NAME
+      })
+
+      it('loads the aws-lambda plugin only once dd-trace owns an invocation', () => {
+        pm.configure(makeTracerConfig())
+        assert.deepStrictEqual(instantiated, [])
+
+        initializeLambda.ownInvocation()
+        initializeLambda.ownInvocation()
+        assert.deepStrictEqual(instantiated, ['aws-lambda'])
+        sinon.assert.calledOnceWithMatch(AwsLambda.prototype.configure, { enabled: true })
+      })
+    })
+
     describe('in an AWS Lambda environment', () => {
       before(() => {
         process.env.AWS_LAMBDA_FUNCTION_NAME = 'test-function'
@@ -434,6 +455,10 @@ describe('Plugin Manager', () => {
 
       after(() => {
         delete process.env.AWS_LAMBDA_FUNCTION_NAME
+      })
+
+      beforeEach(() => {
+        initializeLambda.ownInvocation()
       })
 
       it('registers the aws-lambda plugin through Lambda initialization', () => {
@@ -631,6 +656,7 @@ describe('Plugin Manager', () => {
     })
 
     it('activates Lambda when its environment appears after the manager was imported and configured', () => {
+      initializeLambda.ownInvocation()
       pm.configure(makeTracerConfig())
       assert.deepStrictEqual(instantiated, [])
 
