@@ -7,8 +7,22 @@ tracer.init({ plugins: false })
 tracer.use('graphql', { enabled: process.env.OUTCOME !== 'disabled', source: true })
 
 const require = createRequire(import.meta.url)
-const graphql = process.env.LOAD_MODE === 'require' ? require('graphql') : await import('graphql')
-assert.equal(graphql.version, process.env.GRAPHQL_VERSION)
+const graphql = await loadGraphql()
+
+async function loadGraphql () {
+  if (process.env.LOAD_MODE === 'require subpaths') {
+    return {
+      ...require('graphql/execution'),
+      ...require('graphql/language'),
+      ...require('graphql/utilities'),
+      ...require('graphql/validation'),
+    }
+  }
+
+  const graphql = process.env.LOAD_MODE === 'require' ? require('graphql') : await import('graphql')
+  assert.equal(graphql.version, process.env.GRAPHQL_VERSION)
+  return graphql
+}
 
 await tracer.trace('test.graphql', async () => {
   const schema = graphql.buildSchema('type Query { hello(name: String): String }')

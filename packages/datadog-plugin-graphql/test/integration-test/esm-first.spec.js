@@ -13,6 +13,7 @@ const {
   useSandbox,
 } = require('../../../../integration-tests/helpers')
 const { isTrue } = require('../../../dd-trace/src/guardrails/util')
+const { isSyncLoaderHookVersionSupported } = require('../../../dd-trace/src/register-loader')
 
 // GraphQL 17 selects its module-sync export only when require(esm) is enabled.
 const supportedRuntime = isTrue(process.env.DD_INJECT_FORCE) ||
@@ -23,6 +24,9 @@ const describeEsmFirst = supportedRuntime && process.features.require_module ? d
 // eslint-disable-next-line n/no-unsupported-features/node-builtins -- Feature detection for require(esm) hooks.
 const hasRequireEsmHooks = typeof Module.registerHooks === 'function'
 
+// The spawn helper adds its own loader unless NODE_OPTIONS has an import, so import an empty module.
+const NO_LOADER = '--import data:text/javascript,'
+
 describeEsmFirst('GraphQL ESM-first exports', () => {
   for (const version of ['16.14.2', '17.0.2']) {
     describe(`graphql@${version}`, () => {
@@ -30,6 +34,7 @@ describeEsmFirst('GraphQL ESM-first exports', () => {
 
       useSandbox([`graphql@${version}`], false, [
         './packages/datadog-plugin-graphql/test/integration-test/esm-first.mjs',
+        './packages/datadog-plugin-graphql/test/integration-test/subpath.mjs',
       ])
 
       beforeEach(async () => {
@@ -40,12 +45,18 @@ describeEsmFirst('GraphQL ESM-first exports', () => {
         await agent.stop()
       })
 
-      for (const mode of ['import', 'require']) {
+      for (const [mode, nodeOptions] of [
+        ['import', '--import dd-trace/register.js'],
+        ['require', '--import dd-trace/register.js'],
+        ['require', NO_LOADER],
+        ['require subpaths', NO_LOADER],
+      ]) {
+        const hasHooks = nodeOptions === NO_LOADER ? isSyncLoaderHookVersionSupported() : hasRequireEsmHooks
         for (const outcome of ['success', 'error', 'disabled']) {
-          const needsRequireEsmHooks = mode === 'require' && semver.gte(version, '17.0.0') && outcome !== 'disabled'
-          const test = needsRequireEsmHooks && !hasRequireEsmHooks ? it.skip : it
+          const needsRequireEsmHooks = mode !== 'import' && semver.gte(version, '17.0.0') && outcome !== 'disabled'
+          const test = needsRequireEsmHooks && !hasHooks ? it.skip : it
 
-          test(`traces ${mode} with ${outcome}`, async () => {
+          test(`traces ${mode}${nodeOptions === NO_LOADER ? ' without a loader' : ''} with ${outcome}`, async () => {
             const received = agent.assertMessageReceived(({ payload }) => {
               const spans = payload.flat()
               const graphqlSpans = spans.filter(span => span.name.startsWith('graphql.'))
@@ -80,7 +91,7 @@ describeEsmFirst('GraphQL ESM-first exports', () => {
             await Promise.all([
               received,
               spawnPluginIntegrationTestProcAndExpectExit(sandboxCwd(), 'esm-first.mjs', agent.port, {
-                NODE_OPTIONS: '--import dd-trace/register.js',
+                NODE_OPTIONS: nodeOptions,
                 GRAPHQL_VERSION: version,
                 LOAD_MODE: mode,
                 OUTCOME: outcome,
@@ -88,6 +99,26 @@ describeEsmFirst('GraphQL ESM-first exports', () => {
             ])
           }).timeout(50000)
         }
+      }
+
+      const itSubpath = semver.gte(version, '17.0.0') && !isSyncLoaderHookVersionSupported() ? it.skip : it
+      for (const [subpath, spanName] of [
+        ['graphql/execution', 'graphql.execute'],
+        ['graphql/graphql', 'graphql.execute'],
+        ['graphql/language', 'graphql.parse'],
+        ['graphql/validation', 'graphql.validate'],
+      ]) {
+        itSubpath(`traces an application that requires only ${subpath}`, async () => {
+          await Promise.all([
+            agent.assertMessageReceived(({ payload }) => {
+              assert.ok(payload.flat().some(span => span.name === spanName))
+            }),
+            spawnPluginIntegrationTestProcAndExpectExit(sandboxCwd(), 'subpath.mjs', agent.port, {
+              NODE_OPTIONS: NO_LOADER,
+              SUBPATH: subpath,
+            }),
+          ])
+        }).timeout(50000)
       }
     })
   }

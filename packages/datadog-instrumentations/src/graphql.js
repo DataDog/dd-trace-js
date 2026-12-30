@@ -53,3 +53,17 @@ for (const extension of ['js', 'mjs']) {
     return utilities
   })
 }
+
+// A require() of GraphQL 17's ES module build shows module hooks only the requested entry point, not the files above.
+// Hooking the entry points loads the plugin, and they re-export the functions captured above.
+for (const entry of ['index', 'graphql', 'execution/index', 'language/index', 'validation/index']) {
+  addHook({ name: 'graphql', file: `${entry}.mjs`, versions: ['>=17'] }, graphql => {
+    const ddGlobal = globalThis[Symbol.for('dd-trace')]
+    if (ddGlobal) {
+      if (graphql.print) ddGlobal.graphql_printer = graphql
+      if (graphql.visit) ddGlobal.graphql_visitor = graphql
+      if (graphql.getOperationAST) ddGlobal.graphql_utilities = graphql
+    }
+    return graphql
+  })
+}

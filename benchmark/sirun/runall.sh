@@ -66,10 +66,8 @@ fi
   cd ../../
   if [[ -f bun.lock ]]; then
     bun install --frozen-lockfile || (sleep 60 && bun install --frozen-lockfile)
-    PLUGINS="bluebird|q|graphql|express" npm run services
   else
     yarn install --frozen-lockfile --ignore-engines || (sleep 60 && yarn install --frozen-lockfile --ignore-engines)
-    PLUGINS="bluebird|q|graphql|express" yarn services
   fi
 )
 
@@ -110,6 +108,17 @@ nvm install "${NODE_VERSION}"
 export VERSION=`nvm current`
 export ENABLE_AFFINITY=true
 echo "using Node.js ${VERSION}"
+
+# The installed plugin versions depend on the Node.js version, so install them with the benchmarked one.
+(
+  cd ../../
+  if [[ -f bun.lock ]]; then
+    PLUGINS="bluebird|q|graphql|express" npm run services
+  else
+    PLUGINS="bluebird|q|graphql|express" yarn services
+  fi
+)
+
 CPU_AFFINITY="${CPUSET_START}" # reset for each node.js version
 SPLITS=${SPLITS:-1}
 GROUP=${GROUP:-1}

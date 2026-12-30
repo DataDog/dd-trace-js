@@ -47,6 +47,8 @@ const iastResolveCh = dc.channel('apm:graphql:resolve:start')
 const resolverStartCh = dc.channel('datadog:graphql:resolver:start')
 
 const contexts = new WeakMap()
+// Coerced variable maps that resolvers may receive wrapped as GraphQL 17's `{ sources, coerced }`.
+const wrappedVariables = new WeakSet()
 const subscriptionInputs = new WeakMap()
 
 const patchedResolvers = new WeakSet()
@@ -278,7 +280,7 @@ class GraphQLExecutePlugin extends TracingPlugin {
       const preparedResolver = activeRootCtx.preparedArgs?.fieldResolver
       if (typeof preparedResolver === 'function' && nativeArgs.fieldResolver === preparedResolver &&
           activeRootCtx.executionKey === undefined) {
-        registerExecutionContext(activeRootCtx, requestStore, ctx.ddExecutionKey)
+        registerExecutionContext(activeRootCtx, requestStore, ctx.ddExecutionKey, ctx.ddLegacyExecutionKey)
         ctx.ddSkipped = true
         ctx.currentStore = requestStore
         return requestStore
@@ -498,7 +500,8 @@ class GraphQLExecutePlugin extends TracingPlugin {
     }
 
     if (fieldNode && this.config.variables && fieldNode.arguments) {
-      const variables = this.#filterVariables(rootCtx, variableValues)
+      const coerced = /** @type {Record<string, unknown>} */ (variableValues?.coerced)
+      const variables = this.#filterVariables(rootCtx, wrappedVariables.has(coerced) ? coerced : variableValues)
       for (const arg of fieldNode.arguments) {
         if (arg.value?.name && arg.value.kind === 'Variable' && variables[arg.value.name.value]) {
           const name = arg.value.name.value
@@ -644,8 +647,13 @@ function wrapResolve (resolve, isJit = false) {
     let collapsedKey
     if (infoPath && traceResolver) {
       const pathCache = rootCtx.pathCache ??= new Map()
-      pathString = buildCachedPathString(infoPath, pathCache, config.collapse)
-      if (config.collapse) collapsedKey = pathString
+      if (config.collapse) {
+        rootCtx.collapsedPaths ??= new Map()
+        pathString = buildCollapsedPathString(infoPath, pathCache, rootCtx.collapsedPaths)
+        collapsedKey = pathString
+      } else {
+        pathString = buildCachedPathString(infoPath, pathCache)
+      }
     }
 
     // IAST and AppSec subscribers see EVERY resolver call, regardless of
@@ -1311,20 +1319,45 @@ function pathToArray (path) {
 // Build the dotted pathString for a resolver's path node, caching per node on
 // rootCtx.pathCache so each call reuses the parent's already-built string
 // instead of re-walking the whole path linked-list (O(1) amortized per call).
-// Collapse-aware: numeric (list-index) segments become '*'. The recursion
-// handles the cold path where a parent node never hit a resolver (graphql
-// inserts a synthetic array-index node between a list field and its items).
-function buildCachedPathString (path, cache, collapse) {
+// The recursion handles the cold path where a parent node never hit a resolver
+// (graphql inserts a synthetic array-index node between a list field and its items).
+function buildCachedPathString (path, cache) {
   const cached = cache.get(path)
   if (cached !== undefined) return cached
 
-  const key = path.key
-  const segment = collapse && typeof key !== 'string' ? '*' : key
-  const prev = path.prev
-
+  const { key, prev } = path
   const pathString = prev === undefined
-    ? String(segment)
-    : `${buildCachedPathString(prev, cache, collapse)}.${segment}`
+    ? String(key)
+    : `${buildCachedPathString(prev, cache)}.${key}`
+  cache.set(path, pathString)
+  return pathString
+}
+
+/**
+ * The collapsed form of `buildCachedPathString()`: list indices become '*'. Every item of a list shares one string per
+ * path, because a copy per item survives until the operation ends and dominates the garbage collection cost.
+ *
+ * @param {import('graphql').GraphQLResolveInfo['path']} path
+ * @param {Map<object, string>} cache
+ * @param {Map<string | undefined, Map<string, string>>} collapsedPaths Path strings by parent path and segment.
+ */
+function buildCollapsedPathString (path, cache, collapsedPaths) {
+  const cached = cache.get(path)
+  if (cached !== undefined) return cached
+
+  const { key, prev } = path
+  const segment = typeof key === 'string' ? key : '*'
+  const parent = prev && buildCollapsedPathString(prev, cache, collapsedPaths)
+  let siblings = collapsedPaths.get(parent)
+  if (siblings === undefined) {
+    siblings = new Map()
+    collapsedPaths.set(parent, siblings)
+  }
+  let pathString = siblings.get(segment)
+  if (pathString === undefined) {
+    pathString = parent === undefined ? segment : `${parent}.${segment}`
+    siblings.set(segment, pathString)
+  }
   cache.set(path, pathString)
   return pathString
 }
@@ -1513,6 +1546,7 @@ function registerExecutionContext (rootCtx, store, executionKey, legacyExecution
   if (legacyExecutionKey) {
     rootCtx.legacyExecutionKey = legacyExecutionKey
     contexts.set(legacyExecutionKey, rootCtx)
+    wrappedVariables.add(legacyExecutionKey)
   }
 }
 

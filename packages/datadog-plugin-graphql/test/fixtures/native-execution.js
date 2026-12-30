@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const Module = require('node:module')
 const { dirname, join } = require('node:path')
 
 const dc = require('dc-polyfill')
@@ -157,6 +158,75 @@ describe('GraphQL.js native execution entry points', () => {
       parentSpans.map(span => span?.context().toTraceId())
     )
     assert.notStrictEqual(parentSpans[0].context().toTraceId(), parentSpans[1].context().toTraceId())
+  })
+
+  it('tags the variables of concurrent executions of the same validated arguments', async () => {
+    tracer.use('graphql', { variables: variables => variables })
+    try {
+      const spans = []
+      const finish = []
+      const input = Object.freeze(graphql.validateExecutionArgs({
+        schema: graphql.buildSchema('type Query { item: Item } type Item { echo(value: String): String }'),
+        document: graphql.parse('query ($value: String) { item { echo(value: $value) } }'),
+        variableValues: { value: 'tagged' },
+        fieldResolver (source, args, contextValue, info) {
+          if (info.fieldName === 'item') return new Promise(resolve => finish.push(() => resolve({})))
+          spans.push(tracer.scope().active())
+          return args.value
+        },
+      }))
+
+      const first = graphql.executeRootSelectionSet(input)
+      const second = graphql.executeRootSelectionSet(input)
+      finish[0]()
+      const results = await Promise.all([
+        first.then(result => {
+          finish[1]()
+          return result
+        }),
+        second,
+      ])
+      assert.deepStrictEqual(results.map(result => result.data.item.echo), ['tagged', 'tagged'])
+      assert.deepStrictEqual(spans.map(span => span.context().getTag('graphql.variables.value')), ['tagged', 'tagged'])
+    } finally {
+      tracer.use('graphql', { variables: undefined })
+    }
+  })
+
+  // The executor's ESM build cannot be redirected to this GraphQL.js copy.
+  const itCjs = process.env.GRAPHQL_NATIVE_TEST_FORMAT === 'esm' ? it.skip : it
+  itCjs('tags the variables of @graphql-tools/executor on GraphQL.js 17', async () => {
+    const resolveFilename = Module._resolveFilename
+    const graphqlEntry = join(dirname(require.resolve('graphql')), 'index.js')
+    Module._resolveFilename = function (request, ...args) {
+      return request === 'graphql' ? graphqlEntry : resolveFilename.call(this, request, ...args)
+    }
+    let execute
+    try {
+      execute = require('../../../../versions/@graphql-tools/executor').get().execute
+    } finally {
+      Module._resolveFilename = resolveFilename
+    }
+
+    tracer.use('graphql', { variables: variables => variables })
+    try {
+      let span
+      const result = await execute({
+        schema: graphql.buildSchema('type Query { echo(value: String): String }'),
+        document: graphql.parse('query ($value: String) { echo(value: $value) }'),
+        variableValues: { value: 'tagged' },
+        rootValue: {
+          echo ({ value }) {
+            span = tracer.scope().active()
+            return value
+          },
+        },
+      })
+      assert.strictEqual(result.errors, undefined)
+      assert.strictEqual(span.context().getTag('graphql.variables.value'), 'tagged')
+    } finally {
+      tracer.use('graphql', { variables: undefined })
+    }
   })
 
   it('preserves the native error for a non-callable default resolver', () => {

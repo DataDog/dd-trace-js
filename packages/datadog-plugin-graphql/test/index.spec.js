@@ -33,6 +33,17 @@ function materializeResolverInfo (message) {
 }
 
 /**
+ * GraphQL 17 coerces variables through `coerceInputValue`; earlier versions use `parseValue`.
+ *
+ * @param {object} scalar
+ * @param {(value: unknown) => unknown} coerce
+ */
+function setScalarCoercion (scalar, coerce) {
+  scalar.parseValue = coerce
+  scalar.coerceInputValue = coerce
+}
+
+/**
  * @param {WeakRef<object>} reference
  * @returns {Promise<boolean>}
  */
@@ -409,7 +420,7 @@ describe('Plugin', () => {
 
           const schema = graphql.buildSchema('scalar Input type Query { outer(input: Input): String }')
           const document = graphql.parse('query ($input: Input) { outer(input: $input) }')
-          schema.getType('Input').parseValue = () => ({ value: 'coerced' })
+          setScalarCoercion(schema.getType('Input'), () => ({ value: 'coerced' }))
           let resource
           let inputRef
           let rawVariablesRef
@@ -2523,6 +2534,39 @@ describe('Plugin', () => {
 
           return Promise.all([assertion, graphql.graphql({ schema, source, variableValues })])
         })
+
+        it('should tag default-resolver fields reached through fragments and aliases', () => {
+          const fragmentSchema = graphql.buildSchema(`
+            type Item { label(prefix: String): String }
+            type Query { item: Item }
+          `)
+          const rootValue = { item: { label: ({ prefix }) => `${prefix}-label` } }
+          const source = `
+            query ($who: String) {
+              ...Spread
+              ... on Query { item { renamed: label(prefix: $who) } }
+            }
+            fragment Spread on Query { item { label(prefix: $who) } }
+          `
+
+          const assertion = agent.assertSomeTraces(traces => {
+            const spans = traces[0]
+              .filter(span => span.name === 'graphql.resolve' && span.resource === 'label:String')
+            const sources = spans.map(span => span.meta['graphql.source']).sort()
+
+            assert.deepStrictEqual(sources, ['label(prefix: $who)', 'renamed: label(prefix: $who)'])
+            for (const span of spans) {
+              assert.strictEqual(span.meta['graphql.variables.who'], 'REDACTED')
+            }
+          })
+
+          return Promise.all([assertion, graphql.graphql({
+            schema: fragmentSchema,
+            source,
+            rootValue,
+            variableValues: { who: 'world' },
+          })])
+        })
       })
 
       describe('with multiple argument-bearing fields in one operation', () => {
@@ -2648,11 +2692,11 @@ describe('Plugin', () => {
             resource = tracer.scope().active()?.context().getTag('resource.name')
             return args.input
           }
-          schema.getType('Input').parseValue = value => {
+          setScalarCoercion(schema.getType('Input'), value => {
             const result = graphql.executeSync({ schema, document: innerDocument, contextValue })
             assert.strictEqual(result.data.inner, 'inner')
             return value
-          }
+          })
 
           const peer = graphql.execute({ schema, document: graphql.parse('{ hold }'), contextValue })
           try {
@@ -2725,6 +2769,55 @@ describe('Plugin', () => {
           })
 
           return Promise.all([assertion, execution])
+        })
+      })
+
+      describe('with variables named like the GraphQL 17 wrapper', () => {
+        before(() => {
+          tracer = require('../../dd-trace')
+
+          return agent.load('graphql', { variables: variables => variables })
+        })
+
+        after(() => {
+          return agent.close()
+        })
+
+        beforeEach(() => {
+          graphql = require(`../../../versions/graphql@${version}`).get()
+        })
+
+        it('should tag the resolve spans with both variables', () => {
+          const variableSchema = new graphql.GraphQLSchema({
+            query: new graphql.GraphQLObjectType({
+              name: 'VariableQuery',
+              fields: {
+                echo: {
+                  type: graphql.GraphQLString,
+                  args: {
+                    a: { type: graphql.GraphQLString },
+                    b: { type: graphql.GraphQLString },
+                  },
+                  resolve: () => 'echo',
+                },
+              },
+            }),
+          })
+          const source = 'query ($sources: String, $coerced: String) { echo(a: $sources, b: $coerced) }'
+
+          const assertion = agent.assertSomeTraces(traces => {
+            const span = traces[0].find(span => span.name === 'graphql.resolve')
+
+            assert.ok(span, 'expected a graphql.resolve span')
+            assert.strictEqual(span.meta['graphql.variables.sources'], 'one')
+            assert.strictEqual(span.meta['graphql.variables.coerced'], 'two')
+          })
+
+          return Promise.all([assertion, graphql.graphql({
+            schema: variableSchema,
+            source,
+            variableValues: { sources: 'one', coerced: 'two' },
+          })])
         })
       })
 
@@ -4300,10 +4393,11 @@ describe('Plugin', () => {
         })
 
         it('should preserve GraphQL errors for a missing health-check document', () => {
+          // The error must come from GraphQL itself, not from the health-check detection.
           assert.throws(() => graphql.execute({
             schema: createHealthCheckSchema(),
             operationName: '__ApolloServiceHealthCheck__',
-          }), { message: 'Must provide document.' })
+          }), error => /node_modules[\\/]graphql[\\/]/.test(error.stack.split('\n')[1]))
         })
 
         it('should trace a health-check document changed after parsing', async () => {
