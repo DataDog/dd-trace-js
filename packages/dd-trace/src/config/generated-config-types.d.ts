@@ -399,6 +399,7 @@ export interface GeneratedConfig {
   DD_TRACE_RESTIFY_ENABLED: boolean;
   DD_TRACE_RHEA_ENABLED: boolean;
   DD_TRACE_ROUTER_ENABLED: boolean;
+  DD_TRACE_RSTEST_ENABLED: boolean;
   DD_TRACE_SCOPE: string | undefined;
   DD_TRACE_SELENIUM_ENABLED: boolean;
   DD_TRACE_SELENIUM_WEBDRIVER_ENABLED: boolean;
@@ -1200,6 +1201,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_RESTIFY_ENABLED: boolean;
   DD_TRACE_RHEA_ENABLED: boolean;
   DD_TRACE_ROUTER_ENABLED: boolean;
+  DD_TRACE_RSTEST_ENABLED: boolean;
   DD_TRACE_SAMPLE_RATE: number | undefined;
   DD_TRACE_SAMPLING_RULES: import('../../../../index').SamplingRule[];
   DD_TRACE_SCOPE: string | undefined;

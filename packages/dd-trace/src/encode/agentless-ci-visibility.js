@@ -1,6 +1,12 @@
 'use strict'
 const { version: ddTraceVersion } = require('../../../../package.json')
-const { ITR_CORRELATION_ID, TEST_LEVELS_METADATA } = require('../../src/plugins/util/test')
+const {
+  ITR_CORRELATION_ID,
+  TEST_COMMAND,
+  TEST_LEVELS_METADATA,
+  TEST_SESSION_NAME,
+} = require('../../src/plugins/util/test')
+const { GIT_COMMIT_SHA, GIT_REPOSITORY_URL } = require('../../src/plugins/util/tags')
 const id = require('../../src/id')
 const {
   distributionMetric,
@@ -100,12 +106,114 @@ function clampDuration (duration) {
   return Number.isFinite(duration) && duration > 0 ? duration : 0
 }
 
+const MAX_TRACKED_SESSION_METADATA = 256
+
+function isCompleteTestLevelsMetadata (tags) {
+  return Boolean(
+    tags && (
+      TEST_COMMAND in tags ||
+      TEST_SESSION_NAME in tags ||
+      GIT_REPOSITORY_URL in tags ||
+      GIT_COMMIT_SHA in tags
+    )
+  )
+}
+
+function normalizeMetadataEntries (target, rawTags) {
+  if (target === TEST_LEVELS_METADATA) {
+    const cleaned = truncateTestLevelMetadataTags(rawTags)
+    return cleaned ? { cleaned, clearedKeys: [] } : null
+  }
+  if (!rawTags || typeof rawTags !== 'object') return null
+  const cleaned = {}
+  const clearedKeys = []
+  for (const key of Object.keys(rawTags)) {
+    const value = rawTags[key]
+    if (value === undefined) {
+      clearedKeys.push(key)
+    } else {
+      cleaned[key] = value
+    }
+  }
+  return { cleaned, clearedKeys }
+}
+
+function mergeTargetMetadata (target, existing, cleaned, clearedKeys) {
+  if (
+    target === TEST_LEVELS_METADATA &&
+    isCompleteTestLevelsMetadata(cleaned) &&
+    isCompleteTestLevelsMetadata(existing)
+  ) {
+    return { ...cleaned }
+  }
+  const merged = existing ? { ...existing } : {}
+  for (const key of clearedKeys) {
+    delete merged[key]
+  }
+  for (const key of Object.keys(cleaned)) {
+    merged[key] = cleaned[key]
+  }
+  return merged
+}
+
+function mapsEqual (a, b) {
+  const keysA = a ? Object.keys(a) : []
+  const keysB = b ? Object.keys(b) : []
+  if (keysA.length !== keysB.length) return false
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i]
+    if (!(key in b) || a[key] !== b[key]) return false
+  }
+  return true
+}
+
+function hasTargetMetadataConflict (target, existing, next, prevClearedKeys, incoming, incomingClearedKeys) {
+  if (!existing) {
+    if (prevClearedKeys && prevClearedKeys.size > 0) {
+      for (const key of Object.keys(incoming)) {
+        if (prevClearedKeys.has(key)) return true
+      }
+    }
+    return false
+  }
+  if (
+    target === TEST_LEVELS_METADATA &&
+    isCompleteTestLevelsMetadata(incoming) &&
+    isCompleteTestLevelsMetadata(existing)
+  ) {
+    return !mapsEqual(existing, next)
+  }
+  for (const key of Object.keys(existing)) {
+    if (!(key in next) || next[key] !== existing[key]) {
+      return true
+    }
+  }
+  if (prevClearedKeys && prevClearedKeys.size > 0) {
+    for (const key of Object.keys(incoming)) {
+      if (prevClearedKeys.has(key)) return true
+    }
+  }
+  for (const key of incomingClearedKeys) {
+    if (key in existing) return true
+  }
+  return false
+}
+
 class AgentlessCiVisibilityEncoder extends AgentEncoder {
+  #writer
   #cachedTestLevelsSource
   #cachedTestLevelsLookup
+  #globalMetadataTags = {}
+  #globalClearedMetadataKeys = new Map()
+  #clearedMetadataKeys = new Map()
+  #sessionMetadata = new Map()
+  #activeSessionId
+  #sessionMetadataApplied = false
+  #hasBufferedUnregisteredTestEvent = false
 
   constructor (writer, { tags }) {
     super(writer, INTAKE_SOFT_LIMIT)
+    this.#writer = writer
     // Holds a reference to the live `tags` object (instead of copying `env`/`runtime-id` out of it)
     // so a later change (e.g. a MicroVM clone resume) is picked up at flush time.
     this.tags = tags
@@ -120,26 +228,358 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     this.reset()
   }
 
-  addMetadataTags (tags) {
-    if (tags['*']) {
-      this.wildcardMetadataTags = {
-        ...this.wildcardMetadataTags,
-        ...tags['*'],
+  #flushIfBuffered () {
+    if (this._eventCount > 0 && typeof this.#writer?.flush === 'function') {
+      this.#writer.flush()
+    }
+  }
+
+  #updateClearedKeys (clearedMap, target, cleaned, clearedKeys) {
+    let targetCleared = clearedMap.get(target)
+    if (clearedKeys.length > 0) {
+      if (!targetCleared) {
+        targetCleared = new Set()
+        clearedMap.set(target, targetCleared)
+      }
+      for (const key of clearedKeys) {
+        targetCleared.add(key)
+      }
+    }
+    if (targetCleared) {
+      for (const key of Object.keys(cleaned)) {
+        targetCleared.delete(key)
+      }
+      if (targetCleared.size === 0) {
+        clearedMap.delete(target)
+      }
+    }
+  }
+
+  #traceHasTestEvent (trace) {
+    if (!Array.isArray(trace)) return false
+    for (let i = 0; i < trace.length; i++) {
+      if (trace[i] && ALLOWED_CONTENT_TYPES.has(trace[i].type)) return true
+    }
+    return false
+  }
+
+  #getTraceSessionId (trace) {
+    if (!Array.isArray(trace)) return
+    for (let i = 0; i < trace.length; i++) {
+      const span = trace[i]
+      if (!span || !ALLOWED_CONTENT_TYPES.has(span.type)) continue
+      if (span.type === 'test') {
+        const sid = span.meta?.test_session_id
+        if (sid !== undefined && sid !== null) return String(sid)
+      } else if (span.trace_id !== undefined && span.trace_id !== null) {
+        return typeof span.trace_id.toString === 'function'
+          ? span.trace_id.toString(10)
+          : String(span.trace_id)
+      }
+    }
+  }
+
+  #traceContainsSessionEnd (trace) {
+    if (!Array.isArray(trace)) return false
+    for (let i = 0; i < trace.length; i++) {
+      if (trace[i]?.type === 'test_session_end') return true
+    }
+    return false
+  }
+
+  #sessionDiffersFromActive (sessionEntry) {
+    const targets = new Set([
+      ...Object.keys(this.metadataTags),
+      ...Object.keys(this.#globalMetadataTags),
+      ...Object.keys(sessionEntry.targets),
+    ])
+    for (const target of targets) {
+      const desired = target in sessionEntry.targets
+        ? sessionEntry.targets[target]
+        : this.#globalMetadataTags[target]
+      if (!mapsEqual(this.metadataTags[target], desired)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  #applySessionEntry (sessionEntry, sessionId) {
+    const targets = new Set([
+      ...Object.keys(this.metadataTags),
+      ...Object.keys(this.#globalMetadataTags),
+      ...Object.keys(sessionEntry.targets),
+    ])
+    for (const target of targets) {
+      if (target in sessionEntry.targets) {
+        this.metadataTags[target] = { ...sessionEntry.targets[target] }
+        const targetCleared = sessionEntry.cleared.get(target)
+        if (targetCleared && targetCleared.size > 0) {
+          this.#clearedMetadataKeys.set(target, new Set(targetCleared))
+        } else {
+          this.#clearedMetadataKeys.delete(target)
+        }
+      } else {
+        if (target in this.#globalMetadataTags) {
+          this.metadataTags[target] = { ...this.#globalMetadataTags[target] }
+        } else {
+          delete this.metadataTags[target]
+        }
+        const globalCleared = this.#globalClearedMetadataKeys.get(target)
+        if (globalCleared && globalCleared.size > 0) {
+          this.#clearedMetadataKeys.set(target, new Set(globalCleared))
+        } else {
+          this.#clearedMetadataKeys.delete(target)
+        }
+      }
+    }
+    this.#activeSessionId = sessionId
+    this.#sessionMetadataApplied = true
+  }
+
+  #globalDiffersFromActive () {
+    const targets = new Set([
+      ...Object.keys(this.metadataTags),
+      ...Object.keys(this.#globalMetadataTags),
+    ])
+    for (const target of targets) {
+      if (!mapsEqual(this.metadataTags[target], this.#globalMetadataTags[target])) {
+        return true
+      }
+    }
+    return false
+  }
+
+  #applyGlobalMetadata () {
+    const targets = new Set([
+      ...Object.keys(this.metadataTags),
+      ...Object.keys(this.#globalMetadataTags),
+      ...this.#clearedMetadataKeys.keys(),
+      ...this.#globalClearedMetadataKeys.keys(),
+    ])
+    for (const target of targets) {
+      if (target === '*') continue
+      if (target in this.#globalMetadataTags) {
+        this.metadataTags[target] = { ...this.#globalMetadataTags[target] }
+      } else {
+        delete this.metadataTags[target]
+      }
+      const globalCleared = this.#globalClearedMetadataKeys.get(target)
+      if (globalCleared && globalCleared.size > 0) {
+        this.#clearedMetadataKeys.set(target, new Set(globalCleared))
+      } else {
+        this.#clearedMetadataKeys.delete(target)
+      }
+    }
+    this.#activeSessionId = undefined
+    this.#sessionMetadataApplied = false
+  }
+
+  encode (trace) {
+    const hasTestEvent = this.#traceHasTestEvent(trace)
+    const sessionId = hasTestEvent ? this.#getTraceSessionId(trace) : undefined
+    if (sessionId !== undefined && this.#sessionMetadata.has(sessionId)) {
+      const sessionEntry = this.#sessionMetadata.get(sessionId)
+      const metadataChanged = this.#sessionDiffersFromActive(sessionEntry)
+      if (metadataChanged) {
+        this.#flushIfBuffered()
+      }
+      if (this.#activeSessionId !== sessionId || metadataChanged) {
+        this.#applySessionEntry(sessionEntry, sessionId)
+      }
+    } else if (hasTestEvent) {
+      if (this.#sessionMetadataApplied) {
+        const metadataChanged = this.#globalDiffersFromActive()
+        if (metadataChanged) {
+          this.#flushIfBuffered()
+        }
+        this.#applyGlobalMetadata()
+      }
+      this.#hasBufferedUnregisteredTestEvent = true
+    }
+    const result = super.encode(trace)
+    if (sessionId !== undefined && this.#traceContainsSessionEnd(trace)) {
+      this.#sessionMetadata.delete(sessionId)
+      if (this.#activeSessionId === sessionId) {
+        this.#activeSessionId = undefined
+      }
+    }
+    return result
+  }
+
+  addMetadataTags (tags, sessionId) {
+    if (!tags || typeof tags !== 'object') return
+
+    const normalizedWildcard = tags['*'] ? normalizeMetadataEntries('*', tags['*']) : null
+    /** @type {Array<{ target: string, cleaned: Record<string, unknown>, clearedKeys: string[] }>} */
+    const normalizedTargets = []
+    for (const target of Object.keys(tags)) {
+      if (target === '*' || !tags[target] || !isAllowedMetadataTarget(target)) continue
+      const normalized = normalizeMetadataEntries(target, tags[target])
+      if (!normalized) continue
+      normalizedTargets.push({ target, ...normalized })
+    }
+
+    if (sessionId !== undefined && sessionId !== null && sessionId !== '') {
+      const sessionKey = String(sessionId)
+      let sessionEntry = this.#sessionMetadata.get(sessionKey)
+      if (!sessionEntry) {
+        if (this.#sessionMetadata.size >= MAX_TRACKED_SESSION_METADATA) {
+          const oldestKey = this.#sessionMetadata.keys().next().value
+          if (oldestKey !== undefined) this.#sessionMetadata.delete(oldestKey)
+        }
+        sessionEntry = { targets: {}, cleared: new Map() }
+        this.#sessionMetadata.set(sessionKey, sessionEntry)
+      }
+
+      for (const { target, cleaned, clearedKeys } of normalizedTargets) {
+        sessionEntry.targets[target] = mergeTargetMetadata(
+          target,
+          sessionEntry.targets[target],
+          cleaned,
+          clearedKeys
+        )
+        this.#updateClearedKeys(sessionEntry.cleared, target, cleaned, clearedKeys)
+      }
+
+      if (normalizedWildcard) {
+        const nextWildcard = mergeTargetMetadata(
+          '*',
+          this.wildcardMetadataTags,
+          normalizedWildcard.cleaned,
+          normalizedWildcard.clearedKeys
+        )
+        if (hasTargetMetadataConflict(
+          '*',
+          this.wildcardMetadataTags,
+          nextWildcard,
+          this.#clearedMetadataKeys.get('*'),
+          normalizedWildcard.cleaned,
+          normalizedWildcard.clearedKeys
+        )) {
+          this.#flushIfBuffered()
+        }
+        this.wildcardMetadataTags = nextWildcard
+        this.#updateClearedKeys(
+          this.#clearedMetadataKeys,
+          '*',
+          normalizedWildcard.cleaned,
+          normalizedWildcard.clearedKeys
+        )
+      }
+
+      if (
+        this._eventCount === 0 ||
+        this.#activeSessionId === sessionKey ||
+        (!this.#hasBufferedUnregisteredTestEvent && !this.#sessionMetadataApplied)
+      ) {
+        let conflicts = false
+        const targetsToCheck = this.#activeSessionId === sessionKey
+          ? normalizedTargets
+          : Object.keys(sessionEntry.targets).map(target => {
+            const incoming = normalizedTargets.find(entry => entry.target === target)
+            return incoming || { target, cleaned: sessionEntry.targets[target], clearedKeys: [] }
+          })
+        for (const { target, cleaned, clearedKeys } of targetsToCheck) {
+          const existing = this.metadataTags[target]
+          const next = sessionEntry.targets[target]
+          if (hasTargetMetadataConflict(
+            target,
+            existing,
+            next,
+            this.#clearedMetadataKeys.get(target),
+            cleaned,
+            clearedKeys
+          )) {
+            conflicts = true
+            break
+          }
+        }
+        if (conflicts) {
+          this.#flushIfBuffered()
+        }
+        this.#applySessionEntry(sessionEntry, sessionKey)
+      }
+      return
+    }
+
+    let hasConflict = false
+    let nextWildcard
+    if (normalizedWildcard) {
+      nextWildcard = mergeTargetMetadata(
+        '*',
+        this.wildcardMetadataTags,
+        normalizedWildcard.cleaned,
+        normalizedWildcard.clearedKeys
+      )
+      if (hasTargetMetadataConflict(
+        '*',
+        this.wildcardMetadataTags,
+        nextWildcard,
+        this.#clearedMetadataKeys.get('*'),
+        normalizedWildcard.cleaned,
+        normalizedWildcard.clearedKeys
+      )) {
+        hasConflict = true
       }
     }
 
-    for (const target of Object.keys(tags)) {
-      if (target === '*' || !tags[target] || !isAllowedMetadataTarget(target)) continue
-
-      const targetTags = target === TEST_LEVELS_METADATA
-        ? truncateTestLevelMetadataTags(tags[target])
-        : tags[target]
-      if (!targetTags) continue
-
-      this.metadataTags[target] = {
-        ...this.metadataTags[target],
-        ...targetTags,
+    /**
+     * @type {Array<{
+     *   target: string,
+     *   next: Record<string, unknown>,
+     *   cleaned: Record<string, unknown>,
+     *   clearedKeys: string[],
+     * }>}
+     */
+    const plannedTargets = []
+    for (const { target, cleaned, clearedKeys } of normalizedTargets) {
+      const existingActive = this.metadataTags[target]
+      const existingGlobal = this.#sessionMetadataApplied
+        ? this.#globalMetadataTags[target]
+        : (this.#globalMetadataTags[target] ?? existingActive)
+      const next = mergeTargetMetadata(target, existingGlobal, cleaned, clearedKeys)
+      if (!hasConflict && hasTargetMetadataConflict(
+        target,
+        existingActive,
+        next,
+        this.#clearedMetadataKeys.get(target),
+        cleaned,
+        clearedKeys
+      )) {
+        hasConflict = true
       }
+      plannedTargets.push({ target, next, cleaned, clearedKeys })
+    }
+
+    if (hasConflict) {
+      this.#flushIfBuffered()
+    }
+
+    if (normalizedWildcard && nextWildcard) {
+      this.wildcardMetadataTags = nextWildcard
+      this.#updateClearedKeys(
+        this.#clearedMetadataKeys,
+        '*',
+        normalizedWildcard.cleaned,
+        normalizedWildcard.clearedKeys
+      )
+    }
+
+    for (const { target, next, cleaned, clearedKeys } of plannedTargets) {
+      this.#globalMetadataTags[target] = { ...next }
+      this.#updateClearedKeys(this.#globalClearedMetadataKeys, target, cleaned, clearedKeys)
+      this.metadataTags[target] = next
+      const globalCleared = this.#globalClearedMetadataKeys.get(target)
+      if (globalCleared && globalCleared.size > 0) {
+        this.#clearedMetadataKeys.set(target, new Set(globalCleared))
+      } else {
+        this.#clearedMetadataKeys.delete(target)
+      }
+    }
+
+    if (plannedTargets.length > 0) {
+      this.#activeSessionId = undefined
     }
   }
 
@@ -516,6 +956,7 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
   reset () {
     this._reset()
     this._eventCount = 0
+    this.#hasBufferedUnregisteredTestEvent = false
   }
 }
 

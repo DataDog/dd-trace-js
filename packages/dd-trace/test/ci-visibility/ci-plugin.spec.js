@@ -67,6 +67,8 @@ describe('CiPlugin', () => {
   let CiPlugin
   let distributionMetric
   let getCodeOwnersFileEntries
+  let getLocalCheckoutIdentity
+  let getRecordedCheckoutIdentity
   let getRepositoryRoot
   let getTestEnvironmentMetadata
   let getUserProviderGitMetadata
@@ -76,6 +78,8 @@ describe('CiPlugin', () => {
   beforeEach(() => {
     distributionMetric = sinon.stub()
     getCodeOwnersFileEntries = sinon.stub()
+    getLocalCheckoutIdentity = sinon.stub()
+    getRecordedCheckoutIdentity = sinon.stub()
     getRepositoryRoot = sinon.stub()
     getTestEnvironmentMetadata = sinon.stub().returns(getTestEnvironmentMetadataPayload())
     getUserProviderGitMetadata = sinon.stub().returns({})
@@ -90,6 +94,8 @@ describe('CiPlugin', () => {
         incrementCountMetric,
       },
       './util/git': {
+        getLocalCheckoutIdentity,
+        getRecordedCheckoutIdentity,
         getRepositoryRoot,
       },
       './util/user-provided-git': { getUserProviderGitMetadata },
@@ -236,6 +242,48 @@ describe('CiPlugin', () => {
     assert.strictEqual(plugin.testConfiguration.commitHeadSha, head)
     assert.strictEqual(plugin.testConfiguration.commitHeadMessage, undefined)
     assert.strictEqual(plugin.testConfiguration.commitMessage, 'explicit commit message')
+  })
+
+  it('skips full Git metadata extraction for an unchanged worktree and drops stale PR head on HEAD change', () => {
+    const initialSha = '1'.repeat(40)
+    const nextSha = '2'.repeat(40)
+    const prHeadSha = '3'.repeat(40)
+    const initialMeta = {
+      ...getTestEnvironmentMetadataPayload(),
+      'git.checkout.root': '/workspace',
+      [CI_WORKSPACE_PATH]: '/workspace',
+      [GIT_COMMIT_SHA]: initialSha,
+      [GIT_BRANCH]: 'feature',
+      [GIT_COMMIT_HEAD_SHA]: prHeadSha,
+      [GIT_COMMIT_HEAD_MESSAGE]: 'outer PR message',
+    }
+    const nextMeta = {
+      ...initialMeta,
+      [GIT_COMMIT_SHA]: nextSha,
+      [GIT_BRANCH]: 'other',
+    }
+    getTestEnvironmentMetadata.onFirstCall().returns(initialMeta)
+    getTestEnvironmentMetadata.onSecondCall().returns(nextMeta)
+    getRepositoryRoot.returns('/workspace')
+    getRecordedCheckoutIdentity.withArgs(initialMeta).returns({ sha: initialSha, branch: '' })
+    getLocalCheckoutIdentity.onFirstCall().returns({ sha: initialSha, branch: '' })
+    getLocalCheckoutIdentity.onSecondCall().returns({ sha: nextSha, branch: 'other' })
+
+    const plugin = createPlugin('agent_proxy')
+    sinon.assert.calledOnce(getTestEnvironmentMetadata)
+
+    const unchanged = plugin._resolveCheckoutContext('/workspace')
+    assert.strictEqual(unchanged.testEnvironmentMetadata, initialMeta)
+    assert.strictEqual(unchanged.isAlternateCheckout, undefined)
+    sinon.assert.calledOnce(getTestEnvironmentMetadata)
+
+    const refreshed = plugin._resolveCheckoutContext('/workspace')
+    sinon.assert.calledTwice(getTestEnvironmentMetadata)
+    assert.strictEqual(refreshed.isAlternateCheckout, true)
+    assert.strictEqual(refreshed.testConfiguration.sha, nextSha)
+    assert.strictEqual(refreshed.testConfiguration.branch, 'other')
+    assert.strictEqual(refreshed.testConfiguration.commitHeadSha, undefined)
+    assert.strictEqual(refreshed.testConfiguration.commitHeadMessage, undefined)
   })
 
   it('clears ITR state when library configuration fails', () => {

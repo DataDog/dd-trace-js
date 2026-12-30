@@ -60,6 +60,7 @@ const SRC_FILES = [
 const PROCESS_ENV_DISABLE_ALLOW_FILES = [
   '.mochamultireporterrc.js',
   'ci/init.js',
+  'ci/rstest-setup.mjs',
   'ci/vitest-no-worker-init-node-setup.mjs',
   'ci/vitest-no-worker-init-setup.mjs',
   'nyc.config.js',
@@ -67,6 +68,7 @@ const PROCESS_ENV_DISABLE_ALLOW_FILES = [
   'packages/datadog-instrumentations/src/helpers/bundler-log.js',
   'packages/datadog-instrumentations/src/cypress-config.js',
   'packages/datadog-instrumentations/src/mocha/main.js',
+  'packages/datadog-instrumentations/src/rstest-main.js',
   'packages/datadog-instrumentations/src/vitest.js',
   'packages/dd-trace/src/ci-visibility/test-optimization-cache.js',
   'packages/dd-trace/src/ci-visibility/test-optimization-http-cache.js',
@@ -1181,6 +1183,7 @@ export default [
       'packages/datadog-plugin-cucumber/test/**/*.js',
       'packages/datadog-plugin-cypress/test/**/*.js',
       'packages/datadog-plugin-playwright/test/**/*.js',
+      'packages/datadog-plugin-rstest/test/**/*.js',
       'packages/datadog-plugin-vitest/test/**/*.js',
     ],
     plugins: {

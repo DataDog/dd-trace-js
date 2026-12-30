@@ -493,6 +493,7 @@ Playback with missing per-response start events remains a live validation gap.
 <h5 id="restify"></h5>
 <h5 id="rhea"></h5>
 <h5 id="router"></h5>
+<h5 id="rstest"></h5>
 <h5 id="selenium"></h5>
 <h5 id="sharedb"></h5>
 <h5 id="supabase"></h5>
@@ -587,6 +588,7 @@ Playback with missing per-response start events remains a live validation gap.
 * [restify](./interfaces/plugins.restify.html)
 * [rhea](./interfaces/plugins.rhea.html)
 * [router](./interfaces/plugins.router.html)
+* [rstest](./interfaces/plugins.rstest.html)
 * [selenium](./interfaces/plugins.selenium.html)
 * [sharedb](./interfaces/plugins.sharedb.html)
 * [supabase](./interfaces/plugins.supabase.html)

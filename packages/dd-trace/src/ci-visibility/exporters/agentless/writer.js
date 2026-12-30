@@ -106,8 +106,8 @@ class Writer extends BaseWriter {
     incrementCountMetric(TELEMETRY_ENDPOINT_PAYLOAD_REQUESTS, compressed ? COMPRESSED_REQUEST_TAGS : REQUEST_TAGS)
   }
 
-  addMetadataTags (tags) {
-    this._encoder.addMetadataTags(tags)
+  addMetadataTags (tags, sessionId) {
+    this._encoder.addMetadataTags(tags, sessionId)
   }
 }
 

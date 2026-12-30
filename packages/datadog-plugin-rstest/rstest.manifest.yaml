@@ -1,0 +1,11 @@
+_v: 1
+name: rstest
+display_name: Rstest
+description: Instruments Rstest test, suite, module, and session lifecycles for Test Optimization, including results,
+  code coverage, test skipping, retries, and test management.
+packages:
+- name: '@rstest/core'
+category:
+- test.execution
+systems: []
+creation_date: '2026-12-24'

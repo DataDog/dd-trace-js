@@ -1381,4 +1381,57 @@ describe('selected checkout context', () => {
       'side-2.spec.js': [1],
     })
   })
+
+  it('refreshes CiPlugin checkout context when HEAD changes in the same worktree', () => {
+    const repoDir = path.join(directory, 'same-worktree-head-change')
+    fs.mkdirSync(repoDir)
+    git(repoDir, ['init', '-b', 'main'])
+    git(repoDir, ['remote', 'add', 'origin', 'https://github.com/example/same-worktree.git'])
+    const commitFile = (file, content, msg) => {
+      fs.writeFileSync(path.join(repoDir, file), content)
+      git(repoDir, ['add', file])
+      git(repoDir, [
+        '-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+        'commit', '-m', msg,
+      ])
+      return git(repoDir, ['rev-parse', 'HEAD'])
+    }
+
+    const firstSha = commitFile('a.txt', 'first\n', 'first commit')
+    const CiPlugin = require('../../../src/plugins/ci_plugin')
+    const { getTestEnvironmentMetadata } = require('../../../src/plugins/util/test')
+    const { GIT_COMMIT_SHA } = require('../../../src/plugins/util/tags')
+
+    class TestCheckoutPlugin extends CiPlugin {
+      static id = 'rstest'
+    }
+
+    const plugin = new TestCheckoutPlugin({ _exporter: {} })
+    const initialMeta = getTestEnvironmentMetadata('rstest', {}, false, repoDir)
+    plugin.config = {}
+    plugin.shouldSkipGitMetadataExtraction = false
+    const initialCtx = plugin._buildCheckoutContext(initialMeta, repoDir, [])
+    plugin.testEnvironmentMetadata = initialCtx.testEnvironmentMetadata
+    plugin.repositoryRoot = initialCtx.repositoryRoot
+    plugin.codeOwnersEntries = initialCtx.codeOwnersEntries
+    plugin.testConfiguration = initialCtx.testConfiguration
+
+    assert.strictEqual(plugin.testEnvironmentMetadata[GIT_COMMIT_SHA], firstSha)
+
+    // Unchanged HEAD in the same worktree reuses defaultContext without flagging alternate checkout.
+    const unchangedCtx = plugin._resolveCheckoutContext(repoDir)
+    assert.strictEqual(unchangedCtx.testEnvironmentMetadata, plugin.testEnvironmentMetadata)
+    assert.strictEqual(unchangedCtx.isAlternateCheckout, undefined)
+
+    // Advancing HEAD in the same worktree refreshes Git metadata and backend testConfiguration.
+    const secondSha = commitFile('b.txt', 'second\n', 'second commit')
+    assert.notStrictEqual(secondSha, firstSha)
+
+    const refreshedCtx = plugin._resolveCheckoutContext(repoDir)
+    assert.strictEqual(refreshedCtx.isAlternateCheckout, true)
+    assert.strictEqual(refreshedCtx.testEnvironmentMetadata[GIT_COMMIT_SHA], secondSha)
+    assert.strictEqual(refreshedCtx.testConfiguration.sha, secondSha)
+    assert.strictEqual(refreshedCtx.testConfiguration.isAlternateCheckout, true)
+    assert.strictEqual(refreshedCtx.testConfiguration.commitHeadSha, undefined)
+  })
 })

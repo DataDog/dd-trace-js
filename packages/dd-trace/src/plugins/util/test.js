@@ -101,6 +101,7 @@ const {
   getCountsAsync,
   hasLocalGitObject,
   hasLocalGitObjectAsync,
+  recordCheckoutIdentity,
 } = require('./git')
 
 /**
@@ -273,6 +274,7 @@ const NOT_SUPPORTED_GRANULARITY_IMPACTED_TESTS_FRAMEWORKS = new Set([
   'mocha',
   'playwright',
   'vitest',
+  'rstest',
   'cypress',
   'webdriverio',
 ])
@@ -355,6 +357,7 @@ const TEST_MANAGEMENT_IS_DISABLED = 'test.test_management.is_test_disabled'
 const TEST_MANAGEMENT_IS_QUARANTINED = 'test.test_management.is_quarantined'
 const TEST_MANAGEMENT_ENABLED = 'test.test_management.enabled'
 const TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED = 'test.test_management.attempt_to_fix_passed'
+const TEST_FAILURE_SUPPRESSION_REASON = 'test.failure_suppression_reason'
 
 const MAX_TEST_MANAGEMENT_REPORT_ITEMS = 5
 const MAX_TEST_OPTIMIZATION_NAME_LENGTH = 160
@@ -659,6 +662,7 @@ module.exports = {
   TEST_MANAGEMENT_IS_QUARANTINED,
   TEST_MANAGEMENT_ENABLED,
   TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED,
+  TEST_FAILURE_SUPPRESSION_REASON,
   getLibraryCapabilitiesTags,
   assignSessionRequestErrorTags,
   getSessionRequestErrorTags,
@@ -846,9 +850,10 @@ function checkShaDiscrepancies (
  * @param {string=} testFramework
  * @param {TestEnvironmentConfig=} config
  * @param {boolean=} shouldSkipGitMetadataExtraction
+ * @param {string=} cwd
  * @returns {TestEnvironmentMetadata}
  */
-function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadataExtraction = false) {
+function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadataExtraction = false, cwd) {
   const ciMetadata = getCIMetadata({ skipFilesystemReads: shouldSkipGitMetadataExtraction })
   const userProvidedGitMetadata = getUserProviderGitMetadata()
 
@@ -862,6 +867,7 @@ function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadat
       headCommitSha: ciMetadata[GIT_COMMIT_HEAD_SHA],
       pullRequestBaseBranchSha: userProvidedGitMetadata[GIT_PULL_REQUEST_BASE_BRANCH_SHA] ||
         ciMetadata[GIT_PULL_REQUEST_BASE_BRANCH_SHA],
+      cwd,
     })
 
     checkShaDiscrepancies(ciMetadata, userProvidedGitMetadata, {
@@ -922,7 +928,9 @@ function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadat
   if (config && config.service) {
     metadata['service.name'] = config.service
   }
-  return removeInvalidMetadata(metadata)
+  const cleanedMetadata = removeInvalidMetadata(metadata)
+  recordCheckoutIdentity?.(cleanedMetadata, gitMetadata)
+  return cleanedMetadata
 }
 
 /** @returns {Record<string, string>} */
@@ -1225,7 +1233,7 @@ const MATCHER_REGEX = 5
 
 const WILDCARD_OR_ESCAPE_REGEX = /[*?\\]/
 
-function getCodeOwnersFileEntries (rootDir) {
+function getCodeOwnersFileEntries (rootDir, { fallbackToCwd = true } = {}) {
   let codeOwnersContent
   let usedRootDir = rootDir
   let isTriedCwd = false
@@ -1240,7 +1248,7 @@ function getCodeOwnersFileEntries (rootDir) {
   codeOwnersContent = readCodeOwners(usedRootDir)
 
   // If we haven't found CODEOWNERS in the provided root dir, we try with process.cwd()
-  if (!codeOwnersContent && !isTriedCwd) {
+  if (!codeOwnersContent && !isTriedCwd && fallbackToCwd) {
     codeOwnersContent = readCodeOwners(processCwd)
   }
 
@@ -2820,6 +2828,7 @@ function isAttemptToFixSupported (testFramework, frameworkVersion) {
 }
 
 function isFailedTestReplaySupported (testFramework, frameworkVersion) {
+  if (testFramework === 'rstest') return false
   return testFramework === 'playwright'
     ? satisfies(frameworkVersion, MINIMUM_FRAMEWORK_VERSION_FOR_FAILED_TEST_REPLAY[testFramework])
     : true

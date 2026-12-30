@@ -306,5 +306,76 @@ describe('Test Optimization initialization', () => {
 
       assert.strictEqual(result.status, 0, result.stderr)
     }
+
+    const rstestWorkerScript = `
+      process.argv[1] = '/repo/node_modules/@rstest/core/dist/worker.js'
+      ${script}
+    `
+    const rstestWorkerResult = spawnSync(process.execPath, ['-e', rstestWorkerScript], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        NODE_OPTIONS: '',
+        DD_RSTEST_WORKER: '1',
+      },
+    })
+    assert.strictEqual(rstestWorkerResult.status, 0, rstestWorkerResult.stderr)
+  })
+
+  it('skips initialization only in Rstest workers without registering DD_RSTEST_WORKER in supported configs', () => {
+    const originalRstestWorker = process.env.DD_RSTEST_WORKER
+    const originalArgv1 = process.argv[1]
+    process.env.DD_RSTEST_WORKER = '1'
+
+    const loadInit = (argv1) => {
+      const tracer = { init: sinon.stub(), use: sinon.stub() }
+      process.argv[1] = argv1
+      const exported = proxyquire('../../../../ci/init', {
+        '../packages/dd-trace': tracer,
+        '../packages/dd-trace/src/config/helper': {
+          getEnvironmentVariable: () => undefined,
+          getValueFromEnvSources: (name, skipDefault) => {
+            if (name === 'DD_RSTEST_WORKER') {
+              throw new Error('DD_RSTEST_WORKER should be read as an internal env var')
+            }
+            return skipDefault
+          },
+        },
+        '../packages/dd-trace/src/log': { debug: sinon.stub() },
+      })
+      return { exported, tracer }
+    }
+
+    try {
+      // Actual Rstest worker entrypoint (POSIX and Windows separators) skips initialization.
+      for (const workerEntry of [
+        '/repo/node_modules/@rstest/core/dist/worker.js',
+        'C:\\repo\\node_modules\\@rstest\\core\\dist\\worker.mjs',
+      ]) {
+        const { exported, tracer } = loadInit(workerEntry)
+        sinon.assert.notCalled(tracer.init)
+        assert.notStrictEqual(exported, tracer)
+        assertNoopTracerInterface(exported)
+      }
+
+      // Non-worker subprocesses inheriting DD_RSTEST_WORKER=1 (e.g. nested Rstest CLI or child script)
+      // must still initialize dd-trace/ci/init.
+      for (const nonWorkerEntry of [
+        undefined,
+        '/repo/node_modules/@rstest/core/bin/rstest.js',
+        '/repo/scripts/nested-subprocess.js',
+      ]) {
+        const { exported, tracer } = loadInit(nonWorkerEntry)
+        sinon.assert.calledOnce(tracer.init)
+        assert.strictEqual(exported, tracer)
+      }
+    } finally {
+      process.argv[1] = originalArgv1
+      if (originalRstestWorker === undefined) {
+        delete process.env.DD_RSTEST_WORKER
+      } else {
+        process.env.DD_RSTEST_WORKER = originalRstestWorker
+      }
+    }
   })
 })

@@ -4271,6 +4271,13 @@
         "default": "true"
       }
     ],
+    "DD_TRACE_RSTEST_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true"
+      }
+    ],
     "DD_TRACE_SAMPLE_RATE": [
       {
         "implementation": "B",
