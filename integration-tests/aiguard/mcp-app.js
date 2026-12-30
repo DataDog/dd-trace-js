@@ -5,6 +5,8 @@ require('dd-trace').init({ flushInterval: 0 })
 const fs = require('node:fs')
 const path = require('node:path')
 
+const v2 = require('@modelcontextprotocol/client')
+const { StdioClientTransport: StdioClientTransportV2 } = require('@modelcontextprotocol/client/stdio')
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js')
 const { SSEClientTransport } = require('@modelcontextprotocol/sdk/client/sse.js')
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js')
@@ -52,12 +54,20 @@ function createMcpServer (label) {
   return server
 }
 
+// The MCP v2 clients talk to the same MCP v1 servers over stdio, streamable HTTP and SSE, because the
+// protocol is the same and the instrumentation is only on the client side.
 const SDKS = {
   v1: {
     Client,
     SSEClientTransport,
     StdioClientTransport,
     StreamableHTTPClientTransport,
+  },
+  v2: {
+    Client: v2.Client,
+    SSEClientTransport: v2.SSEClientTransport,
+    StdioClientTransport: StdioClientTransportV2,
+    StreamableHTTPClientTransport: v2.StreamableHTTPClientTransport,
   },
 }
 
@@ -168,8 +178,7 @@ function connect (kind, sdkName) {
  * @returns {keyof SDKS}
  */
 function sdkOf (req) {
-  if (req.query.sdk !== undefined && req.query.sdk !== 'v1') throw new Error(`Unknown SDK ${req.query.sdk}`)
-  return 'v1'
+  return req.query.sdk === 'v2' ? 'v2' : 'v1'
 }
 
 /**
@@ -226,12 +235,14 @@ app.get('/mcp/openai', async (req, res) => {
 })
 
 // The model gets the tools that two clients listed, under their own names, and calls both in one
-// response. AI Guard links each tool call to the server of the client that listed its schema.
+// response. AI Guard links each tool call to the server of the client that listed its schema. With
+// sseSdk=v2, the SSE client comes from the other SDK.
 app.get('/mcp/openai-two', async (req, res) => {
   try {
     const listed = []
-    for (const [prefix, kind] of [['a__', 'stdio'], ['b__', 'sse']]) {
-      const client = await connect(kind, sdkOf(req))
+    const sseSdk = req.query.sseSdk === 'v2' ? 'v2' : sdkOf(req)
+    for (const [prefix, kind, sdkName] of [['a__', 'stdio', sdkOf(req)], ['b__', 'sse', sseSdk]]) {
+      const client = await connect(kind, sdkName)
       const { tools } = await client.listTools()
       listed.push({ prefix, client, tool: tools.find(candidate => candidate.name === 'write_file') })
     }
