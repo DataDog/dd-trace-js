@@ -26,6 +26,7 @@ let interval = null
 let client = null
 let lastTime = 0
 let lastCpuUsage = null
+let lastAllocatedBytes
 let eventLoopDelayObserver = null
 let capture = null
 let unsubscribeIdentityRefresh = null
@@ -77,6 +78,8 @@ module.exports = {
     }
 
     lastTime = performance.now()
+    // @ts-expect-error - Available on Node.js >= 25
+    lastAllocatedBytes = v8.getHeapStatistics().total_allocated_bytes
 
     if (nativeMetrics) {
       capture = () => {
@@ -124,6 +127,7 @@ module.exports = {
     client = null
     capture = null
     lastCpuUsage = null
+    lastAllocatedBytes = undefined
 
     gcObserver?.disconnect()
     gcObserver = null
@@ -246,6 +250,13 @@ function captureEventLoopDelay () {
 
 function captureHeapStats () {
   const stats = v8.getHeapStatistics()
+  // @ts-expect-error - Available on Node.js >= 25
+  const allocatedBytes = stats.total_allocated_bytes
+
+  if (typeof allocatedBytes === 'number') {
+    client.count('runtime.node.heap.total_allocated', allocatedBytes - lastAllocatedBytes)
+    lastAllocatedBytes = allocatedBytes
+  }
 
   client.gauge('runtime.node.heap.total_heap_size', stats.total_heap_size)
   client.gauge('runtime.node.heap.total_heap_size_executable', stats.total_heap_size_executable)
