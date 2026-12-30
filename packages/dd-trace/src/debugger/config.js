@@ -20,6 +20,7 @@ module.exports = function getDebuggerConfig (config, inputPath) {
     debug: config.debug,
     dynamicInstrumentation: config.dynamicInstrumentation,
     env: config.resource.DD_ENV,
+    exporter: config.exporter,
     hostname: config.agent.DD_AGENT_HOST,
     logLevel: config.logging.DD_TRACE_LOG_LEVEL,
     port: config.agent.DD_TRACE_AGENT_PORT,

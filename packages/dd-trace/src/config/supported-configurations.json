@@ -2354,6 +2354,32 @@
         "default": "true"
       }
     ],
+    "DD_TRACE_AGENT_CONNECT_TIMEOUT_MS": [
+      {
+        "implementation": "A",
+        "type": "int",
+        "namespace": "exporter",
+        "configurationNames": [
+          "exporter.connectTimeoutMs"
+        ],
+        "transform": "optionalTimeoutMs",
+        "default": "0",
+        "description": "Destroys an exporter socket that has not connected within this many milliseconds, failing the request with a retriable ETIMEDOUT. 0 disables it."
+      }
+    ],
+    "DD_TRACE_AGENT_MAX_BUFFER_BYTES": [
+      {
+        "implementation": "A",
+        "type": "int",
+        "namespace": "exporter",
+        "configurationNames": [
+          "exporter.maxBufferBytes"
+        ],
+        "transform": "positiveInteger",
+        "default": "67108864",
+        "description": "Maximum payload bytes of exporter requests that are queued or in flight. Payloads beyond it are dropped."
+      }
+    ],
     "DD_TRACE_AGENT_PORT": [
       {
         "implementation": "A",
@@ -2375,6 +2401,19 @@
           "protocolVersion"
         ],
         "default": "0.4"
+      }
+    ],
+    "DD_TRACE_AGENT_TIMEOUT_MS": [
+      {
+        "implementation": "A",
+        "type": "int",
+        "namespace": "exporter",
+        "configurationNames": [
+          "exporter.timeoutMs"
+        ],
+        "transform": "timeoutMs",
+        "default": "2000",
+        "description": "Socket inactivity timeout of exporter requests that do not set their own timeout."
       }
     ],
     "DD_TRACE_AGENT_URL": [

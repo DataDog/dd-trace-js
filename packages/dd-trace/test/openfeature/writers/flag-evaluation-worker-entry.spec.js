@@ -24,6 +24,7 @@ describe('flag evaluation worker entry point', () => {
   let requests
   let state
   let log
+  let exporterSettings
 
   beforeEach(() => {
     clock = sinon.useFakeTimers()
@@ -33,6 +34,7 @@ describe('flag evaluation worker entry point', () => {
     Object.defineProperty(globalThis, ddTrace, { ...descriptor, writable: true })
     port = Object.assign(new EventEmitter(), { close: sinon.spy(), postMessage: sinon.spy() })
     state = createWorkerState()
+    exporterSettings = {}
     // Keep the real consumer and accounting; give the simulated isolate its own telemetry module.
     const telemetry = proxyquire(writers + 'flag-evaluation-telemetry', {})
     const Base = proxyquire(writers + 'base', {
@@ -59,8 +61,10 @@ describe('flag evaluation worker entry point', () => {
           route: { url: 'http://localhost:8126/', basePath: '', id: 1, onUnavailable: true },
           context: { service: 'test' },
           state: state.buffer,
+          exporterSettings: { connectTimeoutMs: 250, timeoutMs: 3000, maxBufferBytes: 16_777_216 },
         },
       },
+      '../../exporters/common/settings': { settings: exporterSettings, '@noCallThru': true },
       './flag-evaluation-telemetry': telemetry,
       './flag-evaluation-consumer': Consumer,
       // Loading the entry point in-process must not reconfigure the suite's logger.
@@ -92,6 +96,11 @@ describe('flag evaluation worker entry point', () => {
       events: [{ flagKey: 'flag', timestamp: 100 }, { flagKey: 'flag', timestamp: 100 }],
     })
   }
+
+  // The worker has no tracer config of its own, so it takes the exporter settings from the parent.
+  it('applies the exporter settings passed by the parent', () => {
+    assert.deepStrictEqual(exporterSettings, { connectTimeoutMs: 250, timeoutMs: 3000, maxBufferBytes: 16_777_216 })
+  })
 
   it('closes promptly after the last in-flight payload, not before delivery completes', () => {
     post()

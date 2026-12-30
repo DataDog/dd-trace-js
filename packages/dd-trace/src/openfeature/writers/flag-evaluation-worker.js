@@ -6,10 +6,13 @@ const port = /** @type {import('node:worker_threads').MessagePort} */ (parentPor
 // Bootstrap only the lifecycle registry, never the tracer or its preload entrypoints.
 globalThis[Symbol.for('dd-trace')] = { beforeExitHandlers: new Set() }
 
+const { settings: exporterSettings } = require('../../exporters/common/settings')
 const logWriter = require('../../log/writer')
 const { configureWorkerTelemetry } = require('./flag-evaluation-telemetry')
 const state = new Int32Array(workerData.state)
 configureWorkerTelemetry(state)
+// The worker has no tracer config of its own.
+Object.assign(exporterSettings, workerData.exporterSettings)
 const FlagEvaluationConsumer = require('./flag-evaluation-consumer')
 
 /** @param {'debug' | 'info' | 'warn' | 'error'} level */

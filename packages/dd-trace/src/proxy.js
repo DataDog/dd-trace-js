@@ -156,6 +156,8 @@ class Tracer extends NoopProxy {
     try {
       const config = getConfig(options) // TODO: support dynamic code config
 
+      require('./exporters/common/settings').configure(config)
+
       if (IS_AWS_LAMBDA_MICROVM) {
         this.#registerMicroVmRunHook(config)
       }

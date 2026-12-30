@@ -95,6 +95,11 @@ describe('debugger/index', () => {
         DD_DYNAMIC_INSTRUMENTATION_REDACTED_IDENTIFIERS: ['foo'],
         DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: ['password'],
       },
+      exporter: {
+        DD_TRACE_AGENT_CONNECT_TIMEOUT_MS: 250,
+        DD_TRACE_AGENT_TIMEOUT_MS: 3000,
+        DD_TRACE_AGENT_MAX_BUFFER_BYTES: 16_777_216,
+      },
       logging: { DD_TRACE_LOG_LEVEL: 'info' },
       resource: {
         DD_ENV: 'test-env',
@@ -590,6 +595,11 @@ describe('debugger/index', () => {
           DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: ['password'],
         },
         env: 'test-env',
+        exporter: {
+          DD_TRACE_AGENT_CONNECT_TIMEOUT_MS: 250,
+          DD_TRACE_AGENT_TIMEOUT_MS: 3000,
+          DD_TRACE_AGENT_MAX_BUFFER_BYTES: 16_777_216,
+        },
         hostname: 'test-host',
         inputPath: '/debugger/v2/input',
         logLevel: 'info',

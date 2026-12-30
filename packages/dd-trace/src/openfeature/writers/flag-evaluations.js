@@ -7,6 +7,7 @@ const { channel } = require('dc-polyfill')
 const { FLAG_EVALUATION_FLUSH_INTERVAL, FLAG_EVALUATION_QUEUE_CAP } = require('../constants/constants')
 const { EVP_PROXY_PATH_V2 } = require('../../evp_proxy/constants')
 const { getEnvironmentVariables } = require('../../config/helper')
+const { settings: exporterSettings } = require('../../exporters/common/settings')
 const log = require('../../log')
 const { normalizeFlagEvaluationEvent, normalizeTargetingKey } = require('./flag-evaluation-pii')
 const {
@@ -290,7 +291,11 @@ class FlagEvaluationsWriter {
         execArgv,
         env,
         workerData: {
-          route: this.#serializedRoute, context: this.#context, state: this.#state.buffer, logging: this.#logging,
+          route: this.#serializedRoute,
+          context: this.#context,
+          state: this.#state.buffer,
+          logging: this.#logging,
+          exporterSettings,
         },
       })
       this.#worker.on('error', error => this.#fail(

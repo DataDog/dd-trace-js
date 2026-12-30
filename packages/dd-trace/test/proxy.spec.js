@@ -23,6 +23,7 @@ const legacyStorage = storage('legacy')
 describe('TracerProxy', () => {
   let ProxyClass
   let proxy
+  let exporterSettings
   let DatadogTracer
   let NoopTracer
   let AIGuardSdk
@@ -197,6 +198,11 @@ describe('TracerProxy', () => {
       iast: {},
       DD_CRASHTRACKING_ENABLED: false,
       dynamicInstrumentation: {},
+      exporter: {
+        DD_TRACE_AGENT_CONNECT_TIMEOUT_MS: 0,
+        DD_TRACE_AGENT_TIMEOUT_MS: 2000,
+        DD_TRACE_AGENT_MAX_BUFFER_BYTES: 64 * 1024 * 1024,
+      },
       remoteConfig: {
         DD_REMOTE_CONFIGURATION_ENABLED: true,
       },
@@ -211,6 +217,7 @@ describe('TracerProxy', () => {
       llmobs: {},
     }
     Config = sinon.stub().returns(config)
+    exporterSettings = { configure: sinon.spy() }
 
     runtimeMetrics = {
       start: sinon.spy(),
@@ -344,6 +351,7 @@ describe('TracerProxy', () => {
         supportsServerlessTelemetryRetention,
       },
       './flush': { flushServerlessTelemetry, registerTelemetryFlusher },
+      './exporters/common/settings': exporterSettings,
     })
 
     proxy = new ProxyClass()
@@ -381,6 +389,13 @@ describe('TracerProxy', () => {
         sinon.assert.calledWith(DatadogTracer, config)
         sinon.assert.calledOnceWithExactly(RemoteConfig, config)
         sinon.assert.notCalled(rewriter.enable)
+      })
+
+      it('applies the exporter settings before anything is sent', () => {
+        proxy.init()
+
+        sinon.assert.calledOnceWithExactly(exporterSettings.configure, config)
+        sinon.assert.callOrder(exporterSettings.configure, telemetry.start, DatadogTracer)
       })
 
       it('initializes AI Guard with all required configuration', () => {

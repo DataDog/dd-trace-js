@@ -97,6 +97,26 @@ describe('flag evaluation worker producer', () => {
     assert.deepStrictEqual(data.logging, { enabled: true, level: 'error' })
   })
 
+  // The worker has no tracer config of its own, so it takes the exporter settings from the parent.
+  it('passes the exporter settings to the worker', () => {
+    const { settings } = require('../../../src/exporters/common/settings')
+    const initial = { ...settings }
+    Object.assign(settings, { connectTimeoutMs: 250, timeoutMs: 3000, maxBufferBytes: 16_777_216 })
+
+    try {
+      writer.setEnabled(true)
+      enqueue(64)
+
+      assert.deepStrictEqual(structuredClone(workers[0].options.workerData.exporterSettings), {
+        connectTimeoutMs: 250,
+        timeoutMs: 3000,
+        maxBufferBytes: 16_777_216,
+      })
+    } finally {
+      Object.assign(settings, initial)
+    }
+  })
+
   it('relays worker diagnostics without adding error telemetry or accepting unknown levels', () => {
     log.errorWithoutTelemetry = sinon.spy()
     log.error = sinon.spy()

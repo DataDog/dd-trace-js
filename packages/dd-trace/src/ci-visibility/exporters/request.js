@@ -541,7 +541,7 @@ function requestBuffered (data, options, callback, reservedPayloadSize) {
       retry: false,
     }
     delete attemptOptions.transport
-    if (deadline !== undefined) attemptOptions.timeout = Math.max(1, Math.min(timeout, remaining))
+    attemptOptions.timeout = deadline === undefined ? timeout : Math.max(1, Math.min(timeout, remaining))
 
     let attemptData
     try {
@@ -553,7 +553,7 @@ function requestBuffered (data, options, callback, reservedPayloadSize) {
     }
 
     const controller = new AbortController()
-    const attemptTimeout = attemptOptions.timeout || timeout
+    const attemptTimeout = attemptOptions.timeout
     let attemptTimedOut = false
 
     attemptController = controller

@@ -16,6 +16,7 @@ const docker = require('./docker')
 const { httpAgent, httpsAgent } = require('./agents')
 const { getHttpClient } = require('./http-clients')
 const { getHttpsProxyAgent } = require('./proxy')
+const { settings } = require('./settings')
 const {
   getMaxAttempts,
   getRetryDelay,
@@ -24,8 +25,6 @@ const {
 } = require('./retry')
 
 const legacyStorage = storage('legacy')
-
-const maxActiveBufferSize = 1024 * 1024 * 64
 
 let activeBufferSize = 0
 
@@ -127,7 +126,7 @@ function request (data, options, callback) {
   }
 
   // The timeout should be kept low to avoid excessive queueing.
-  const timeout = options.timeout || 2000
+  const timeout = options.timeout || settings.timeoutMs
   const dataArray = Array.isArray(data) ? data : [data]
   const contentLength = byteLength(dataArray)
   let connectionOptions
@@ -212,7 +211,15 @@ function request (data, options, callback) {
   // outside AsyncContextFrame, so a synchronous re-entry would lose the store.
   /** @param {number} attemptIndex */
   const attempt = attemptIndex => {
-    if (activeBufferSize + contentLength > maxActiveBufferSize) {
+    const { maxBufferBytes } = settings
+    if (contentLength > maxBufferBytes) {
+      // Unlike a full buffer, this can never clear, so callers that wait for capacity must not retry it.
+      const error = new log.NoTransmitError('Payload exceeds the maximum request buffer size: payload is discarded.')
+      error.code = 'ERR_DD_REQUEST_TOO_LARGE'
+      log.debug(error.message)
+      return callback(error, undefined, undefined, undefined, true)
+    }
+    if (activeBufferSize + contentLength > maxBufferBytes) {
       const error = new log.NoTransmitError('Maximum active request buffer size reached: payload is discarded.')
       error.code = 'ERR_DD_REQUEST_BUFFER_FULL'
       log.debug(error.message)
@@ -317,7 +324,7 @@ function byteLength (data) {
 
 Object.defineProperty(request, 'writable', {
   get () {
-    return activeBufferSize < maxActiveBufferSize
+    return activeBufferSize < settings.maxBufferBytes
   },
 })
 
