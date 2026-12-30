@@ -155,44 +155,83 @@ function wrapMiddleware (middleware, route) {
   )
 }
 
+/** @typedef {new (...args: Array<object | undefined>) => object} HonoConstructor */
+
+// The package entry point re-exports the constructor from the internal module.
+/** @type {WeakMap<HonoConstructor, HonoConstructor>} */
+const instrumentedConstructors = new WeakMap()
+
+/**
+ * @param {{ Hono: HonoConstructor }} hono
+ * @param {string} _version
+ * @param {boolean} [isIitm]
+ * @param {{ moduleName?: string }} [hookMeta]
+ */
+function wrapHono (hono, _version, isIitm, hookMeta) {
+  const OriginalHono = hono.Hono
+  let Hono = instrumentedConstructors.get(OriginalHono)
+  if (Hono === OriginalHono) {
+    return hono
+  }
+
+  if (!Hono) {
+    if (!isIitm && hookMeta?.moduleName === 'hono') {
+      /**
+       * @class
+       * @param {...(object | undefined)} args
+       */
+      Hono = function Hono (...args) {
+        if (!new.target) return Reflect.apply(OriginalHono, this, args)
+        const instance = Reflect.construct(OriginalHono, args, new.target)
+        instrumentHonoInstance(instance)
+        return instance
+      }
+      Object.setPrototypeOf(Hono, OriginalHono)
+      Object.defineProperty(Hono, 'prototype', { value: OriginalHono.prototype, writable: false })
+    } else {
+      Hono = class Hono extends OriginalHono {
+        /** @param {...(object | undefined)} args */
+        constructor (...args) {
+          super(...args)
+          instrumentHonoInstance(this)
+        }
+      }
+    }
+    instrumentedConstructors.set(OriginalHono, Hono)
+    instrumentedConstructors.set(Hono, Hono)
+  }
+
+  if (isIitm) {
+    hono.Hono = Hono
+    return hono
+  }
+
+  return Object.create(Object.getPrototypeOf(hono), {
+    ...Object.getOwnPropertyDescriptors(hono),
+    Hono: {
+      value: Hono,
+      enumerable: true,
+    },
+  })
+}
+
 addHook({
   name: 'hono',
   versions: ['>=4'],
   file: 'dist/hono.js',
-}, hono => {
-  class Hono extends hono.Hono {
-    constructor (...args) {
-      super(...args)
-      instrumentHonoInstance(this)
-    }
-  }
-
-  hono.Hono = Hono
-
-  return hono
-})
+}, wrapHono)
 
 addHook({
   name: 'hono',
   versions: ['>=4'],
   file: 'dist/cjs/hono.js',
-}, hono => {
-  class Hono extends hono.Hono {
-    constructor (...args) {
-      super(...args)
-      instrumentHonoInstance(this)
-    }
-  }
+}, wrapHono)
 
-  return Object.create(hono, {
-    Hono: {
-      get () {
-        return Hono
-      },
-      enumerable: true,
-    },
-  })
-})
+// require() of Hono 5's ESM entry point only exposes the package exports to the require hook.
+addHook({
+  name: 'hono',
+  versions: ['>=5'],
+}, wrapHono)
 
 addHook({
   name: 'hono',
