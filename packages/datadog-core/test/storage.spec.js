@@ -1,7 +1,8 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { AsyncLocalStorage, executionAsyncResource } = require('async_hooks')
+const { AsyncLocalStorage, executionAsyncResource } = require('node:async_hooks')
+const { inspect } = require('node:util')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
 
@@ -80,6 +81,32 @@ describe('storage', () => {
 
     testStorage.enterWith({ span: 'x' })
     assert.strictEqual(testStorage.getHandle()?.noop, undefined)
+  })
+
+  it('keeps an async_hooks store private and resolves only its own handles', function () {
+    if (isACFActive) {
+      this.skip()
+    }
+
+    const store = { noop: true, requestMarker: 'private request data' }
+    testStorage.enterWith(store)
+    const handle = testStorage.getHandle()
+    store.noop = false
+
+    assert.deepStrictEqual(Reflect.ownKeys(handle), ['noop'])
+    assert.strictEqual(handle.noop, true)
+    assert.doesNotMatch(inspect(handle, { showHidden: true }), /requestMarker|private request data/)
+    assert.strictEqual(testStorage2.getStore(handle), store)
+    assert.strictEqual(testStorage.getStore(() => {}), undefined)
+    assert.strictEqual(testStorage.getStore(Object.create(Object.getPrototypeOf(handle))), undefined)
+    const proxy = new Proxy(handle, {
+      get () { assert.fail('reading an unknown handle') },
+      getPrototypeOf () { assert.fail('inspecting an unknown handle') },
+    })
+    assert.strictEqual(testStorage.getStore(proxy), undefined)
+
+    Object.setPrototypeOf(handle, null)
+    assert.strictEqual(testStorage.getStore(handle), store)
   })
 
   it('should report no store once entered with undefined', () => {
