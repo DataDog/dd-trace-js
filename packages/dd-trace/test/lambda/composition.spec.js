@@ -193,16 +193,33 @@ describe('Lambda facade and hook composition', () => {
       })
     }
 
-    it(`preserves safe streaming metadata through ${entry}`, async () => {
+    it(`exports only the response-stream marker through ${entry}`, async () => {
       const highWaterMark = Symbol.for('aws.lambda.runtime.handler.streaming.highWaterMark')
       const handler = (_event, _stream, _context) => Promise.resolve('streamed')
       handler[HANDLER_STREAMING] = STREAM_RESPONSE
       handler[highWaterMark] = 16384
       const wrapped = wrap(entry, handler)
       assert.strictEqual(wrapped[HANDLER_STREAMING], STREAM_RESPONSE)
-      assert.strictEqual(wrapped[highWaterMark], 16384)
-      assert.strictEqual(wrapped.length, 3)
+      assert.strictEqual(Object.hasOwn(wrapped, highWaterMark), false)
+      assert.strictEqual(wrapped.length, 0)
       assert.strictEqual(await wrapped({}, {}, context), 'streamed')
+      assertExactlyOneLambdaSpan(traces)
+      assert.strictEqual(clock.countTimers(), 0)
+    })
+
+    it(`exports a promise-style wrapper for a callback handler through ${entry}`, async () => {
+      const handler = function handle (_event, _context, callback) { callback(null, 'done') }
+      handler.customer = 'own'
+      const wrapped = wrap(entry, handler)
+      // Node.js 24+ Lambda runtimes reject an exported handler that declares a callback parameter.
+      assert.strictEqual(wrapped.length, 0)
+      assert.strictEqual(wrapped.constructor.name, 'AsyncFunction')
+      assert.notStrictEqual(wrapped.name, 'handle')
+      assert.strictEqual(Object.hasOwn(wrapped, 'customer'), false)
+      assert.strictEqual(Object.hasOwn(wrapped, HANDLER_STREAMING), false)
+      const result = wrapped({}, context)
+      assert.ok(result instanceof Promise)
+      assert.strictEqual(await result, 'done')
       assertExactlyOneLambdaSpan(traces)
       assert.strictEqual(clock.countTimers(), 0)
     })

@@ -6,7 +6,6 @@ const {
   HANDLER_STREAMING,
   STREAM_RESPONSE,
   promisifiedHandler,
-  copyHandlerMetadata,
   getDataProperty,
 } = require('./helpers/lambda-handler')
 
@@ -36,7 +35,9 @@ function wrapHandler (handler, config, monitor) {
   const completion = promisifiedHandler(handler)
   const invoke = monitor ? monitor(completion, true) : completion
 
-  function wrappedHandler (...args) {
+  // datadog-lambda-js exported an async wrapper, so Lambda runtimes never saw a callback handler.
+  // Node.js 24+ refuse to start a handler with `length >= 3`.
+  async function wrappedHandler (...args) {
     const invocationContext = {
       config,
       context: args[isResponseStream ? 2 : 1],
@@ -54,9 +55,9 @@ function wrapHandler (handler, config, monitor) {
       () => Promise.resolve().then(() => Reflect.apply(invoke, this, args)),
       invocationContext
     )
-    return invocationContext.preparation
+    return await (invocationContext.preparation
       ? invocationContext.preparation.then(invokeHandler)
-      : invokeHandler()
+      : invokeHandler())
   }
 
   // Frozen customer handlers cannot carry markers; share their identity through the tracer registry.
@@ -66,7 +67,8 @@ function wrapHandler (handler, config, monitor) {
   wrappers.set(handler, wrappedHandler)
   wrappers.set(wrappedHandler, wrappedHandler)
   Object.defineProperty(wrappedHandler, WRAPPED, { value: wrappedHandler })
-  copyHandlerMetadata(handler, wrappedHandler)
+  // The shim's wrapper carried only the response-stream marker, not the customer's own properties.
+  if (isResponseStream) wrappedHandler[HANDLER_STREAMING] = STREAM_RESPONSE
 
   return wrappedHandler
 }
