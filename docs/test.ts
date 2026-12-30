@@ -460,6 +460,14 @@ tracer.use('jest', { service: 'jest-service' });
 tracer.use('kafkajs');
 tracer.use('koa');
 tracer.use('koa', httpServerOptions);
+tracer.use('koa', {
+  hooks: {
+    request: (span, req, res, ctx) => {
+      span?.setTag('item.id', ctx?.params?.id);
+      span?.setTag('query.limit', ctx?.request.query.limit);
+    },
+  },
+});
 tracer.use('langchain');
 tracer.use('langchain', { llmobs: false });
 tracer.use('mariadb', { service: () => `my-custom-mariadb` })
