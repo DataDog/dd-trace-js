@@ -62,7 +62,12 @@ class RouterPlugin extends WebPlugin {
 
     this.addSub(`apm:${this.constructor.id}:middleware:exit`, ({ req }) => {
       const context = this.#contexts.get(req)
-      const savedStore = context && context.storeStack.pop()
+      // Tracing can start inside a middleware that skipped entry.
+      if (!context?.storeStack.length) {
+        return
+      }
+
+      const savedStore = context.storeStack.pop()
       const span = savedStore && savedStore.span
       this.enter(span, savedStore)
     })
