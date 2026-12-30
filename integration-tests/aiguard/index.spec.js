@@ -685,6 +685,23 @@ describe('AIGuard SDK integration tests', () => {
   }
 
   describe('telemetry metrics', () => {
+    it('reports the transport gauge with the configured heartbeat interval in seconds', async () => {
+      const checkTelemetry = agent.assertTelemetryReceived({
+        fn: ({ payload }) => {
+          const transport = findMetric(payload.payload.series, 'transport')
+          assert.ok(transport)
+          assert.strictEqual(transport.type, 'gauge')
+          assert.strictEqual(transport.interval, 1)
+          assertHasTags(transport, ['transport:direct'])
+        },
+        requestType: 'generate-metrics',
+        resolveAtFirstSuccess: true,
+        namespace: 'ai_guard',
+      })
+
+      await Promise.all([checkTelemetry, executeRequest(`${url}/allow`, 'GET')])
+    })
+
     it('reports requests metric with sdk source on direct SDK call', async () => {
       await executeRequest(`${url}/allow`, 'GET')
 

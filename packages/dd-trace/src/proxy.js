@@ -101,7 +101,6 @@ function defineLazily (obj, property, getClass, ...args) {
 }
 
 class Tracer extends NoopProxy {
-  #aiguardConfigurationErrorLogged = false
   #openfeatureState = OPENFEATURE_STATE_NOOP
 
   /** @type {boolean} */
@@ -418,13 +417,7 @@ class Tracer extends NoopProxy {
     /** @type {import('./opentelemetry/startup-config').Pipelines | undefined} */
     let startupPipelines
     if (config.DD_TRACE_ENABLED !== false) {
-      const aiguardEnabled = config.aiguard.DD_AI_GUARD_ENABLED === true &&
-        config.DD_API_KEY !== undefined &&
-        config.DD_APP_KEY !== undefined
-      if (config.aiguard.DD_AI_GUARD_ENABLED && !aiguardEnabled && !this.#aiguardConfigurationErrorLogged) {
-        log.error('AIGuard: missing api and/or app keys, use env DD_API_KEY and DD_APP_KEY')
-        this.#aiguardConfigurationErrorLogged = true
-      }
+      const aiguardEnabled = config.aiguard.DD_AI_GUARD_ENABLED === true
       if (config.appsec.DD_APPSEC_ENABLED) {
         this._modules.appsec.enable(config)
       }
