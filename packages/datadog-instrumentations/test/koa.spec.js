@@ -44,6 +44,8 @@ describe('koa instrumentation (unit)', () => {
     }
     FakeKoa.prototype.use = function (fn) { this.middleware.push(fn) }
     FakeKoa.prototype.callback = function () {}
+    // Koa builds the per-request context here; the hook wraps it.
+    FakeKoa.prototype.createContext = function (req, res) { return { req, res } }
 
     koaHook(FakeKoa)
 
