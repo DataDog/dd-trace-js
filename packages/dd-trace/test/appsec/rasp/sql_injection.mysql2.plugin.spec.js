@@ -220,6 +220,37 @@ describe('RASP - sql_injection', () => {
 
               assert.fail('Request should be blocked')
             })
+
+            it('Should release the pool connection after blocking a query', async () => {
+              const limitedPool = mysql2.createPool({
+                ...connectionData,
+                connectionLimit: 1,
+                waitForConnections: false,
+              })
+              const errorNames = []
+
+              app = (req, res) => {
+                limitedPool.execute(`SELECT '${req.query.param}' AS value`, (err) => {
+                  if (err) {
+                    errorNames.push(err.name)
+                    res.statusCode = 500
+                  }
+                  res.end()
+                })
+              }
+
+              try {
+                const blocked = await httpRequest.get('/?param=\' OR 1 = 1 --', { validateStatus: null })
+                assert.strictEqual(blocked.status, 500)
+                await checkRaspExecutedAndHasThreat(agent, 'rasp-sqli-rule-id-2')
+
+                const next = await httpRequest.get('/?param=1', { validateStatus: null })
+                assert.strictEqual(next.status, 200)
+                assert.deepStrictEqual(errorNames, ['DatadogRaspAbortError'])
+              } finally {
+                await new Promise(resolve => limitedPool.end(resolve))
+              }
+            })
           })
         })
       })
