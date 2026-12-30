@@ -800,6 +800,19 @@ describe('PrioritySampler', () => {
       assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], '22')
     })
 
+    it('should replace an earlier AI Guard _dd.p.dm and combine _dd.p.ts bits when ASM keeps a trace', () => {
+      prioritySampler.setPriority(span, USER_KEEP, AI_GUARD)
+      assert.strictEqual(context._trace.tags[DECISION_MAKER_KEY], '-13')
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], '20')
+
+      prioritySampler.setPriority(span, USER_KEEP, ASM)
+
+      assert.strictEqual(context._sampling.priority, USER_KEEP)
+      assert.strictEqual(context._sampling.mechanism, SAMPLING_MECHANISM_APPSEC)
+      assert.strictEqual(context._trace.tags[DECISION_MAKER_KEY], '-5')
+      assert.strictEqual(context._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], '22')
+    })
+
     it('should not set _dd.p.ts when product is not provided', () => {
       prioritySampler.setPriority(span, USER_KEEP)
 
