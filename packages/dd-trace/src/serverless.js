@@ -4,6 +4,7 @@ const { getEnvironmentVariable, getValueFromEnvSources } = require('./config/hel
 
 const IS_AWS_LAMBDA = getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') !== undefined
 const IS_AWS_LAMBDA_MICROVM = getEnvironmentVariable('AWS_LAMBDA_MICROVM_IMAGE_ARN') !== undefined
+const IS_AWS_AGENTCORE_RUNTIME = getEnvironmentVariable('AGENTCORE_RUNTIME_URL') !== undefined
 // Standard Lambda, whose sandbox freezes between invocations. Excludes Lambda Lite (native-http),
 // Managed Instances (lambda-managed-instances) and MicroVMs.
 const IS_STANDARD_AWS_LAMBDA = !IS_AWS_LAMBDA_MICROVM && ['on-demand', 'provisioned-concurrency', 'snap-start']
@@ -112,6 +113,7 @@ module.exports = {
   enableGCPPubSubPushSubscription,
   getIsFlexConsumptionAzureFunction,
   initializeServerlessTelemetry,
+  IS_AWS_AGENTCORE_RUNTIME,
   IS_AWS_LAMBDA,
   IS_AWS_LAMBDA_MICROVM,
   IS_STANDARD_AWS_LAMBDA,

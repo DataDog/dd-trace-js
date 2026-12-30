@@ -199,6 +199,26 @@ describe('IS_AWS_LAMBDA', () => {
   }
 })
 
+describe('IS_AWS_AGENTCORE_RUNTIME', () => {
+  const environment = process.env
+
+  afterEach(() => {
+    process.env = environment
+  })
+
+  for (const url of [undefined, '', 'https://runtime.example.com']) {
+    it(`detects AgentCore Runtime with AGENTCORE_RUNTIME_URL=${url}`, () => {
+      process.env = { ...environment }
+      if (url === undefined) {
+        delete process.env.AGENTCORE_RUNTIME_URL
+      } else {
+        process.env.AGENTCORE_RUNTIME_URL = url
+      }
+      assert.strictEqual(getServerlessFresh().IS_AWS_AGENTCORE_RUNTIME, url !== undefined)
+    })
+  }
+})
+
 describe('IS_STANDARD_AWS_LAMBDA', () => {
   const originalInitType = process.env.AWS_LAMBDA_INITIALIZATION_TYPE
   const originalMicroVm = process.env.AWS_LAMBDA_MICROVM_IMAGE_ARN
