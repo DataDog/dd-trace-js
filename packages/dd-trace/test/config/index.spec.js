@@ -4939,6 +4939,7 @@ describe('Config', () => {
     exporters.CUCUMBER_WORKER,
     exporters.JEST_WORKER,
     exporters.MOCHA_WORKER,
+    exporters.NODE_TEST_WORKER,
     exporters.PLAYWRIGHT_WORKER,
     exporters.VITEST_WORKER,
   ]) {
@@ -5003,6 +5004,7 @@ describe('Config', () => {
     exporters.CUCUMBER_WORKER,
     exporters.JEST_WORKER,
     exporters.MOCHA_WORKER,
+    exporters.NODE_TEST_WORKER,
     exporters.PLAYWRIGHT_WORKER,
     exporters.VITEST_WORKER,
   ]) {

@@ -1,0 +1,11 @@
+_v: 1
+name: node-test
+display_name: Node.js test runner
+description: Instruments the test, suite, module, and session lifecycles of node:test for Test Optimization, including
+  results, code coverage, test skipping, retries, test management, and failed-test replay.
+packages:
+- name: node:test
+category:
+- test.execution
+systems: []
+creation_date: '2026-12-23'

@@ -123,6 +123,7 @@ const plugins = {
   get '@nats-io/transport-node' () { return require('../../../datadog-plugin-nats/src') },
   get net () { return require('../../../datadog-plugin-net/src') },
   get next () { return require('../../../datadog-plugin-next/src') },
+  get 'node-test' () { return require('../../../datadog-plugin-node-test/src') },
   get 'node:dns' () { return require('../../../datadog-plugin-dns/src') },
   get 'node:fs' () { return require('../../../datadog-plugin-fs/src') },
   get 'node:http' () { return require('../../../datadog-plugin-http/src') },

@@ -59,6 +59,7 @@ const missingInstrumentationHooks = [
   'fetch', // fetch is provided by Node.js, and is automatically instrumented if it exists
   'langchain',
   'langgraph',
+  'node-test', // node:test is part of Node.js, and ci/init activates it
   'postgres',
   'react-router',
   'supabase',

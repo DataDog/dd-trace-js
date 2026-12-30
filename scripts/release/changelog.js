@@ -65,6 +65,7 @@ const PRODUCTS = [
     'cypress',
     'playwright',
     'vitest',
+    'node-test',
     'selenium',
   ], ['test-optimization']],
   ['Crash Tracking', ['crashtracking', 'crash-tracking']],

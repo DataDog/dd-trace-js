@@ -57,6 +57,9 @@ let loaded = false
 // `agent.load()` calls. The `eslint-non-prefix-env-names` rule extracts
 // this Set at lint time and reports new reads that bypass it.
 const TRACKED_NON_PREFIX_ENV_NAMES = new Set([
+  // node:test (processes that `node --test` starts, and the coverage it collects)
+  'NODE_TEST_CONTEXT',
+  'NODE_V8_COVERAGE',
   // serverless / IS_SERVERLESS detection
   'AWS_LAMBDA_FUNCTION_NAME',
   'AWS_LAMBDA_INITIALIZATION_TYPE',

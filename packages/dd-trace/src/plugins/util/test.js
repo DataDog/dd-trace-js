@@ -130,6 +130,7 @@ const TEST_FINAL_STATUS = 'test.final_status'
 const TEST_PARAMETERS = 'test.parameters'
 const TEST_SKIP_REASON = 'test.skip_reason'
 const TEST_SESSION_EMPTY_REASON = 'test.session.empty_reason'
+const TEST_FAILURE_SUPPRESSION_REASON = 'test.failure_suppression_reason'
 const TEST_IS_RUM_ACTIVE = 'test.is_rum_active'
 const TEST_CODE_OWNERS = 'test.codeowners'
 const TEST_SOURCE_FILE = 'test.source.file'
@@ -230,6 +231,14 @@ const VITEST_WORKER_TELEMETRY_PAYLOAD_CODE = 103
 const VITEST_WORKER_EFD_SUITE_ADMISSION_REQUEST_CODE = 104
 const VITEST_WORKER_EFD_SUITE_ADMISSION_RESPONSE_CODE = 105
 
+// node:test worker variables
+const NODE_TEST_WORKER_TRACE_PAYLOAD_CODE = 110
+const NODE_TEST_WORKER_COVERAGE_PAYLOAD_CODE = 111
+const NODE_TEST_WORKER_LOGS_PAYLOAD_CODE = 112
+const NODE_TEST_WORKER_TELEMETRY_PAYLOAD_CODE = 113
+const NODE_TEST_WORKER_ERROR_PAYLOAD_CODE = 114
+const NODE_TEST_WORKER_EMPTY_PAYLOAD_CODE = 115
+
 const TEST_IS_TEST_FRAMEWORK_WORKER = 'test.is_test_framework_worker'
 
 // Library Capabilities Tagging
@@ -275,6 +284,7 @@ const NOT_SUPPORTED_GRANULARITY_IMPACTED_TESTS_FRAMEWORKS = new Set([
   'vitest',
   'cypress',
   'webdriverio',
+  'node-test',
 ])
 const LINE_LEVEL_IMPACTED_TESTS_FRAMEWORKS = new Set(['jest', 'cucumber'])
 const POSSIBLE_DEFAULT_BRANCHES = new Set(['main', 'master'])
@@ -534,6 +544,7 @@ module.exports = {
   TEST_PARAMETERS,
   TEST_SKIP_REASON,
   TEST_SESSION_EMPTY_REASON,
+  TEST_FAILURE_SUPPRESSION_REASON,
   TEST_IS_RUM_ACTIVE,
   setRumTestCorrelation,
   setRumTestTags,
@@ -564,6 +575,12 @@ module.exports = {
   VITEST_WORKER_TELEMETRY_PAYLOAD_CODE,
   VITEST_WORKER_EFD_SUITE_ADMISSION_REQUEST_CODE,
   VITEST_WORKER_EFD_SUITE_ADMISSION_RESPONSE_CODE,
+  NODE_TEST_WORKER_TRACE_PAYLOAD_CODE,
+  NODE_TEST_WORKER_COVERAGE_PAYLOAD_CODE,
+  NODE_TEST_WORKER_LOGS_PAYLOAD_CODE,
+  NODE_TEST_WORKER_TELEMETRY_PAYLOAD_CODE,
+  NODE_TEST_WORKER_ERROR_PAYLOAD_CODE,
+  NODE_TEST_WORKER_EMPTY_PAYLOAD_CODE,
   TEST_IS_TEST_FRAMEWORK_WORKER,
   TEST_SOURCE_START,
   TEST_SKIPPED_BY_ITR,
@@ -581,6 +598,7 @@ module.exports = {
   getTestParentSpan,
   isMarkedAsUnskippable,
   getTestSuitePath,
+  getTestOptimizationIdentity,
   getCodeOwnersFileEntries,
   getCodeOwnersForFilename,
   assignTestCommonTags,

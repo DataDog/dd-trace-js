@@ -483,6 +483,8 @@ tracer.use('nats');
 tracer.use('net');
 tracer.use('next');
 tracer.use('next', nextOptions);
+tracer.use('node-test');
+tracer.use('node-test', { service: 'node-test-service' });
 tracer.use('openai-agents');
 tracer.use('openai-agents', { llmobs: false });
 tracer.use('openai', { llmobs: false });

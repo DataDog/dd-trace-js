@@ -16,11 +16,15 @@ const {
   VITEST_WORKER_COVERAGE_PAYLOAD_CODE,
   VITEST_WORKER_LOGS_PAYLOAD_CODE,
   VITEST_WORKER_TELEMETRY_PAYLOAD_CODE,
+  NODE_TEST_WORKER_TRACE_PAYLOAD_CODE,
+  NODE_TEST_WORKER_LOGS_PAYLOAD_CODE,
+  NODE_TEST_WORKER_TELEMETRY_PAYLOAD_CODE,
 } = require('../../../plugins/util/test')
 const getConfig = require('../../../config')
 const { getEnvironmentVariable } = require('../../../config/helper')
 const { captureHttpClients } = require('../../../exporters/common/http-clients')
 const encodeTrace = require('../../encode/trace-object-encoder')
+const { NODE_TEST_WORKER_ENV } = require('./node-test')
 const Writer = require('./writer')
 
 function getInterprocessTraceCode () {
@@ -39,6 +43,9 @@ function getInterprocessTraceCode () {
   }
   if (getEnvironmentVariable('TINYPOOL_WORKER_ID') || DD_VITEST_WORKER) {
     return VITEST_WORKER_TRACE_PAYLOAD_CODE
+  }
+  if (getEnvironmentVariable(NODE_TEST_WORKER_ENV)) {
+    return NODE_TEST_WORKER_TRACE_PAYLOAD_CODE
   }
   return null
 }
@@ -64,6 +71,9 @@ function getInterprocessLogsCode () {
   if (getEnvironmentVariable('TINYPOOL_WORKER_ID') || getConfig().DD_VITEST_WORKER) {
     return VITEST_WORKER_LOGS_PAYLOAD_CODE
   }
+  if (getEnvironmentVariable(NODE_TEST_WORKER_ENV)) {
+    return NODE_TEST_WORKER_LOGS_PAYLOAD_CODE
+  }
   return null
 }
 
@@ -83,6 +93,9 @@ function getInterprocessTelemetryCode () {
   }
   if (getEnvironmentVariable('TINYPOOL_WORKER_ID') || DD_VITEST_WORKER) {
     return VITEST_WORKER_TELEMETRY_PAYLOAD_CODE
+  }
+  if (getEnvironmentVariable(NODE_TEST_WORKER_ENV)) {
+    return NODE_TEST_WORKER_TELEMETRY_PAYLOAD_CODE
   }
   return null
 }
