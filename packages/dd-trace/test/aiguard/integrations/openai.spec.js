@@ -309,6 +309,79 @@ describe('AIGuard OpenAI integration', () => {
       assert.strictEqual(ctx.beforeResult, undefined)
       assert.strictEqual(ctx.onResult, undefined)
     })
+
+    it('normalizes and blocks a non-streamed custom tool call response without mutating the body', async () => {
+      const err = Object.assign(new Error('blocked'), { name: 'AIGuardAbortError' })
+      evaluate.rejects(err)
+      const body = Object.freeze({
+        choices: Object.freeze([Object.freeze({
+          message: Object.freeze({
+            role: 'assistant',
+            content: null,
+            tool_calls: Object.freeze([Object.freeze({
+              id: 'call_custom_1',
+              type: 'custom',
+              custom: Object.freeze({ name: 'code_exec', input: 'rm -rf /' }),
+            })]),
+          }),
+        })]),
+      })
+      const snapshot = structuredClone(body)
+      const ctx = intercept(chatCompletionsInterceptChannel, { arguments: args })
+
+      await assert.rejects(() => ctx.onResult(body), e => e === err)
+
+      assert.deepStrictEqual(body, snapshot)
+      sinon.assert.calledOnceWithExactly(evaluate, [
+        { role: 'user', content: 'Hello' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{
+            id: 'call_custom_1',
+            function: { name: 'code_exec', arguments: 'rm -rf /' },
+          }],
+        },
+      ], EVAL_OPTS)
+    })
+
+    it('normalizes custom tool calls in follow-up request history and blocks denied tool results', async () => {
+      const err = Object.assign(new Error('blocked'), { name: 'AIGuardAbortError' })
+      evaluate.rejects(err)
+      const request = Object.freeze({
+        messages: Object.freeze([
+          Object.freeze({ role: 'user', content: 'Run check' }),
+          Object.freeze({
+            role: 'assistant',
+            content: null,
+            tool_calls: Object.freeze([Object.freeze({
+              id: 'call_custom_1',
+              type: 'custom',
+              custom: Object.freeze({ name: 'code_exec', input: 'cat /etc/passwd' }),
+            })]),
+          }),
+          Object.freeze({ role: 'tool', tool_call_id: 'call_custom_1', content: 'root:x:0:0:' }),
+        ]),
+      })
+      const snapshot = structuredClone(request)
+      const ctx = intercept(chatCompletionsInterceptChannel, { arguments: [request] })
+
+      await assert.rejects(() => ctx.beforeResult(), e => e === err)
+
+      assert.deepStrictEqual(request, snapshot)
+      sinon.assert.calledOnceWithExactly(evaluate, [
+        { role: 'user', content: 'Run check' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{
+            id: 'call_custom_1',
+            function: { name: 'code_exec', arguments: 'cat /etc/passwd' },
+          }],
+        },
+        { role: 'tool', tool_call_id: 'call_custom_1', content: 'root:x:0:0:' },
+      ], EVAL_OPTS)
+    })
   })
 
   describe('responses', () => {
@@ -745,6 +818,55 @@ describe('AIGuard OpenAI integration', () => {
             id: 'call_1',
             type: 'function',
             function: { name: 'shell', arguments: '{"cmd":"unsafe"}' },
+          }],
+        },
+      ], EVAL_OPTS)
+    })
+
+    it('evaluates and blocks streamed custom tool calls before returning the stream', async () => {
+      const error = Object.assign(new Error('blocked'), { name: 'AIGuardAbortError' })
+      evaluate.rejects(error)
+      const chunks = [
+        {
+          choices: [{
+            index: 0,
+            delta: {
+              role: 'assistant',
+              tool_calls: [{
+                index: 0,
+                id: 'call_custom_1',
+                type: 'custom',
+                custom: { name: 'code_exec', input: '' },
+              }],
+            },
+          }],
+        },
+        {
+          choices: [{
+            index: 0,
+            delta: { tool_calls: [{ index: 0, custom: { input: 'rm -rf ' } }] },
+          }],
+        },
+        {
+          choices: [{
+            index: 0,
+            delta: { tool_calls: [{ index: 0, custom: { input: '/etc' } }] },
+          }],
+        },
+      ]
+      const ctx = intercept(chatCompletionsInterceptChannel, {
+        arguments: [{ messages: [{ role: 'user', content: 'Run script' }], stream: true }],
+      })
+
+      await assert.rejects(() => ctx.onResult(new FakeStream(chunks)), candidate => candidate === error)
+
+      sinon.assert.calledOnceWithExactly(evaluate, [
+        { role: 'user', content: 'Run script' },
+        {
+          role: 'assistant',
+          tool_calls: [{
+            id: 'call_custom_1',
+            function: { name: 'code_exec', arguments: 'rm -rf /etc' },
           }],
         },
       ], EVAL_OPTS)

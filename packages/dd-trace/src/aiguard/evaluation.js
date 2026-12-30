@@ -37,9 +37,16 @@ const ALLOW = 'ALLOW'
 /** @typedef {import('../opentracing/span')} Span */
 
 /**
+ * @typedef {object} ToolCallLike
+ * @property {string} [id]
+ * @property {{ name?: string }} [function]
+ * @property {{ name?: string }} [custom]
+ */
+
+/**
  * @typedef {object} MessageToolFields The tool fields that any message can have.
  * @property {string} role
- * @property {ToolCall[]} [tool_calls]
+ * @property {ToolCallLike[]} [tool_calls]
  * @property {string} [tool_call_id]
  */
 
@@ -387,7 +394,7 @@ class EvaluationReporter {
     const last = evaluatedMessages.at(-1)
     const target = this.#isToolCall(last) ? 'tool' : 'prompt'
     span.setTag(TAGS.TARGET_TAG_KEY, target)
-    if (target === 'tool') {
+    if (target === 'tool' && last) {
       const name = this.#getToolName(last, evaluatedMessages)
       if (name) {
         span.setTag(TAGS.TOOL_NAME_TAG_KEY, name)
@@ -432,13 +439,20 @@ class EvaluationReporter {
   /**
    * Reports a failed evaluation request.
    *
-   * @param {EvaluationReport} report
+   * @param {EvaluationReport|undefined} report
    * @param {string} errorType
+   * @param {{ source: string, integration: string }} [options]
    */
-  fail (report, errorType) {
-    report.metaStruct.messages = this.#buildMessagesForMetaStruct(report.messages, report.telemetryTags)
-    aiguardMetrics.count(TAGS.TELEMETRY_REQUESTS, { error: true, ...report.telemetryTags }).inc(1)
-    aiguardMetrics.count(TAGS.TELEMETRY_ERROR, { type: errorType, ...report.telemetryTags }).inc(1)
+  fail (report, errorType, options) {
+    let tags
+    if (report) {
+      tags = report.telemetryTags
+      report.metaStruct.messages = this.#buildMessagesForMetaStruct(report.messages, tags)
+    } else if (options) {
+      tags = { source: options.source, integration: options.integration }
+    }
+    aiguardMetrics.count(TAGS.TELEMETRY_REQUESTS, { error: true, ...tags }).inc(1)
+    aiguardMetrics.count(TAGS.TELEMETRY_ERROR, { type: errorType, ...tags }).inc(1)
   }
 
   /**
@@ -553,10 +567,10 @@ class EvaluationReporter {
   /**
    * Returns whether a message represents a tool call or tool output.
    *
-   * @param {MessageToolFields} message
+   * @param {MessageToolFields|undefined} message
    */
   #isToolCall (message) {
-    return Boolean(message.tool_calls || message.tool_call_id)
+    return Boolean(message?.tool_calls || message?.tool_call_id)
   }
 
   /**
@@ -567,18 +581,23 @@ class EvaluationReporter {
    * @returns {string|null}
    */
   #getToolName (message, history) {
-    if (message.tool_calls) {
-      const names = message.tool_calls.map(tool => tool.function.name)
+    if (Array.isArray(message.tool_calls)) {
+      const names = []
+      for (const tool of message.tool_calls) {
+        const name = tool?.function?.name ?? tool?.custom?.name
+        if (name) names.push(name)
+      }
       return names.length === 0 ? null : names.join(',')
     }
 
     const id = message.tool_call_id
     for (let i = history.length - 2; i >= 0; i--) {
       const item = history[i]
-      if (item.tool_calls) {
+      if (Array.isArray(item?.tool_calls)) {
         for (const toolCall of item.tool_calls) {
-          if (toolCall.id === id) {
-            return toolCall.function.name
+          if (toolCall?.id === id) {
+            const name = toolCall?.function?.name ?? toolCall?.custom?.name
+            if (name) return name
           }
         }
       }

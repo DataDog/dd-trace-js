@@ -180,6 +180,46 @@ function normalizeOpenAIChatMessages (messages) {
 }
 
 /**
+ * Selects Chat Completions custom tool calls (`type: 'custom'` with a `custom` payload, or
+ * untyped entries carrying only `custom`).
+ *
+ * @param {unknown} toolCall
+ * @returns {toolCall is { id?: string, custom: { name?: string, input?: unknown } }}
+ */
+function isChatCompletionsCustomCall (toolCall) {
+  if (toolCall === null || typeof toolCall !== 'object') return false
+  const candidate = /** @type {{ type?: unknown, function?: unknown, custom?: unknown }} */ (toolCall)
+  const isCustomType = candidate.type === 'custom' ||
+    (candidate.type === undefined && candidate.function === undefined)
+  return isCustomType && candidate.custom !== null && typeof candidate.custom === 'object'
+}
+
+/**
+ * Normalizes custom tool calls in a chat-completions `tool_calls` array to AI Guard's tool-call
+ * shape without mutating the caller's array or entries.
+ *
+ * @param {Array<object>} toolCalls
+ * @returns {Array<object>}
+ */
+function normalizeChatToolCalls (toolCalls) {
+  let normalized
+  for (let i = 0; i < toolCalls.length; i++) {
+    const toolCall = toolCalls[i]
+    if (!isChatCompletionsCustomCall(toolCall)) continue
+
+    normalized ??= [...toolCalls]
+    normalized[i] = {
+      id: toolCall.id,
+      function: {
+        name: toolCall.custom.name,
+        arguments: stringifyOrEmpty(toolCall.custom.input),
+      },
+    }
+  }
+  return normalized ?? toolCalls
+}
+
+/**
  * Converts one OpenAI chat-completions message to AI Guard's expected shape.
  *
  * @param {object} message
@@ -196,18 +236,25 @@ function normalizeOpenAIChatMessage (message) {
     }
   }
 
-  if (!message.function_call) return message
+  if (message.function_call) {
+    const { function_call: functionCall, ...normalized } = message
+    const name = functionCall.name
+    normalized.tool_calls = Array.isArray(normalized.tool_calls)
+      ? normalizeChatToolCalls(normalized.tool_calls)
+      : [{
+          id: message.tool_call_id ?? name,
+          function: {
+            name,
+            arguments: stringifyOrEmpty(functionCall.arguments),
+          },
+        }]
+    return normalized
+  }
 
-  const { function_call: functionCall, ...normalized } = message
-  const name = functionCall.name
-  normalized.tool_calls ??= [{
-    id: message.tool_call_id ?? name,
-    function: {
-      name,
-      arguments: stringifyOrEmpty(functionCall.arguments),
-    },
-  }]
-  return normalized
+  if (!Array.isArray(message.tool_calls)) return message
+
+  const toolCalls = normalizeChatToolCalls(message.tool_calls)
+  return toolCalls === message.tool_calls ? message : { ...message, tool_calls: toolCalls }
 }
 
 /**
@@ -477,13 +524,26 @@ function getStreamedChatCompletionsOutputMessages (chunks) {
 
       if (!Array.isArray(delta.tool_calls)) continue
       for (const toolCallDelta of delta.tool_calls) {
+        if (!toolCallDelta || typeof toolCallDelta !== 'object') continue
         const toolCalls = message.tool_calls ??= []
-        const toolCall = toolCalls[toolCallDelta.index ?? 0] ??= { function: {} }
+        const toolCall = toolCalls[toolCallDelta.index ?? 0] ??= {}
         toolCall.id ??= toolCallDelta.id
         toolCall.type ??= toolCallDelta.type
-        toolCall.function.name ??= toolCallDelta.function?.name
-        if (typeof toolCallDelta.function?.arguments === 'string') {
-          toolCall.function.arguments = (toolCall.function.arguments ?? '') + toolCallDelta.function.arguments
+        if (toolCallDelta.function) {
+          const fn = toolCall.function ??= {}
+          fn.name ??= toolCallDelta.function.name
+          if (typeof toolCallDelta.function.arguments === 'string') {
+            fn.arguments = (fn.arguments ?? '') + toolCallDelta.function.arguments
+          }
+        }
+        if (toolCallDelta.custom) {
+          const custom = toolCall.custom ??= {}
+          if (typeof toolCallDelta.custom.name === 'string' && toolCallDelta.custom.name) {
+            custom.name ??= toolCallDelta.custom.name
+          }
+          if (typeof toolCallDelta.custom.input === 'string') {
+            custom.input = (custom.input ?? '') + toolCallDelta.custom.input
+          }
         }
       }
     }

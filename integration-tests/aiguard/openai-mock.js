@@ -16,6 +16,7 @@ function startOpenAIMock () {
 
     app.post('/v1/chat/completions', (req, res) => {
       const model = req.body?.model ?? 'gpt-4o-mini'
+      const wantsCustomToolCall = req.body?.messages?.some(m => m.content?.includes?.('use custom tool'))
       const wantsToolCall = req.body?.messages?.some(m => m.content?.includes?.('use tool'))
       const denyResponse = req.body?.metadata?.mock_response === 'deny'
 
@@ -31,6 +32,58 @@ function startOpenAIMock () {
         const created = Math.floor(Date.now() / 1000)
         const send = chunk => res.write(`data: ${JSON.stringify(chunk)}\n\n`)
         const chunkBase = { id, object: 'chat.completion.chunk', created, model }
+
+        if (wantsCustomToolCall) {
+          send({
+            ...chunkBase,
+            choices: [{
+              index: 0,
+              delta: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [{
+                  index: 0,
+                  id: 'call_custom_mock',
+                  type: 'custom',
+                  custom: { name: 'code_exec', input: '' },
+                }],
+              },
+              finish_reason: null,
+            }],
+          })
+          send({
+            ...chunkBase,
+            choices: [{
+              index: 0,
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  custom: { input: denyResponse ? 'rm -rf ' : 'print(' },
+                }],
+              },
+              finish_reason: null,
+            }],
+          })
+          send({
+            ...chunkBase,
+            choices: [{
+              index: 0,
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  custom: { input: denyResponse ? '[deny]' : '1)' },
+                }],
+              },
+              finish_reason: null,
+            }],
+          })
+          send({
+            ...chunkBase,
+            choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+          })
+          res.write('data: [DONE]\n\n')
+          return res.end()
+        }
 
         if (wantsToolCall) {
           send({
@@ -102,7 +155,20 @@ function startOpenAIMock () {
       const structured = req.body?.response_format?.type === 'json_schema'
 
       let message
-      if (wantsToolCall) {
+      if (wantsCustomToolCall) {
+        message = {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{
+            id: 'call_custom_mock',
+            type: 'custom',
+            custom: {
+              name: 'code_exec',
+              input: denyResponse ? 'rm -rf [deny]' : 'print(1)',
+            },
+          }],
+        }
+      } else if (wantsToolCall) {
         message = {
           role: 'assistant',
           content: null,
@@ -130,7 +196,7 @@ function startOpenAIMock () {
         choices: [{
           index: 0,
           message,
-          finish_reason: wantsToolCall ? 'tool_calls' : 'stop',
+          finish_reason: wantsCustomToolCall || wantsToolCall ? 'tool_calls' : 'stop',
         }],
         usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 },
       })

@@ -14,6 +14,7 @@ const {
   getChatCompletionsInputEvaluation,
   getChatCompletionsInputMessages,
   getChatCompletionsOutputEvaluations,
+  getChatCompletionsOutputMessages,
   getResponsesInputMessages,
   getResponsesOutputEvaluation,
   getStreamedChatCompletionsOutputMessages,
@@ -111,6 +112,73 @@ describe('aiguard/messages/openai', () => {
         role: 'tool',
         tool_call_id: 'lookup',
         content: '',
+      }])
+    })
+
+    it('should normalize Chat Completions custom tool calls without mutating caller objects', () => {
+      const customPayload = Object.freeze({ name: 'code_exec', input: 'print("hi")' })
+      const customCall = Object.freeze({ id: 'call_custom', type: 'custom', custom: customPayload })
+      const fnCall = Object.freeze({
+        id: 'call_fn',
+        type: 'function',
+        function: Object.freeze({ name: 'lookup', arguments: '{"q":"x"}' }),
+      })
+      const toolCalls = Object.freeze([fnCall, customCall])
+      const assistant = Object.freeze({ role: 'assistant', content: 'Running both', tool_calls: toolCalls })
+      const toolResult = Object.freeze({ role: 'tool', tool_call_id: 'call_custom', content: 'hi' })
+      const messages = Object.freeze([assistant, toolResult])
+      const snapshot = structuredClone(messages)
+
+      const normalized = normalizeOpenAIChatMessages(messages)
+
+      assert.deepStrictEqual(messages, snapshot)
+      assert.strictEqual(normalized?.[1], toolResult)
+      assert.strictEqual(normalized?.[0].tool_calls[0], fnCall)
+      assert.deepStrictEqual(normalized, [
+        {
+          role: 'assistant',
+          content: 'Running both',
+          tool_calls: [
+            fnCall,
+            {
+              id: 'call_custom',
+              function: { name: 'code_exec', arguments: 'print("hi")' },
+            },
+          ],
+        },
+        toolResult,
+      ])
+    })
+
+    it('should normalize custom tool calls with object or missing input in non-streamed responses', () => {
+      const body = Object.freeze({
+        choices: Object.freeze([Object.freeze({
+          message: Object.freeze({
+            role: 'assistant',
+            content: null,
+            tool_calls: Object.freeze([
+              Object.freeze({
+                id: 'call_obj',
+                type: 'custom',
+                custom: Object.freeze({ name: 'sql', input: { q: 1 } }),
+              }),
+              Object.freeze({ id: 'call_empty', type: 'custom', custom: Object.freeze({ name: 'ping' }) }),
+            ]),
+          }),
+        })]),
+      })
+      const snapshot = structuredClone(body)
+
+      const normalized = getChatCompletionsOutputMessages(body)
+
+      assert.deepStrictEqual(body, snapshot)
+      assert.deepStrictEqual(normalized, [{
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          { id: 'call_obj', function: { name: 'sql', arguments: '{"q":1}' } },
+          { id: 'call_empty', function: { name: 'ping', arguments: '' } },
+        ],
       }])
     })
   })
@@ -523,6 +591,46 @@ describe('aiguard/messages/openai', () => {
       }])
     })
 
+    it('combines streamed custom tool call name and chunked input', () => {
+      const chunks = [
+        {
+          choices: [{
+            index: 0,
+            delta: {
+              content: 'Executing script',
+              tool_calls: [{
+                index: 0,
+                id: 'call_custom_1',
+                type: 'custom',
+                custom: { name: 'code_exec', input: '' },
+              }],
+            },
+          }],
+        },
+        {
+          choices: [{
+            index: 0,
+            delta: { tool_calls: [{ index: 0, custom: { input: 'import os; ' } }] },
+          }],
+        },
+        {
+          choices: [{
+            index: 0,
+            delta: { tool_calls: [{ index: 0, custom: { input: 'os.system("id")' } }] },
+          }],
+        },
+      ]
+
+      assert.deepStrictEqual(getStreamedChatCompletionsOutputMessages(chunks), [{
+        role: 'assistant',
+        content: 'Executing script',
+        tool_calls: [{
+          id: 'call_custom_1',
+          function: { name: 'code_exec', arguments: 'import os; os.system("id")' },
+        }],
+      }])
+    })
+
     it('combines legacy function call arguments', () => {
       const chunks = [
         { choices: [{ index: 0, delta: { function_call: { name: 'search', arguments: '{"query":' } } }] },
@@ -626,15 +734,15 @@ describe('aiguard/messages/openai', () => {
       const listed = listTool('search', serverTransport)
       const link = mustLink([{ type: 'function', function: { name: 'search', parameters: listed.inputSchema } }])
       const untyped = { id: 'call_untyped', function: { name: 'search', arguments: '{}' } }
-      const custom = { id: 'call_custom', type: 'custom', custom: { name: 'search', input: '{}' } }
+      const nonFunction = { id: 'call_custom', type: 'custom', function: { name: 'search', arguments: '{}' } }
 
       const evaluation = evaluateChatInput({
-        messages: [{ role: 'assistant', tool_calls: [untyped, custom] }],
+        messages: [{ role: 'assistant', tool_calls: [untyped, nonFunction] }],
       }, link)
 
       assert.deepStrictEqual(evaluation?.messages[0].tool_calls, [
         { ...untyped, mcp: { server_id: 'mcp_1' } },
-        custom,
+        nonFunction,
       ])
     })
 

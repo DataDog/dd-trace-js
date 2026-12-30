@@ -44,12 +44,14 @@ class AIGuard extends NoopAIGuard {
       ? requestedMcpServers
       : undefined
     return this.#tracer.trace(TAGS.RESOURCE, traceOpts, async (span) => {
-      const report = this.#reporter.start(span, messages, { source, integration, tags: customTags, mcpServers })
+      const options = { source, integration, tags: customTags, mcpServers }
+      let report
       let evaluation
       try {
+        report = this.#reporter.start(span, messages, options)
         evaluation = await this.#client.evaluate(report.messages, this.#meta, mcpServers)
       } catch (error) {
-        this.#reporter.fail(report, error.telemetryType ?? TAGS.ERROR_TYPE_CLIENT)
+        this.#reporter.fail(report, error?.telemetryType ?? TAGS.ERROR_TYPE_CLIENT, options)
         throw error
       }
 
