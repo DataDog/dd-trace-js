@@ -1,0 +1,54 @@
+diff --git a/cjs/configuration/prepared-activation.js b/cjs/configuration/prepared-activation.js
+index 8c4d353a144b351d0223fdc7b185ce199acfab48..2e3f9ae73bf83ce4638fd41575694f47c16c0ec6 100644
+--- a/cjs/configuration/prepared-activation.js
++++ b/cjs/configuration/prepared-activation.js
+@@ -18,11 +18,14 @@ function prepareAllocations(allocations, activationFor) {
+     return { valid, allocations: prepared };
+ }
+ const jsonActivations = new WeakMap();
++const preparedConfigurations = new WeakSet();
+ /**
+  * Prepare a received JSON configuration. Configurations are snapshots: replace changed
+  * flags instead of mutating them after preparation. Nothing is added to the wire data.
+  */
+ function prepareUniversalFlagConfiguration(configuration) {
++    if (preparedConfigurations.has(configuration))
++        return configuration;
+     // Parsed UFC uses own data properties. Inspect descriptors so preparation does not
+     // execute accessors on malformed or instrumented objects before evaluation.
+     const flagsDescriptor = Object.getOwnPropertyDescriptor(configuration, 'flags');
+@@ -48,6 +51,7 @@ function prepareUniversalFlagConfiguration(configuration) {
+             }
+         }
+     }
++    preparedConfigurations.add(configuration);
+     return configuration;
+ }
+ /** Raw low-level callers retain one-time preparation; providers prepare eagerly on receipt. */
+diff --git a/esm/configuration/prepared-activation.js b/esm/configuration/prepared-activation.js
+index d898ff091b12fa68ac800fba627a66f0aaa6822d..f4da38dbcd91a693a6bbc50777730b39cec1db25 100644
+--- a/esm/configuration/prepared-activation.js
++++ b/esm/configuration/prepared-activation.js
+@@ -13,11 +13,14 @@ export function prepareAllocations(allocations, activationFor) {
+     return { valid, allocations: prepared };
+ }
+ const jsonActivations = new WeakMap();
++const preparedConfigurations = new WeakSet();
+ /**
+  * Prepare a received JSON configuration. Configurations are snapshots: replace changed
+  * flags instead of mutating them after preparation. Nothing is added to the wire data.
+  */
+ export function prepareUniversalFlagConfiguration(configuration) {
++    if (preparedConfigurations.has(configuration))
++        return configuration;
+     // Parsed UFC uses own data properties. Inspect descriptors so preparation does not
+     // execute accessors on malformed or instrumented objects before evaluation.
+     const flagsDescriptor = Object.getOwnPropertyDescriptor(configuration, 'flags');
+@@ -43,6 +46,7 @@ export function prepareUniversalFlagConfiguration(configuration) {
+             }
+         }
+     }
++    preparedConfigurations.add(configuration);
+     return configuration;
+ }
+ /** Raw low-level callers retain one-time preparation; providers prepare eagerly on receipt. */
