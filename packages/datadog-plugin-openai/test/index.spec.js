@@ -10,6 +10,7 @@ const semver = require('semver')
 const sinon = require('sinon')
 
 const { assertObjectContains, useEnv } = require('../../../integration-tests/helpers')
+const { storage } = require('../../datadog-core')
 const { DogStatsDClient } = require('../../dd-trace/src/dogstatsd')
 const { NoopExternalLogger } = require('../../dd-trace/src/external-logger/src')
 const Sampler = require('../../dd-trace/src/sampler')
@@ -138,17 +139,16 @@ describe('Plugin', () => {
           stream: false,
         }
 
+        const parentStore = {}
         let errorType = 'Error'
 
         try {
-          if (semver.satisfies(realVersion, '>=4.0.0')) {
-            await openai.completions.create(params)
-          } else {
-            await openai.createCompletion(params)
-          }
-        } catch (e) {
-          if (e.type) { // version 3 of openai does not return an error type
-            errorType = e.type
+          await storage('legacy').run(parentStore, () => semver.satisfies(realVersion, '>=4.0.0')
+            ? openai.completions.create(params)
+            : openai.createCompletion(params))
+        } catch (error) {
+          if (error.type) { // version 3 of openai does not return an error type
+            errorType = error.type
           }
         }
 
@@ -161,6 +161,7 @@ describe('Plugin', () => {
 
         clock.tick(10 * 1000)
 
+        assert.deepStrictEqual(parentStore, {})
         const expectedTags = ['error:1']
 
         sinon.assert.calledWith(metricStub, 'openai.request.error', 1, 'c', expectedTags)
@@ -520,27 +521,26 @@ describe('Plugin', () => {
             )
           })
 
-        if (semver.satisfies(realVersion, '>=4.0.0')) {
-          const promise = openai.models.list()
-          let result
+        const parentStore = {
+          originalMethodName: 'chat.completions.create',
+          normalizedMethodName: 'createChatCompletion',
+        }
+        const usesResources = semver.satisfies(realVersion, '>=4.0.0')
+        const promise = storage('legacy').run(parentStore, () => {
+          return usesResources ? openai.models.list() : openai.listModels()
+        })
 
-          if (semver.satisfies(realVersion, '>=7.5.0')) {
-            const responseResult = await promise.withResponse()
-            result = responseResult.data
-            assert.strictEqual(responseResult.response.status, 200)
-          } else {
-            result = await promise
-          }
-
-          assert.deepStrictEqual(result.object, 'list')
-          assert.ok(result.data.length)
-        } else {
-          const result = await openai.listModels()
-          assert.deepStrictEqual(result.data.object, 'list')
-          assert.ok(result.data.data.length)
+        const withResponse = semver.satisfies(realVersion, '>=7.5.0')
+        const [response] = await Promise.all([withResponse ? promise.withResponse() : promise, checkTraces])
+        if (withResponse) {
+          assert.strictEqual(response.response.status, 200)
         }
 
-        await checkTraces
+        const result = usesResources && !withResponse ? response : response.data
+        assert.strictEqual(result.object, 'list')
+        assert.ok(result.data.length)
+        assert.strictEqual(parentStore.originalMethodName, 'chat.completions.create')
+        assert.strictEqual(parentStore.normalizedMethodName, 'createChatCompletion')
       })
 
       it('retrieve model', async () => {
