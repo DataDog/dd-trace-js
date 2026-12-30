@@ -39,7 +39,6 @@ const {
   logTestOptimizationSummary,
   TEST_IMPACT_ANALYSIS_ALL_TESTS_SKIPPED_MESSAGE,
   getTestOptimizationRequestResults,
-  isModifiedTest,
   isMarkedAsUnskippable,
 } = require('../../../dd-trace/src/plugins/util/test')
 
@@ -304,22 +303,6 @@ function isTiaCoverageBackfillEnabled (runState) {
  */
 function getCoverageRootDir (runState) {
   return runState?.repositoryRoot || config.repositoryRoot || process.cwd()
-}
-
-/**
- * Recomputes whether a parallel worker result belongs to a modified suite.
- *
- * In parallel mode, `_ddIsModified` is set on Mocha Test objects inside the worker.
- * The main process receives `Test.prototype.serialize()` output for test events,
- * and that fixed serialization drops custom properties. We still need modified-test
- * bookkeeping in the main process for EFD failure suppression, so infer it again
- * from the suite path.
- *
- * @param {string} testSuiteAbsolutePath
- */
-function isModifiedTestSuite (testSuiteAbsolutePath) {
-  const testPath = getTestSuitePath(testSuiteAbsolutePath, getCoverageRootDir())
-  return isModifiedTest(testPath, null, null, config.modifiedFiles, 'mocha')
 }
 
 function shouldReportCodeCoverageLinesPct (runState, hasBackfilledCoverage) {
@@ -1086,12 +1069,13 @@ function applyModifiedFilesResponse (response) {
   }
 }
 
-function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFinishRequest) {
+function getExecutionConfiguration (runner, isParallel, frameworkVersion, files, onFinishRequest) {
   const ctx = {
     isParallel,
     frameworkVersion,
   }
   const runState = getOrCreateRunnerRunState(runner)
+  let modifiedFilesCtx
   let skippableSuitesResponse
   resetSuiteSkippingRunState(runState)
 
@@ -1192,7 +1176,7 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
 
   const continueAfterTestRequests = (hasModifiedFilesResponse = false) => {
     if (config.isImpactedTestsEnabled && !hasModifiedFilesResponse) {
-      runStoresWithCompletion(modifiedFilesCh, ctx, onReceivedImpactedTests)
+      runStoresWithCompletion(modifiedFilesCh, modifiedFilesCtx, onReceivedImpactedTests)
     } else if (runState.isSuitesSkippingEnabled) {
       requestSkippableSuites()
     } else {
@@ -1241,6 +1225,11 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
     config.isDiEnabled = libraryConfig.isDiEnabled
     config.isTestDynamicInstrumentationEnabled = isTestDynamicInstrumentationEnabled
 
+    if (config.isImpactedTestsEnabled) {
+      const root = repositoryRoot || process.cwd()
+      modifiedFilesCtx = { ...ctx, candidateFiles: files.map(file => getTestSuitePath(file, root)) }
+    }
+
     getTestOptimizationRequestResults({
       isKnownTestsEnabled: config.isKnownTestsEnabled,
       isTestManagementTestsEnabled: config.isTestManagementTestsEnabled,
@@ -1252,7 +1241,7 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
         testManagementModule: 'mocha',
       }),
       getSkippableSuites: () => getRunStoresPromise(skippableSuitesCh, ctx),
-      getModifiedFiles: () => getRunStoresPromise(modifiedFilesCh, ctx),
+      getModifiedFiles: () => getRunStoresPromise(modifiedFilesCh, modifiedFilesCtx),
     }).then(requestResults => {
       const {
         knownTestsResponse,
@@ -1388,7 +1377,7 @@ function wrapMochaRun (Mocha, frameworkVersion, hookMeta) {
       }
     })
 
-    getExecutionConfiguration(runner, false, frameworkVersion, () => {
+    getExecutionConfiguration(runner, false, frameworkVersion, this.files, () => {
       if (isFailedTestReplayEnabled() || config.isFlakyTestRetriesEnabled) {
         patchFailedTestReplayHookUp(runner.constructor)
       }
@@ -1914,7 +1903,7 @@ addHook({
     }
 
     const localSuites = files.map(file => getTestSuitePath(file, process.cwd()))
-    getExecutionConfiguration(this, true, frameworkVersion, () => {
+    getExecutionConfiguration(this, true, frameworkVersion, files, () => {
       if (config.isKnownTestsEnabled) {
         const isFaulty = getIsFaultyEarlyFlakeDetection(
           localSuites,
@@ -2050,8 +2039,10 @@ addHook({
     }
 
     if (config.isImpactedTestsEnabled) {
+      const sourceFile = getTestSuitePath(testSuiteAbsolutePath, config.repositoryRoot || process.cwd())
+      const lines = config.modifiedFiles?.[sourceFile]
       newWorkerArgs._ddIsImpactedTestsEnabled = true
-      newWorkerArgs._ddModifiedFiles = config.modifiedFiles || {}
+      newWorkerArgs._ddModifiedFiles = lines ? { [sourceFile]: lines } : {}
     }
 
     if (config.isFlakyTestRetriesEnabled) {
@@ -2082,7 +2073,6 @@ addHook({
       .events
       .filter(event => event.eventName === 'test end')
       .map(event => event.data)
-    const isModified = config.isImpactedTestsEnabled && isModifiedTestSuite(testSuiteAbsolutePath)
 
     for (const test of tests) {
       test._ddTestAnnotations ||= workerTestAnnotations.get(
@@ -2093,6 +2083,7 @@ addHook({
 
       // `newTests` is filled in the worker process, so we need to use the test results to fill it here too.
       const isNew = config.isKnownTestsEnabled && isNewTest(test, config.knownTests)
+      const isModified = config.isImpactedTestsEnabled && test._ddIsModified
       if (isNew) {
         const testFullName = getTestFullName(test)
         const tests = newTests[testFullName]

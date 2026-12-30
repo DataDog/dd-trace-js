@@ -3,6 +3,7 @@
 const CiPlugin = require('../../dd-trace/src/plugins/ci_plugin')
 const { storage } = require('../../datadog-core')
 const { writeDatadogParentId, writeDatadogTraceId } = require('../../dd-trace/src/carrier')
+const { getTestDeclaration } = require('../../dd-trace/src/ci-visibility/test-source')
 
 const {
   TEST_STATUS,
@@ -21,6 +22,7 @@ const {
   TEST_LEVELS_METADATA,
   TEST_SESSION_NAME,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
   TEST_IS_NEW,
   TEST_EARLY_FLAKE_ENABLED,
   TEST_EARLY_FLAKE_ABORT_REASON,
@@ -138,6 +140,8 @@ class VitestPlugin extends CiPlugin {
         isRumActive,
         testExecutionId,
         testStartLine,
+        testStartColumn,
+        testTitle,
         startTime,
       } = ctx
 
@@ -145,11 +149,13 @@ class VitestPlugin extends CiPlugin {
       const store = ctx.currentStore || storage('legacy').getStore()
       const testSuiteSpan = store?.testSuiteSpan || this.testSuiteSpan
 
+      const declaration = getTestDeclaration(testSuiteAbsolutePath, testStartLine, testStartColumn, testTitle)
       const extraTags = {
         ...requestErrorTags,
         [TEST_SOURCE_FILE]: testSuite,
-        [TEST_SOURCE_START]: testStartLine || 1,
+        [TEST_SOURCE_START]: declaration?.line || testStartLine || 1,
       }
+      if (declaration) extraTags[TEST_SOURCE_END] = declaration.endLine
       if (isRetry) {
         extraTags[TEST_IS_RETRY] = 'true'
         if (isRetryReasonAttemptToFix) {
@@ -362,17 +368,21 @@ class VitestPlugin extends CiPlugin {
       browserProjectName,
       testExecutionId,
       testStartLine,
+      testStartColumn,
+      testTitle,
       startTime,
       duration,
     }) => {
       const testSuite = getTestSuitePath(testSuiteAbsolutePath, this.repositoryRoot)
+      const declaration = getTestDeclaration(testSuiteAbsolutePath, testStartLine, testStartColumn, testTitle)
       const extraTags = {
         ...requestErrorTags,
         [TEST_SOURCE_FILE]: testSuite,
-        [TEST_SOURCE_START]: testStartLine || 1,
+        [TEST_SOURCE_START]: declaration?.line || testStartLine || 1,
         [TEST_STATUS]: 'skip',
         [TEST_FINAL_STATUS]: 'skip',
       }
+      if (declaration) extraTags[TEST_SOURCE_END] = declaration.endLine
       if (annotations?.mustFail) extraTags[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION] = 'true'
       if (annotations?.noAutoRetry) extraTags[TEST_MANAGEMENT_NO_AUTO_RETRY] = 'true'
       if (isAttemptToFix) extraTags[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX] = 'true'

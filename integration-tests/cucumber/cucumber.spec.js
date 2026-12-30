@@ -29,6 +29,7 @@ const {
   TEST_CODE_COVERAGE_LINES_PCT,
   TEST_SOURCE_FILE,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
   TEST_EARLY_FLAKE_ENABLED,
   TEST_EARLY_FLAKE_ABORT_REASON,
   TEST_IS_NEW,
@@ -490,6 +491,7 @@ describe(`cucumber@${version} commonJS`, () => {
 
       const testInfoByTestName = {
         'pass scenario': {
+          lines: [3, 6],
           status: 'pass',
           steps: [
             { name: 'datadog', stepStatus: 'pass' },
@@ -498,6 +500,7 @@ describe(`cucumber@${version} commonJS`, () => {
           ],
         },
         'fail scenario': {
+          lines: [8, 11],
           status: 'fail',
           steps: [
             { name: 'datadog', stepStatus: 'pass' },
@@ -506,6 +509,7 @@ describe(`cucumber@${version} commonJS`, () => {
           ],
         },
         'skip scenario': {
+          lines: [13, 16],
           status: 'skip',
           steps: [
             { name: 'datadog', stepStatus: 'pass' },
@@ -514,12 +518,14 @@ describe(`cucumber@${version} commonJS`, () => {
           ],
         },
         'skip scenario based on tag': {
+          lines: [19, 20],
           status: 'skip',
           steps: [
             { name: 'datadog', stepStatus: 'skip' },
           ],
         },
         'not implemented scenario': {
+          lines: [22, 25],
           status: 'skip',
           steps: [
             { name: 'datadog', stepStatus: 'pass' },
@@ -527,6 +533,7 @@ describe(`cucumber@${version} commonJS`, () => {
           ],
         },
         'integration scenario': {
+          lines: [27, 30],
           status: 'pass',
           steps: [
             { name: 'datadog', stepStatus: 'pass' },
@@ -535,6 +542,7 @@ describe(`cucumber@${version} commonJS`, () => {
           ],
         },
         'hooks fail': {
+          lines: [33, 36],
           status: 'fail',
           steps: [
             { name: 'datadog', stepStatus: 'skip' },
@@ -583,7 +591,10 @@ describe(`cucumber@${version} commonJS`, () => {
               'ci-visibility/cucumber-plugin-tests/features/simple.feature',
               'Test source file should be the simple feature'
             )
-            assert.ok(testSpan.metrics[TEST_SOURCE_START])
+            assert.deepStrictEqual(
+              [testSpan.metrics[TEST_SOURCE_START], testSpan.metrics[TEST_SOURCE_END]],
+              testInfoByTestName[testName].lines, testName
+            )
             assert.strictEqual(testSpan.type, 'test')
             assert.strictEqual(testSpan.name, 'cucumber.test')
             assert.strictEqual(testSpan.parent_id.toString(), '0')

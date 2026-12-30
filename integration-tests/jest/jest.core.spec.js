@@ -34,6 +34,7 @@ const {
   JEST_DISPLAY_NAME,
   TEST_RETRY_REASON,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
   TEST_CODE_OWNERS,
   TEST_SESSION_NAME,
   DI_ERROR_DEBUG_INFO_CAPTURED,
@@ -359,7 +360,8 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
 
       testSpans.forEach(testSpan => {
         assert.strictEqual(testSpan.meta[TEST_SOURCE_FILE].startsWith('ci-visibility/test/ci-visibility-test'), true)
-        assert.ok(testSpan.metrics[TEST_SOURCE_START])
+        assert.strictEqual(testSpan.metrics[TEST_SOURCE_START], 7)
+        assert.strictEqual(testSpan.metrics[TEST_SOURCE_END], 9)
       })
     })
 

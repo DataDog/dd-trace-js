@@ -43,6 +43,7 @@ const {
   TEST_MODULE,
   MOCHA_IS_PARALLEL,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
   TEST_CODE_OWNERS,
   TEST_SESSION_NAME,
   TEST_RETRY_REASON,
@@ -1829,6 +1830,8 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
 
             assert.strictEqual(tests.length, 4)
             assertObjectContains(tests.map(test => test.meta[TEST_NAME]), testNames)
+            assert.deepStrictEqual(tests.map(({ metrics }) => [metrics[TEST_SOURCE_START], metrics[TEST_SOURCE_END]])
+              .sort(([a], [b]) => a - b), [[5, 7], [9, 11], [15, 17], [19, 21]])
 
             tests.forEach(test => {
               assert.strictEqual(test.parent_id.toString(), '0')

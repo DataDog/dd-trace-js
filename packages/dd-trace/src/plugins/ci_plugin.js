@@ -16,6 +16,7 @@ const {
   TELEMETRY_EVENT_CREATED,
   TELEMETRY_ITR_SKIPPED,
 } = require('../ci-visibility/telemetry')
+const { clearTestSourceCache } = require('../ci-visibility/test-source')
 const getDiClient = require('../ci-visibility/dynamic-instrumentation')
 const { DD_MAJOR } = require('../../../../version')
 const { version: tracerVersion } = require('../../../../package.json')
@@ -330,6 +331,7 @@ module.exports = class CiPlugin extends Plugin {
       testFramework,
       testFrameworkAdapter,
     }) => {
+      clearTestSourceCache()
       const effectiveTestFramework = testFramework || this.constructor.id
       const childOf = getTestParentSpan(this.tracer)
       const testSessionSpanMetadata = getTestSessionCommonTags(command, frameworkVersion, effectiveTestFramework)

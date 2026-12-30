@@ -14,6 +14,7 @@ const sinon = require('sinon')
 
 require('../../setup/core')
 const id = require('../../../src/id')
+const { getTestImpact } = require('../../../src/ci-visibility/test-source')
 const { AgentlessCiVisibilityEncoder } = require('../../../src/encode/agentless-ci-visibility')
 const gitUtils = require('../../../src/plugins/util/git')
 const { removeInvalidMetadata } = require('../../../src/plugins/util/test')
@@ -922,6 +923,199 @@ describe('selected checkout context', () => {
     }
   })
 
+  it('distinguishes removed shared hooks from local edits in zero-context Git hunks', async () => {
+    const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
+    const header = "it('first', function (done) {"
+    const hook = 'beforeEach(function () { this.timeout(4000) })'
+    const footer = '})'
+    const body = ['  work()', '  done()']
+    const first = [header, ...body, footer]
+    const editedHeader = header.replace('function (', 'function(')
+    const edited = [editedHeader, ...body, footer]
+    const second = "it('second', () => {})"
+    const cases = [
+      ['pure-before', [hook, ...first], first, true],
+      ['mixed-before', [hook, ...first], edited, true],
+      ['mixed-after', [...first, hook], [header, ...body, '}) // end'], true],
+      ['hook-replaced-by-test', [hook], first, true],
+      ['member-hook', [`this.${hook}`], first, true],
+      ['suite-timeout', ['this.timeout(4000)'], first, true],
+      ['playwright-setup', ['test.use({ colorScheme: "dark" })'], first, true],
+      ['setup-expression', ['installFixtures(context)'], first, true],
+      ['shared-helper', ['const make = () => build()'], first, true],
+      ['between', [...first, hook, ...first], [header, ...body, '});', ...edited], true],
+      ['balanced', [hook, ...first], [editedHeader, '  setup()', ...body, footer], true],
+      ['growing', [hook, ...first], [editedHeader, '  setup()', '  check()', ...body, footer], true],
+      ['multiple', [hook, ...first], [editedHeader, body[0], '  done(null)', footer], true],
+      ['merged-bodies', [header, body[0], footer, hook, header, body[1], footer], first, true],
+      ['inside-deletion', first, [header, body[1], footer], false],
+      ['inside-replacement', first, [header, '  done(null)', footer], false],
+      ['inside-growing', first, [header, '  prepare()', '  check()', '  done(null)', footer], false],
+      ['header-only', first, edited, false],
+      ['header-balanced', first, [editedHeader, '  work();', body[1], footer], false],
+      ['header-growing', first, [editedHeader, '  prepare()', '  work();', body[1], footer], false],
+      ['header-shrinking', first, [editedHeader, body[1], footer], false],
+      ['footer-balanced', first, [header, body[0], '  done(null)', '});'], false],
+      ['footer-growing', first, [header, body[0], '  check()', '  done(null)', '});'], false],
+      ['footer-shrinking', first, [header, body[0], '  done(null) })'], false],
+      ['shifted-footer', first, [header, '  setup()', body[0], '  done(null)', '});'], false],
+      ['whole-declaration', first, ["it('renamed', () => {", '  check()', '});'], false],
+      ['unparseable-original', ['not valid js!'], first, true],
+    ]
+    // Exercise Git's byte-counted batch framing with multibyte text before each changed range.
+    const prefix = '// café\n'.repeat(6) + 'describe("suite", function () {\n'
+    const write = (name, lines) => fs.writeFileSync(path.join(root, `${name}.js`),
+      `${prefix}${lines.join('\n')}\n${second}\n})\n`)
+    for (const [name, before] of cases) write(name, before)
+    git(root, ['add', '--', '*.js'])
+    git(root, ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'commit', '--no-verify', '-m', 'initial tests'])
+    const sha = git(root, ['rev-parse', 'HEAD'])
+    for (const [name, , after] of cases) write(name, after)
+    assert.match(git(root, ['diff', '-U0', '--', 'mixed-before.js']), /@@ -8,2 \+8 @@/)
+    assert.match(git(root, ['diff', '-U0', '--', 'pure-before.js']), /@@ -8 \+7,0 @@/)
+    assert.match(git(root, ['diff', '-U0', '--', 'header-balanced.js']), /@@ -8,2 \+8,2 @@/)
+    assert.match(git(root, ['diff', '-U0', '--', 'footer-balanced.js']), /@@ -10,2 \+10,2 @@/)
+    assert.match(git(root, ['diff', '-U0', '--', 'member-hook.js']), /@@ -8 \+8,4 @@/)
+    assert.match(git(root, ['diff', '-U0', '--', 'merged-bodies.js']), /@@ -10,3 \+9,0 @@/)
+    const files = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: { 'git.commit.sha': sha, 'git.pull_request.base_branch_sha': sha },
+      gitRoot: root,
+      testFramework: 'mocha',
+      candidateFiles: cases.map(([name]) => `${name}.js`),
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    const impacts = {}
+    const expected = {}
+    for (const [name, , after, shared] of cases) {
+      const file = `${name}.js`
+      impacts[name] = getTestImpact(path.join(root, file), files[file])
+      expected[name] = shared ? {} : { 8: true, [8 + after.length]: false }
+    }
+    assert.deepStrictEqual(impacts, expected)
+  })
+
+  it('drops only complete test deletions and keeps other edits and shared deletions', async () => {
+    const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
+    const first = 'it("first", fn)'
+    const last = 'it("last", fn)'
+    const removed = ['it("deleted", () => {', '  check()', '});']
+    const body = ['it("edited", () => {', '  keep()', '  remove()', '})']
+    const files = {
+      'middle.js': [first, ...removed, last],
+      'multiple.js': [first, '', ...removed, '', 'it.skip("other", fn)', last],
+      'separate.js': [first, ...removed, ...body, last],
+      'setup.js': [first, ...removed, 'installSharedSetup()', last],
+      'same-line.js': [first, 'installSharedSetup(); it("deleted", fn)', last],
+      'literal[1].js': [first, ...removed, last],
+      'literal1.js': [first, 'installSharedSetup()', last],
+    }
+    const write = (name, lines) => fs.writeFileSync(path.join(root, name), `${lines.join('\n')}\n`)
+    for (const [name, lines] of Object.entries(files)) write(name, lines)
+    git(root, ['add', '--', '*.js'])
+    git(root, ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'commit', '--no-verify', '-m', 'add declarations'])
+    const base = git(root, ['rev-parse', 'HEAD'])
+    for (const name of Object.keys(files)) write(name, [first, last])
+    write('separate.js', [first, body[0], body[1], body[3], last])
+    assert.match(git(root, ['diff', '-U0', '--', 'middle.js']), /@@ -2,3 \+1,0 @@/)
+    const modified = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': base },
+      gitRoot: root,
+      testFramework: 'mocha',
+      candidateFiles: Object.keys(files).filter(name => name !== 'literal1.js'),
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    assert.deepStrictEqual(modified, {
+      'middle.js': [],
+      'multiple.js': [],
+      'separate.js': [3.5],
+      'setup.js': [0],
+      'same-line.js': [0],
+      'literal[1].js': [],
+    })
+  })
+
+  it('matches added and removed Git lines across JavaScript separators and shared call sites', async () => {
+    const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
+    const file = 'separators.js'
+    const first = 'it("first", fn)'
+    const second = 'it("second", () => {'
+    const last = 'it("last", fn)'
+    const prefix = 'const text = `a\u2028b`'
+    const write = lines => fs.writeFileSync(path.join(root, file), `${lines.join('\n')}\n`)
+    write([prefix, first, second, '  check(1)', '  check(2)', '})', last])
+    git(root, ['add', '--', file])
+    git(root, ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'commit', '--no-verify', '-m', 'tests with a line separator'])
+    const base = git(root, ['rev-parse', 'HEAD'])
+    write([prefix, first, second, '  check(2)', '})', last])
+    const modified = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': base },
+      gitRoot: root,
+      testFramework: 'mocha',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    assert.deepStrictEqual(modified[file], [3.5])
+    assert.deepStrictEqual(getTestImpact(path.join(root, file), modified[file]), { 3: false, 4: true, 7: false })
+  })
+
+  for (const scoped of [false, true]) {
+    it(`preserves declaration impact without Git diff prefixes (scoped=${scoped})`, async () => {
+      const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
+      const file = 'test file.js'
+      const source = 'it("edited", () => {\n  check(1)\n})\nit("sibling", fn)\n'
+      fs.writeFileSync(path.join(root, file), source)
+      git(root, ['add', '--', file])
+      git(root, ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+        'commit', '--no-verify', '-m', 'add tests'])
+      const base = git(root, ['rev-parse', 'HEAD'])
+      git(root, ['config', 'diff.noprefix', 'true'])
+      fs.writeFileSync(path.join(root, file), source.replace('check(1)', 'check(2)'))
+      assert.match(git(root, ['diff', '-U0']), /^diff --git test file.js test file.js/m)
+      const files = await getModifiedFilesForCheckout({
+        testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': base },
+        gitRoot: root,
+        testFramework: 'playwright',
+        candidateFiles: scoped ? [file] : undefined,
+        getUserProvidedGitMetadata: () => ({}),
+      })
+      assert.deepStrictEqual(files, { [file]: [2] })
+    })
+  }
+
+  it('uses the tested merge checkout for line numbers when the PR base is pinned', async () => {
+    const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
+    const original = 'it("edited", () => {\n  check(1)\n})\nit("sibling", fn)\n'
+    const head = original.replace('check(1)', 'check(2)')
+    const insert = 'it("inserted", () => {\n  setup()\n})\n'
+    const commit = (ref, parents, source) =>
+      `commit refs/heads/${ref}\ncommitter Test <test@example.com> 1700000001 +0000\ndata 4\ntest\n` +
+      `${parents}\nM 100644 inline spec.js\ndata ${source.length}\n${source}\n`
+    git(root, ['fast-import', '--quiet'],
+      commit('base', 'from refs/heads/juan-fernandez/test', original) +
+      commit('main-tip', 'from refs/heads/base', insert + original) +
+      commit('pr-head', 'from refs/heads/base', head) +
+      commit('pr-merge', 'from refs/heads/main-tip\nmerge refs/heads/pr-head', insert + head))
+    git(root, ['switch', '--quiet', 'pr-merge'])
+    const mergeSha = git(root, ['rev-parse', 'HEAD'])
+    const files = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': mergeSha,
+        'ci.git.merge_commit_sha': mergeSha,
+        'git.commit.head.sha': git(root, ['rev-parse', 'pr-head']),
+        'git.pull_request.base_branch_sha': git(root, ['rev-parse', 'base']),
+        'git.pull_request.base_branch_head_sha': git(root, ['rev-parse', 'main-tip']),
+      },
+      gitRoot: root,
+      testFramework: 'mocha',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    const impact = getTestImpact(path.join(root, 'spec.js'), files['spec.js'])
+    assert.strictEqual(impact[4], true)
+    assert.strictEqual(impact[7], false)
+  })
+
   it('resolves PR merge commits via parent diff on shallow checkouts without fetching base branches', async () => {
     const baseSha = git(root, ['rev-parse', 'HEAD'])
     git(root, ['fast-import', '--quiet'],
@@ -955,7 +1149,6 @@ describe('selected checkout context', () => {
         'git.pull_request.base_branch': 'main',
       },
       gitRoot: shallowCheckout,
-      testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     })
     assert.deepStrictEqual(fileLevel, { 'pr-test.js': [1] })
@@ -1020,7 +1213,7 @@ describe('selected checkout context', () => {
       testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     })
-    assert.deepStrictEqual(stagedModified, { 'file.txt': [1] })
+    assert.deepStrictEqual(stagedModified, { 'file.txt': [1, 2] })
   })
 
   it('diffs unpushed commits on main against origin/main and excludes pushed release/1.0 (attached and detached)',
@@ -1195,7 +1388,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'file',
+          'line-v7',
           null,
         ])
         cacheFilePaths.push(getCachePath(expectedKey))
@@ -1217,7 +1410,7 @@ describe('selected checkout context', () => {
         const trackedFile = path.join(repo, 'file.txt')
         const originalContent = fs.readFileSync(trackedFile, 'utf8')
         fs.writeFileSync(trackedFile, originalContent + '\nmodified\n')
-        assert.deepStrictEqual(await getModifiedFilesForCheckout(callOptions), { 'file.txt': [1] })
+        assert.deepStrictEqual(await getModifiedFilesForCheckout(callOptions), { 'file.txt': [1, 2] })
 
         // Revert back to clean: must immediately reflect empty diff again.
         fs.writeFileSync(trackedFile, originalContent)
@@ -1242,7 +1435,7 @@ describe('selected checkout context', () => {
           '',
           '',
           false,
-          'file',
+          'line-v7',
           null,
         ])
         cacheFilePaths.push(getCachePath(newExpectedKey))

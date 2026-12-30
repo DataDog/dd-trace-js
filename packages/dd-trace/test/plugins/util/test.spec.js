@@ -61,7 +61,7 @@ const {
   TEST_BROWSER_VERSION,
   TEST_IS_RUM_ACTIVE,
   DD_CAPABILITIES_TEST_IMPACT_ANALYSIS,
-  getTestLineStart,
+  getTestLocation,
   getFileAndLineNumberFromError,
   getNonDependencyStackFramesFromError,
 } = require('../../../src/plugins/util/test')
@@ -2205,7 +2205,7 @@ index 1234567..89abcde 100644
     assert.deepStrictEqual(getModifiedFilesFromDiff(diff), expected)
   })
 
-  it('should retain the anchor of a deletion-only hunk', () => {
+  it('distinguishes a deletion after the anchor from an edit to the anchor', () => {
     const diff = `diff --git a/test/file.js b/test/file.js
 index 1234567..89abcde 100644
 --- a/test/file.js
@@ -2214,7 +2214,11 @@ index 1234567..89abcde 100644
 -deleted line 1
 -deleted line 2`
 
-    assert.deepStrictEqual(getModifiedFilesFromDiff(diff), { 'test/file.js': [1] })
+    const files = getModifiedFilesFromDiff(diff)
+    assert.deepStrictEqual(files, { 'test/file.js': [1.5] })
+    assert.strictEqual(isModifiedTest('test/file.js', 1, 1, files, 'jest'), false)
+    assert.strictEqual(isModifiedTest('test/file.js', 1, 2, files, 'jest'), true)
+    assert.strictEqual(isModifiedTest('test/file.js', 1, 1, files, 'cucumber'), true)
   })
 })
 
@@ -2256,23 +2260,21 @@ describe('isModifiedTest', () => {
     })
   })
 
-  describe('when tests frameworks do not support granular impacted tests', () => {
-    const testFramework = 'playwright'
-
+  describe('when no framework is specified', () => {
     it('should return true when test file is in modifiedFiles', () => {
       const modifiedFiles = {
         'test/file.js': [2, 4, 6],
         'test/other.js': [2, 4, 6],
       }
-      assert.strictEqual(isModifiedTest('test/file.js', 1, 10, modifiedFiles, testFramework), true)
-      assert.strictEqual(isModifiedTest('test/other.js', 1, 10, modifiedFiles, testFramework), true)
+      assert.strictEqual(isModifiedTest('test/file.js', 7, 10, modifiedFiles), true)
+      assert.strictEqual(isModifiedTest('test/other.js', 7, 10, modifiedFiles), true)
     })
 
     it('should return false when test file is not in modifiedFiles', () => {
       const modifiedFiles = {
         'test/file.js': [2, 4, 6],
       }
-      assert.strictEqual(isModifiedTest('test/other.js', 1, 10, modifiedFiles, testFramework), false)
+      assert.strictEqual(isModifiedTest('test/other.js', 1, 10, modifiedFiles), false)
     })
   })
 
@@ -2460,7 +2462,75 @@ describe('getPullRequestBaseBranch', () => {
 })
 
 describe('getModifiedFilesForCheckout', () => {
-  it('uses name-only diffs for file-level frameworks without running a line-level diff', async () => {
+  for (const candidateFiles of [undefined, ['test/spec.js']]) {
+    it(`keeps files with missing or empty patches eligible (scoped=${!!candidateFiles})`, async () => {
+      const getGitDiffAsync = sinon.stub()
+      getGitDiffAsync.onFirstCall().resolves('test/spec.js\nother.js\n')
+      getGitDiffAsync.onSecondCall().resolves('diff --git a/test/spec.js b/test/spec.js\nold mode 100644\n')
+      const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+        './git': { getGitDiffAsync },
+        '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
+      })
+      const files = await getModifiedFilesForCheckout({
+        testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': 'b'.repeat(40) },
+        gitRoot: '/repo',
+        testFramework: 'playwright',
+        candidateFiles,
+        getUserProvidedGitMetadata: () => ({}),
+      })
+      assert.deepStrictEqual(files, candidateFiles
+        ? { 'test/spec.js': [0] }
+        : { 'test/spec.js': [0], 'other.js': [0] })
+    })
+
+    it(`retains file-wide impact when the patch exceeds the buffer (scoped=${!!candidateFiles})`, async () => {
+      const getGitDiffAsync = sinon.stub()
+      getGitDiffAsync.onFirstCall().resolves('test/spec.js\nother.txt\n')
+      getGitDiffAsync.onSecondCall().rejects(new Error('stdout maxBuffer length exceeded'))
+      const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+        './git': { getGitDiffAsync },
+        '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
+      })
+      const files = await getModifiedFilesForCheckout({
+        testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': 'b'.repeat(40) },
+        gitRoot: '/repo',
+        testFramework: 'playwright',
+        candidateFiles,
+        getUserProvidedGitMetadata: () => ({}),
+      })
+      assert.deepStrictEqual(files, candidateFiles
+        ? { 'test/spec.js': [0] }
+        : { 'test/spec.js': [0], 'other.txt': [0] })
+      assert.strictEqual(isModifiedTest('test/spec.js', 20, 25, files, 'playwright'), true)
+    })
+  }
+
+  it('keeps the selected PR files but uses working-tree lines if the checkout is dirty', async () => {
+    const base = 'a'.repeat(40)
+    const head = 'b'.repeat(40)
+    const getGitDiffAsync = sinon.stub()
+    getGitDiffAsync.onFirstCall().resolves('test/spec.js\n')
+    getGitDiffAsync.onSecondCall().resolves('diff --git a/test/spec.js b/test/spec.js\n@@ -8,0 +9 @@\n+  check()\n')
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getGitDiffAsync,
+        getRevParseAsync: sinon.stub().resolves(head),
+        hasWorkingTreeChangesAsync: sinon.stub().resolves(true),
+      },
+      '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
+    })
+    const files = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': base, 'git.commit.head.sha': head },
+      gitRoot: '/repo',
+      testFramework: 'jest',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    assert.deepStrictEqual(files, { 'test/spec.js': [9] })
+    sinon.assert.calledWithMatch(getGitDiffAsync.firstCall, base, head, '/repo', { nameOnly: true })
+    sinon.assert.calledWithMatch(getGitDiffAsync.secondCall, base, undefined, '/repo', { paths: ['test/spec.js'] })
+  })
+
+  it('uses a name-only diff when the caller does not request framework-specific lines', async () => {
     const getGitDiffAsyncStub = sinon.stub().resolves('test/a.spec.js\ntest/b.spec.js\n')
     const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
       './git': {
@@ -2477,7 +2547,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.pull_request.base_branch_sha': 'b'.repeat(40),
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     })
 
@@ -2491,7 +2560,87 @@ describe('getModifiedFilesForCheckout', () => {
     })
   })
 
+  for (const testFramework of ['jest', 'mocha', 'webdriverio', 'playwright', 'cypress', 'vitest']) {
+    it(`gets changed lines for ${testFramework} instead of treating the whole file as modified`, async () => {
+      const id = 'e'.repeat(40)
+      const getGitBlobsAsync = sinon.stub().resolves(new Map([[id, '\n'.repeat(11) + 'it("original", fn)\n']]))
+      const getGitDiffAsync = sinon.stub()
+      getGitDiffAsync.onFirstCall().resolves('src/other.js\ntest/spec.js\n')
+      getGitDiffAsync.onSecondCall().resolves([
+        'diff --git a/test/spec.js b/test/spec.js',
+        `index ${id}..${'f'.repeat(40)} 100644`,
+        '@@ -12 +12,2 @@',
+        '-it("original", fn)',
+        '+it("changed", () => {',
+        '+})',
+      ].join('\n'))
+      const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+        './git': { getGitDiffAsync, getGitBlobsAsync },
+        '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
+      })
+      const files = await getModifiedFilesForCheckout({
+        testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': 'b'.repeat(40) },
+        gitRoot: '/repo',
+        testFramework,
+        candidateFiles: ['test/spec.js'],
+        getUserProvidedGitMetadata: () => ({}),
+      })
+      assert.deepStrictEqual(files, { 'test/spec.js': [12, 13] })
+      assert.deepStrictEqual(getGitDiffAsync.secondCall.args[3].paths, ['test/spec.js'])
+      assert.strictEqual(getGitDiffAsync.secondCall.args[3].fullIndex, true)
+      sinon.assert.calledOnceWithExactly(getGitBlobsAsync, [id], '/repo')
+    })
+  }
+
+  it('batches original sources across files and hunks, keeping missing originals eligible', async () => {
+    const first = '1'.repeat(40)
+    const missing = '2'.repeat(40)
+    const getGitBlobsAsync = sinon.stub().resolves(new Map([[first, 'it("one", fn)\nit("two", fn)']]))
+    const getGitDiffAsync = sinon.stub()
+    const names = ['one.js', 'copy.js', 'missing.js', 'new.js']
+    getGitDiffAsync.onFirstCall().resolves(names.join('\n'))
+    getGitDiffAsync.onSecondCall().resolves(names.map((name, index) => [
+      `diff --git a/${name} b/${name}`,
+      `index ${[first, first, missing, '0'.repeat(40)][index]}..${'f'.repeat(40)} 100644`,
+      name === 'new.js' ? '@@ -0,0 +1 @@' : '@@ -1 +1 @@\n@@ -2 +2 @@',
+    ].join('\n')).join('\n'))
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': { getGitDiffAsync, getGitBlobsAsync },
+      '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
+    })
+    const files = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': 'b'.repeat(40) },
+      gitRoot: '/repo',
+      testFramework: 'jest',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    sinon.assert.calledOnceWithExactly(getGitBlobsAsync, [first, missing], '/repo')
+    assert.deepStrictEqual(files, { 'one.js': [1, 2], 'copy.js': [1, 2], 'missing.js': [0], 'new.js': [1] })
+  })
+
+  it('retains file-wide eligibility for replacements when the original source batch fails', async () => {
+    const getGitDiffAsync = sinon.stub()
+    getGitDiffAsync.onFirstCall().resolves('test.js\n')
+    getGitDiffAsync.onSecondCall().resolves(
+      `diff --git a/test.js b/test.js\nindex ${'e'.repeat(40)}..${'f'.repeat(40)} 100644\n@@ -1 +1 @@\n`
+    )
+    const getGitBlobsAsync = sinon.stub().rejects(new Error('output too large'))
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': { getGitDiffAsync, getGitBlobsAsync },
+      '../../ci-visibility/requests/fs-cache': { isCacheEnabled: () => false },
+    })
+    const files = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: { 'git.pull_request.base_branch_sha': 'b'.repeat(40) },
+      gitRoot: '/repo',
+      testFramework: 'mocha',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    sinon.assert.calledOnce(getGitBlobsAsync)
+    assert.deepStrictEqual(files, { 'test.js': [0] })
+  })
+
   it('uses two-stage diffs for line-level frameworks and scopes stage 2 to candidateFiles', async () => {
+    const getGitBlobsAsync = sinon.stub()
     const getGitDiffAsyncStub = sinon.stub()
     getGitDiffAsyncStub.onCall(0).resolves('src/unrelated.js\nfeatures/login.feature\nsteps/login.js\n')
     getGitDiffAsyncStub.onCall(1).resolves(
@@ -2499,6 +2648,7 @@ describe('getModifiedFilesForCheckout', () => {
     )
     const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
       './git': {
+        getGitBlobsAsync,
         getGitDiffAsync: getGitDiffAsyncStub,
       },
       '../../ci-visibility/requests/fs-cache': {
@@ -2518,6 +2668,7 @@ describe('getModifiedFilesForCheckout', () => {
     })
 
     assert.deepStrictEqual(modifiedFiles, { 'features/login.feature': [5, 6] })
+    sinon.assert.notCalled(getGitBlobsAsync)
     sinon.assert.calledTwice(getGitDiffAsyncStub)
     sinon.assert.calledWithMatch(getGitDiffAsyncStub.secondCall, 'b'.repeat(40), undefined, '/repo', {
       paths: ['features/login.feature'],
@@ -2580,7 +2731,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.pull_request.base_branch': 'main',
       },
       gitRoot: '/repo',
-      testFramework: 'playwright',
       getUserProvidedGitMetadata: () => ({}),
     })
 
@@ -2618,7 +2768,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.branch': 'main',
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     })
 
@@ -2638,7 +2787,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.branch': 'main',
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     })
     assert.deepStrictEqual(explicitTargetResult, {})
@@ -2681,7 +2829,6 @@ describe('getModifiedFilesForCheckout', () => {
           'git.pull_request.base_branch_sha': '6'.repeat(40),
         },
         gitRoot: '/repo',
-        testFramework: 'vitest',
         getUserProvidedGitMetadata: () => ({}),
       }
 
@@ -2740,7 +2887,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.pull_request.base_branch_sha': '6'.repeat(40),
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     })
 
@@ -2753,7 +2899,8 @@ describe('getModifiedFilesForCheckout', () => {
     assert.strictEqual(capturedValidate('bad'), false)
     assert.strictEqual(capturedValidate({ 'a.js': 'not-an-array' }), false)
     assert.strictEqual(capturedValidate({ 'a.js': [-1] }), false)
-    assert.strictEqual(capturedValidate({ 'a.js': [1.5] }), false)
+    assert.strictEqual(capturedValidate({ 'a.js': [1.5] }), true)
+    assert.strictEqual(capturedValidate({ 'a.js': [1.25] }), false)
     assert.strictEqual(capturedValidate({ 'a.js': ['1'] }), false)
   })
 
@@ -2797,7 +2944,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.pull_request.base_branch': 'main',
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       getUserProvidedGitMetadata: () => ({}),
     }
 
@@ -2839,7 +2985,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.pull_request.base_branch': 'main',
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       waitForGitHistoryRecovery: waitForGitHistoryRecoveryStub,
       getUserProvidedGitMetadata: () => ({}),
     })
@@ -2910,7 +3055,6 @@ describe('getModifiedFilesForCheckout', () => {
           'git.branch': 'feature',
         },
         gitRoot: '/repo',
-        testFramework: 'vitest',
         waitForGitHistoryRecovery: () => historyRecoveryPromise,
         getUserProvidedGitMetadata: () => ({}),
       })
@@ -2979,7 +3123,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.pull_request.base_branch': 'main',
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       waitForGitHistoryRecovery: () => historyRecoveryPromise,
       getUserProvidedGitMetadata: () => ({}),
     })
@@ -3065,7 +3208,6 @@ describe('getModifiedFilesForCheckout', () => {
         'git.branch': 'feature',
       },
       gitRoot: '/repo',
-      testFramework: 'vitest',
       waitForGitHistoryRecovery: () => historyRecoveryPromise,
       getUserProvidedGitMetadata: () => ({}),
     })
@@ -3317,7 +3459,7 @@ describe('checkShaDiscrepancies', () => {
   })
 })
 
-describe('getTestLineStart', () => {
+describe('getTestLocation', () => {
   it('returns the line of the first frame matching the suite path', () => {
     const error = {
       stack: [
@@ -3326,51 +3468,55 @@ describe('getTestLineStart', () => {
         '    at Context.<anonymous> (/repo/test/foo.spec.js:42:13)',
       ].join('\n'),
     }
-    assert.strictEqual(getTestLineStart(error, '/repo/test/foo.spec.js'), 42)
+    assert.deepStrictEqual(getTestLocation(error, '/repo/test/foo.spec.js'), {
+      file: '/repo/test/foo.spec.js', line: 42, column: 13,
+    })
   })
 
   it('ignores parentheses in the function name', () => {
     const error = { stack: 'Error\n    at foo(bar) (/repo/test/foo.spec.js:42:13)' }
-    assert.strictEqual(getTestLineStart(error, '/repo/test/foo.spec.js'), 42)
+    assert.strictEqual(getTestLocation(error, '/repo/test/foo.spec.js').line, 42)
   })
 
   it('parses frames without a parenthesized function name', () => {
     const error = { stack: 'Error\n    at /repo/test/bar.spec.js:7:2' }
-    assert.strictEqual(getTestLineStart(error, '/repo/test/bar.spec.js'), 7)
+    assert.strictEqual(getTestLocation(error, '/repo/test/bar.spec.js').line, 7)
   })
 
   it('parses a frame without a column number', () => {
     const error = { stack: 'Error\n    at /repo/test/bar.spec.js:7' }
-    assert.strictEqual(getTestLineStart(error, '/repo/test/bar.spec.js'), 7)
+    assert.deepStrictEqual(getTestLocation(error, '/repo/test/bar.spec.js'), {
+      file: '/repo/test/bar.spec.js', line: 7,
+    })
   })
 
   it('uses the source location from an eval frame', () => {
     const error = {
       stack: 'Error\n    at eval (eval at run (/repo/test/foo.spec.js:42:13), <anonymous>:1:3)',
     }
-    assert.strictEqual(getTestLineStart(error, '/repo/test/foo.spec.js'), 42)
+    assert.strictEqual(getTestLocation(error, '/repo/test/foo.spec.js').line, 42)
   })
 
   it('uses the source location from a nested eval frame', () => {
     const error = {
       stack: 'Error\n    at eval (eval at outer (eval at run (/repo/test/foo.spec.js:42:13)), <anonymous>:1:3)',
     }
-    assert.strictEqual(getTestLineStart(error, '/repo/test/foo.spec.js'), 42)
+    assert.strictEqual(getTestLocation(error, '/repo/test/foo.spec.js').line, 42)
   })
 
-  it('returns null without a stack or matching frame', () => {
-    assert.strictEqual(getTestLineStart({}, '/repo/test/foo.spec.js'), null)
-    assert.strictEqual(getTestLineStart({ stack: 'Error\n    at fn (/repo/x.js:1:1)' }, '/repo/miss.js'), null)
+  it('returns undefined without a stack or matching frame', () => {
+    assert.strictEqual(getTestLocation({}, '/repo/test/foo.spec.js'), undefined)
+    assert.strictEqual(getTestLocation({ stack: 'Error\n    at fn (/repo/x.js:1:1)' }, '/repo/miss.js'), undefined)
     assert.strictEqual(
-      getTestLineStart({ stack: 'Error\n    at /repo/test/foo.spec.js' }, '/repo/test/foo.spec.js'),
-      null
+      getTestLocation({ stack: 'Error\n    at /repo/test/foo.spec.js' }, '/repo/test/foo.spec.js'),
+      undefined
     )
   })
 
   it('stays linear on an attacker-shaped newline-free frame', () => {
     const suite = '/repo/test/evil.spec.js'
     const error = { stack: `at ${'('.repeat(200_000)}${suite}:5:1` }
-    assert.strictEqual(getTestLineStart(error, suite), 5)
+    assert.strictEqual(getTestLocation(error, suite).line, 5)
   })
 })
 

@@ -128,8 +128,7 @@ let knownTests = {}
 let isTestManagementTestsEnabled = false
 let testManagementAttemptToFixRetries = 0
 let testManagementTests = {}
-let isImpactedTestsEnabled = false
-let modifiedFiles = {}
+let impactRepositoryRoot
 let playwrightRunSummary
 let recordedTestOptimizationExecutions = new Set()
 let testsReportedInGenerateSummary = new Set()
@@ -144,6 +143,7 @@ const loggedAttemptToFixTests = new Set()
 const efdManagedTestKeys = new Set()
 const efdRetryCountByTestKey = new Map()
 const efdRetryCountRequestsByTestKey = new Map()
+const pendingSerialEfdKeys = new Map()
 const efdRetryTestsById = new Map()
 const efdScheduledOriginalTestKeys = new Set()
 const efdStartedOriginalTestKeys = new Set()
@@ -271,6 +271,7 @@ function markEfdRetryTest (test, retryIndex, originalTest) {
   test._ddEfdRetryIndex = retryIndex
   if (originalTest) {
     test._ddEfdOriginalRepeatEachIndex = getTestEfdRepeatEachIndex(originalTest)
+    if (originalTest._ddSerialEfdGroup) test._ddSerialEfdGroup = originalTest._ddSerialEfdGroup
   }
 }
 
@@ -290,6 +291,7 @@ function shouldRunEarlyFlakeDetection () {
 }
 
 function isTestEfdManaged (test) {
+  if (test._ddIsEfdManagedTest === false) return false
   return !test._ddIsAutomaticRetryExcluded && !getTestAnnotations(test.fn).noAutoRetry && (
     !!test._ddIsEfdManagedTest || (
       (test._ddIsNew || test._ddIsModified) &&
@@ -315,8 +317,11 @@ function getEfdRetryCountForTest (test) {
     earlyFlakeDetectionRetryPolicy.schedulingRetryCount
 }
 
-function setEfdRetryCountForTest (test, retryCount) {
-  const testEfdKey = getTestEfdKey(test)
+/**
+ * @param {string} testEfdKey
+ * @param {number} retryCount
+ */
+function publishEfdRetryCount (testEfdKey, retryCount) {
   efdRetryCountByTestKey.set(testEfdKey, retryCount)
 
   const requests = efdRetryCountRequestsByTestKey.get(testEfdKey)
@@ -326,6 +331,44 @@ function setEfdRetryCountForTest (test, retryCount) {
       resolveRequest(retryCount)
     }
   }
+}
+
+/**
+ * Each serial round must be runnable in full. Wait for the scheduled originals before
+ * releasing any clone, then use the smallest budget so no member exceeds its limit.
+ * @param {object} test
+ * @param {number} duration
+ */
+function recordEfdDuration (test, duration) {
+  const key = getTestEfdKey(test)
+  const count = getEfdRetryCountForDuration(duration, earlyFlakeDetectionRetryPolicy)
+  const group = test._ddSerialEfdGroup
+  if (!group) {
+    if (count === 0) efdSlowAbortedTests.add(key)
+    publishEfdRetryCount(key, count)
+    return
+  }
+  if (!group.pending.delete(key)) return
+  if (count === 0) efdSlowAbortedTests.add(key)
+  group.limit = Math.min(group.limit, count)
+  if (group.pending.size === 0) {
+    for (const member of group.keys) publishEfdRetryCount(member, group.limit)
+  }
+}
+
+/**
+ * A serial original may reach the exporter before or after its group finishes. Resolve
+ * its finality from the shared budget, never from the arrival order of parallel clones.
+ * @param {string} testId
+ * @param {(isFinal: boolean) => void} finish
+ */
+function resolveSerialEfdFinality (testId, finish) {
+  const key = pendingSerialEfdKeys.get(testId)
+  if (!key) return
+  pendingSerialEfdKeys.delete(testId)
+  const count = efdRetryCountByTestKey.get(key)
+  if (count !== undefined) return finish(count === 0)
+  queueEfdRetryCountRequest(key, limit => finish(limit === 0))
 }
 
 function sendEfdRetryCountToWorker (workerProcess, testId, retryIndex, retryCount) {
@@ -370,12 +413,22 @@ function sendEfdRetryCountToWorkerWhenAvailable (workerProcess, testId) {
     return
   }
 
-  if (!efdRetryCountRequestsByTestKey.has(testEfdKey)) {
-    efdRetryCountRequestsByTestKey.set(testEfdKey, [])
-  }
-  efdRetryCountRequestsByTestKey.get(testEfdKey).push((retryCount) => {
+  queueEfdRetryCountRequest(testEfdKey, retryCount => {
     sendEfdRetryCountToWorker(workerProcess, testId, retryIndex, retryCount)
   })
+}
+
+/**
+ * @param {string} key
+ * @param {(count: number) => void} onReady
+ */
+function queueEfdRetryCountRequest (key, onReady) {
+  let requests = efdRetryCountRequestsByTestKey.get(key)
+  if (!requests) {
+    requests = []
+    efdRetryCountRequestsByTestKey.set(key, requests)
+  }
+  requests.push(onReady)
 }
 
 function sendDdPropertiesToWorker (workerProcess, testId, properties) {
@@ -1160,14 +1213,7 @@ function shouldFinishTestSuite (testSuiteAbsolutePath) {
 }
 
 function testBeginHandler (test, browserName, shouldCreateTestSpan) {
-  const {
-    _requireFile: testSuiteAbsolutePath,
-    location: {
-      file: testSourceFileAbsolutePath,
-      line: testSourceLine,
-    },
-    _type,
-  } = test
+  const { _requireFile: testSuiteAbsolutePath, location, _type } = test
 
   if (_type === 'beforeAll' || _type === 'afterAll') {
     return
@@ -1193,7 +1239,7 @@ function testBeginHandler (test, browserName, shouldCreateTestSpan) {
 
   if (isNewTestSuite) {
     startedSuites.push(testSuiteAbsolutePath)
-    const testSuiteCtx = { testSuiteAbsolutePath, testSourceFileAbsolutePath }
+    const testSuiteCtx = { testSuiteAbsolutePath, testSourceFileAbsolutePath: location?.file }
     testSuiteToCtx.set(testSuiteAbsolutePath, testSuiteCtx)
     testSuiteStartCh.runStores(testSuiteCtx, () => {})
   }
@@ -1215,8 +1261,10 @@ function testBeginHandler (test, browserName, shouldCreateTestSpan) {
       extraTags: getExclusionTags(test),
       testName,
       testSuiteAbsolutePath,
-      testSourceFileAbsolutePath,
-      testSourceLine,
+      testSourceFileAbsolutePath: location?.file,
+      testSourceLine: location?.line,
+      testSourceColumn: location?.column,
+      testTitle: test.title,
       browserName,
       isDisabled: test._ddIsDisabled,
     }
@@ -1258,17 +1306,22 @@ function finishTestSuiteIfDone (testSuiteAbsolutePath, projects) {
   }
 
   const skippedTests = remainingTestsByFile[testSuiteAbsolutePath]
-    .filter(test => test.expectedStatus === 'skipped' && !reportedTestExecutions.has(test))
+    .filter(test => test.expectedStatus === 'skipped' && !reportedTestExecutions.has(test) &&
+      !shouldSkipEfdRetryTest(test))
 
   for (const test of skippedTests) {
     const browserName = getBrowserNameFromProjects(projects, test)
     recordSkippedTestOptimizationExecution(test, testSuiteAbsolutePath)
     testSkipCh.publish({
       extraTags: getExclusionTags(test),
+      finalStatus: getSkippedFinalStatus(test),
+      isEfdRetry: test._ddIsEfdRetry,
       testName: getTestFullname(test),
       testSuiteAbsolutePath,
-      testSourceFileAbsolutePath: test.location.file,
-      testSourceLine: test.location.line,
+      testSourceFileAbsolutePath: test.location?.file,
+      testSourceLine: test.location?.line,
+      testSourceColumn: test.location?.column,
+      testTitle: test.title,
       browserName,
       isNew: test._ddIsNew,
       isAttemptToFix: test._ddIsAttemptToFix,
@@ -1384,7 +1437,7 @@ function testEndHandler ({
     : testFqn
   const testStatuses = testsToTestStatuses.get(testStatusKey) || []
 
-  if (!isSerialPrerequisiteRerun) {
+  if (!isSerialPrerequisiteRerun && !test._ddSerialSkipAttempt) {
     if (testStatuses.length === 0) {
       testsToTestStatuses.set(testStatusKey, testStatuses)
       if (test._ddIsNew && DYNAMIC_NAME_RE.test(getTestFullname(test))) {
@@ -1405,11 +1458,7 @@ function testEndHandler ({
   if (isEfdManagedTest && !test._ddIsEfdRetry && !efdRetryCountByTestKey.has(testEfdKey)) {
     const testResult = results.at(-1)
     const duration = testResult?.duration > 0 ? testResult.duration : performance.now() - test._ddStartTime
-    const retryCount = getEfdRetryCountForDuration(duration, earlyFlakeDetectionRetryPolicy)
-    setEfdRetryCountForTest(test, retryCount)
-    if (retryCount === 0) {
-      efdSlowAbortedTests.add(testEfdKey)
-    }
+    recordEfdDuration(test, duration)
   }
 
   if (
@@ -1536,17 +1585,19 @@ function testEndHandler ({
       !test._ddIsEfdRetry &&
       !isEfdManagedTest
 
-    const finalStatus = getFinalStatus({
-      isFinalExecution: !isSerialPrerequisiteRerun && (retryTestId !== undefined || !willRetry),
-      isDisabled: test._ddIsDisabled,
-      isQuarantined: test._ddIsQuarantined,
-      isAtrRetry,
-      isEfdManagedTest,
-      isAttemptToFix: test._ddIsAttemptToFix,
-      hasFailedAttemptToFixRetries: test._ddHasFailedAttemptToFixRetries,
-      hasPassedAnyEfdAttempt: testStatuses.includes('pass'),
-      testStatus,
-    })
+    const finalStatus = test._ddSerialSkipAttempt
+      ? getSkippedFinalStatus(test)
+      : getFinalStatus({
+        isFinalExecution: !isSerialPrerequisiteRerun && (retryTestId !== undefined || !willRetry),
+        isDisabled: test._ddIsDisabled,
+        isQuarantined: test._ddIsQuarantined,
+        isAtrRetry,
+        isEfdManagedTest,
+        isAttemptToFix: test._ddIsAttemptToFix,
+        hasFailedAttemptToFixRetries: test._ddHasFailedAttemptToFixRetries,
+        hasPassedAnyEfdAttempt: testStatuses.includes('pass'),
+        testStatus,
+      })
 
     // if there is no testCtx, the skipped test will be created later
     if (testCtx) {
@@ -1629,7 +1680,12 @@ function deferEfdRetryGroups (testGroups) {
       } else {
         originalTests.push(test)
         if (isTestEfdManaged(test)) {
-          efdScheduledOriginalTestKeys.add(getTestEfdKey(test))
+          const key = getTestEfdKey(test)
+          efdScheduledOriginalTestKeys.add(key)
+          if (test._ddSerialEfdGroup) {
+            test._ddSerialEfdGroup.keys.push(key)
+            test._ddSerialEfdGroup.pending.add(key)
+          }
         }
       }
     }
@@ -1894,10 +1950,14 @@ function onDispatcherCreateWorker (dispatcher, worker) {
     } = isSerial
       ? getSerialGroupRetryInfo(test, projects)
       : { canExtendDynamically: false, maxRetries: test.retries }
-    const retryTestId = !isEfdManagedTest && !test._ddIsAttemptToFix &&
-      (deferSerialDynamicAtr || serialMaxRetries > 0)
-      ? test.id
-      : undefined
+    // An original can finish before a slower serial sibling reduces their shared budget to zero.
+    let retryTestId
+    if (!test._ddIsEfdRetry && test._ddSerialEfdGroup?.pending.size) {
+      retryTestId = test.id
+      pendingSerialEfdKeys.set(test.id, getTestEfdKey(test))
+    } else if (!isEfdManagedTest && !test._ddIsAttemptToFix && (deferSerialDynamicAtr || serialMaxRetries > 0)) {
+      retryTestId = test.id
+    }
     const resolvedExpectedStatus = expectedStatus ?? test.expectedStatus
     const deferFinalStatus = retryTestId !== undefined &&
       (!isFinalExecution || (isSerial && status === resolvedExpectedStatus &&
@@ -2003,15 +2063,14 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
     flakyTestRetriesCount = 0
     isDynamicAtrEnabled = false
     dynamicAtrBuckets = undefined
+    impactRepositoryRoot = undefined
     if (!libraryConfigurationCh.hasSubscribers) {
       // Instrumentation hooks still run when the plugin is disabled between runs.
       isKnownTestsEnabled = false
       isEarlyFlakeDetectionEnabled = false
       isTestManagementTestsEnabled = false
-      isImpactedTestsEnabled = false
       knownTests = {}
       testManagementTests = {}
-      modifiedFiles = {}
       return runAllTests.apply(this, arguments)
     }
 
@@ -2056,8 +2115,9 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
       isFailureVideoUploadSupported,
     })
 
+    const isTestOptimizationSupported = satisfies(playwrightVersion, MINIMUM_SUPPORTED_VERSION_RANGE_EFD)
     try {
-      const { err, libraryConfig } = await getChannelPromise(
+      const { err, libraryConfig, repositoryRoot } = await getChannelPromise(
         libraryConfigurationCh,
         { frameworkVersion: playwrightVersion }
       )
@@ -2072,13 +2132,14 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
         dynamicAtrBuckets = libraryConfig.dynamicAtrBuckets
         isTestManagementTestsEnabled = libraryConfig.isTestManagementEnabled
         testManagementAttemptToFixRetries = libraryConfig.testManagementAttemptToFixRetries
-        isImpactedTestsEnabled = libraryConfig.isImpactedTestsEnabled
+        if (isTestOptimizationSupported && libraryConfig.isImpactedTestsEnabled) {
+          impactRepositoryRoot = repositoryRoot || process.cwd()
+        }
       }
     } catch (e) {
       isEarlyFlakeDetectionEnabled = false
       isKnownTestsEnabled = false
       isTestManagementTestsEnabled = false
-      isImpactedTestsEnabled = false
       log.error('Playwright session start error', e)
     }
 
@@ -2088,22 +2149,17 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
       isFailureVideoUploadSupported,
     })
 
-    const isTestOptimizationSupported = satisfies(playwrightVersion, MINIMUM_SUPPORTED_VERSION_RANGE_EFD)
     const shouldGetKnownTests = isKnownTestsEnabled && isTestOptimizationSupported
     const shouldGetTestManagementTests = isTestManagementTestsEnabled && isTestOptimizationSupported
-    const shouldGetImpactedTests = isImpactedTestsEnabled && isTestOptimizationSupported
 
     const {
       knownTestsResponse,
       testManagementTestsResponse,
-      modifiedFilesResponse,
     } = await getTestOptimizationRequestResults({
       isKnownTestsEnabled: shouldGetKnownTests,
       isTestManagementTestsEnabled: shouldGetTestManagementTests,
-      isImpactedTestsEnabled: shouldGetImpactedTests,
       getKnownTests: () => getChannelPromise(knownTestsCh),
       getTestManagementTests: () => getChannelPromise(testManagementTestsCh),
-      getModifiedFiles: () => getChannelPromise(modifiedFilesCh),
     })
 
     if (shouldGetKnownTests) {
@@ -2140,21 +2196,6 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
       } catch (err) {
         isTestManagementTestsEnabled = false
         log.error('Playwright test management tests error', err)
-      }
-    }
-
-    if (shouldGetImpactedTests) {
-      try {
-        const { err, modifiedFiles: receivedModifiedFiles } =
-          modifiedFilesResponse || await getChannelPromise(modifiedFilesCh)
-        if (err) {
-          isImpactedTestsEnabled = false
-        } else {
-          modifiedFiles = receivedModifiedFiles
-        }
-      } catch (err) {
-        isImpactedTestsEnabled = false
-        log.error('Playwright impacted tests error', err)
       }
     }
 
@@ -2215,6 +2256,7 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
       }
       restoreReporterConsoleError?.()
       activeDispatcher = undefined
+      impactRepositoryRoot = undefined
     }
 
     // Tests that have only skipped tests may reach this point
@@ -2312,6 +2354,7 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
     efdManagedTestKeys.clear()
     efdRetryCountByTestKey.clear()
     efdRetryCountRequestsByTestKey.clear()
+    pendingSerialEfdKeys.clear()
     efdRetryTestsById.clear()
     efdScheduledOriginalTestKeys.clear()
     efdStartedOriginalTestKeys.clear()
@@ -2512,7 +2555,8 @@ createRootSuiteCh.subscribe({
     if (ctx.error) {
       return
     }
-    processRootSuite(ctx.result || ctx.arguments?.[0])
+    // Orchestrion returns ctx.result from the promise chain, so dispatch waits for the scoped patch.
+    ctx.result = processRootSuite(ctx.result, ctx.arguments?.[0])
   },
 })
 
@@ -2543,7 +2587,33 @@ reporterRunSummaryCh.subscribe((runSummary) => {
   playwrightRunSummary = runSummary
 })
 
+/**
+ * A dispatcher skip describes this attempt, not the outcome of previous serial rounds.
+ * @param {object} test
+ */
+function getSkippedFinalStatus (test) {
+  if (!test._ddSerialSkipAttempt) return 'skip'
+  const statuses = testsToTestStatuses.get(getTestEfdKey(test)) || []
+  if (statuses.length > test._ddSerialSkipAttempt) return
+  if (test._ddIsDisabled || test._ddIsQuarantined) return 'skip'
+  if (statuses.includes('pass')) return 'pass'
+  return statuses.includes('fail') ? 'fail' : 'skip'
+}
+
 reporterTestEndCh.subscribe(({ test, result }) => {
+  if (test?._ddSerialEfdGroup && result) {
+    // A serial failure can skip later tests without a worker testEnd. Count the skip
+    // before releasing waiting clones, and don't count it again at session cleanup.
+    if (result.status === 'skipped' && !test._ddSerialSkipAttempt &&
+      !managedTestExecutionRetry.has(test) && !shouldSkipEfdRetryTest(test)) {
+      const key = getTestEfdKey(test)
+      const statuses = testsToTestStatuses.get(key) || []
+      test._ddSerialSkipAttempt = statuses.push('skip')
+      testsToTestStatuses.set(key, statuses)
+    }
+    if (!test._ddIsEfdRetry) recordEfdDuration(test, result.duration ?? 0)
+    return
+  }
   if (!test || !result || !test._ddIsAttemptToFix || isManagedSerialPrerequisiteRerun(test)) {
     return
   }
@@ -2793,18 +2863,38 @@ function applyRetriesToTests (
   }
 }
 
-function processRootSuite (createRootSuiteReturnValue) {
-  if (!createRootSuiteReturnValue) {
-    return createRootSuiteReturnValue
+/**
+ * @param {Array<{ _requireFile?: string, location?: { file?: string } }>} tests
+ * @param {string} repositoryRoot
+ */
+async function getModifiedFilesForTests (tests, repositoryRoot) {
+  const files = new Set()
+  for (const test of tests) {
+    // A change to shared setup in the loading suite can also affect imported declarations.
+    if (test._requireFile) files.add(test._requireFile)
+    if (test.location?.file) files.add(test.location.file)
   }
+  // An empty candidate list would request a repository-wide patch.
+  if (!files.size) return
 
-  // From v1.56.0 on, createRootSuite returns `{ rootSuite, topLevelProjects }`
-  const rootSuite = createRootSuiteReturnValue.rootSuite || createRootSuiteReturnValue
+  try {
+    const candidateFiles = Array.from(files, file => getTestSuitePath(file, repositoryRoot))
+    const response = await getChannelPromise(modifiedFilesCh, { candidateFiles })
+    if (!response?.err) return response?.modifiedFiles
+  } catch (err) {
+    log.error('Playwright impacted tests error: %s', err)
+  }
+}
+
+async function processRootSuite (createRootSuiteReturnValue, testRun) {
+  // Playwright 1.56 wrapped the returned suite; 1.60+ assigns it to testRun and returns void.
+  const rootSuite = createRootSuiteReturnValue?.rootSuite ?? createRootSuiteReturnValue ?? testRun?.rootSuite
   if (typeof rootSuite?.allTests !== 'function') {
     return createRootSuiteReturnValue
   }
 
   const allTests = rootSuite.allTests()
+  const modifiedFiles = impactRepositoryRoot && await getModifiedFilesForTests(allTests, impactRepositoryRoot)
   const excludedSerialSuites = new Set()
   for (const test of allTests) {
     if (!getTestAnnotations(test.fn).noAutoRetry) continue
@@ -2875,49 +2965,26 @@ function processRootSuite (createRootSuiteReturnValue) {
     )
   }
 
-  if (isImpactedTestsEnabled) {
-    const impactedTests = allTests.filter(test => {
-      let isImpacted = false
+  const efdTests = new Set()
+  const serialSuites = new Set()
+  const impactedFiles = new Set()
+  if (modifiedFiles) {
+    for (const test of allTests) {
       isModifiedCh.publish({
         filePath: test._requireFile,
+        location: test.location,
+        testTitle: test.title,
         modifiedFiles,
-        onDone: (isModified) => { isImpacted = isModified },
+        onDone: (isModified) => { test._ddIsModified = isModified },
       })
-      return isImpacted
-    })
-
-    const fileSuitesWithImpactedTestsToProjects = new Map()
-    for (const impactedTest of impactedTests) {
-      impactedTest._ddIsModified = true
-      if (!impactedTest._ddIsAutomaticRetryExcluded &&
-        shouldRunEarlyFlakeDetection() && impactedTest.expectedStatus !== 'skipped' &&
-        !impactedTest._ddIsAttemptToFix) {
-        // Prevent ATR or `--retries` from retrying tests that EFD manages.
-        setTestRetries(impactedTest, 0)
-        markEfdManagedTest(impactedTest)
-        const fileSuite = getSuiteType(impactedTest, 'file')
-        if (!fileSuitesWithImpactedTestsToProjects.has(fileSuite)) {
-          fileSuitesWithImpactedTestsToProjects.set(fileSuite, getSuiteType(impactedTest, 'project'))
-        }
-      }
+      if (!test._ddIsModified) continue
+      if (isKnownTestsEnabled) impactedFiles.add(test._requireFile)
+      if (!shouldRunEarlyFlakeDetection() || test._ddIsAutomaticRetryExcluded ||
+        test.expectedStatus === 'skipped' || test._ddIsAttemptToFix) continue
+      const serial = getOutermostSerialSuite(test)
+      if (serial) serialSuites.add(serial)
+      else efdTests.add(test)
     }
-    // If something changes in the file, all tests in the file are impacted, except attempt-to-fix tests managed above.
-    applyRetriesToTests(
-      fileSuitesWithImpactedTestsToProjects,
-      (test) => !test._ddIsAttemptToFix && !test._ddIsAutomaticRetryExcluded,
-      [
-        '_ddIsModified',
-        '_ddIsEfdRetry',
-        (test) => (isKnownTestsEnabled && isNewTest(test) ? '_ddIsNew' : null),
-        (test) => test._ddIsQuarantined && '_ddIsQuarantined',
-      ],
-      earlyFlakeDetectionRetryPolicy.schedulingRetryCount,
-      (copiedTest, originalTest, retryIndex) => {
-        markEfdRetryTest(copiedTest, retryIndex, originalTest)
-        markEfdManagedTest(copiedTest)
-      },
-      getEfdRetryRepeatEachIndex
-    )
   }
 
   if (isKnownTestsEnabled) {
@@ -2933,39 +3000,68 @@ function processRootSuite (createRootSuiteReturnValue) {
       isEarlyFlakeDetectionEnabled = false
       isKnownTestsEnabled = false
       isEarlyFlakeDetectionFaulty = true
-    } else {
-      const fileSuitesWithNewTestsToProjects = new Map()
-      for (const newTest of newTests) {
-        newTest._ddIsNew = true
-        if (!newTest._ddIsAutomaticRetryExcluded &&
-          shouldRunEarlyFlakeDetection() && newTest.expectedStatus !== 'skipped' &&
-          !newTest._ddIsModified && !newTest._ddIsAttemptToFix) {
-          // Prevent ATR or `--retries` from retrying tests that EFD manages.
-          setTestRetries(newTest, 0)
-          markEfdManagedTest(newTest)
-          const fileSuite = getSuiteType(newTest, 'file')
-          if (!fileSuitesWithNewTestsToProjects.has(fileSuite)) {
-            fileSuitesWithNewTestsToProjects.set(fileSuite, getSuiteType(newTest, 'project'))
-          }
-        }
-      }
-
-      applyRetriesToTests(
-        fileSuitesWithNewTestsToProjects,
-        (test) => !test._ddIsAttemptToFix && !test._ddIsAutomaticRetryExcluded && isNewTest(test),
-        [
-          '_ddIsNew',
-          '_ddIsEfdRetry',
-          (test) => test._ddIsQuarantined && '_ddIsQuarantined',
-        ],
-        earlyFlakeDetectionRetryPolicy.schedulingRetryCount,
-        (copiedTest, originalTest, retryIndex) => {
-          markEfdRetryTest(copiedTest, retryIndex, originalTest)
-          markEfdManagedTest(copiedTest)
-        },
-        getEfdRetryRepeatEachIndex
-      )
+      // The dispatcher will not register originals for EFD budget requests in a faulty session.
+      return createRootSuiteReturnValue
     }
+    for (const newTest of newTests) {
+      newTest._ddIsNew = true
+      if (!newTest._ddIsAutomaticRetryExcluded &&
+        shouldRunEarlyFlakeDetection() && newTest.expectedStatus !== 'skipped' &&
+        !newTest._ddIsAttemptToFix) {
+        // The edited declaration can be outside the new dependent's serial group.
+        const serial = impactedFiles.has(newTest._requireFile) && getOutermostSerialSuite(newTest)
+        if (serial) serialSuites.add(serial)
+        else efdTests.add(newTest)
+      }
+    }
+  }
+
+  // Never clone a partial impacted serial group. A prerequisite owned by Attempt to Fix
+  // cannot also participate in EFD, even if its dependent was independently marked new.
+  for (const suite of serialSuites) {
+    const members = suite.allTests().filter(test => {
+      if (test.expectedStatus !== 'skipped') return true
+      test._ddIsEfdManagedTest = false
+      return false
+    })
+    if (members.some(test => test._ddIsAutomaticRetryExcluded || test._ddIsAttemptToFix)) {
+      for (const test of members) {
+        efdTests.delete(test)
+        test._ddIsEfdManagedTest = false
+      }
+      continue
+    }
+    const group = { keys: [], pending: new Set(), limit: earlyFlakeDetectionRetryPolicy.schedulingRetryCount }
+    for (const test of members) {
+      test._ddSerialEfdGroup = group
+      efdTests.add(test)
+    }
+  }
+
+  if (efdTests.size) {
+    const fileSuites = new Map()
+    for (const test of efdTests) {
+      // Prevent ATR or native retries from duplicating EFD executions.
+      setTestRetries(test, 0)
+      markEfdManagedTest(test)
+      const fileSuite = getSuiteType(test, 'file')
+      if (!fileSuites.has(fileSuite)) fileSuites.set(fileSuite, getSuiteType(test, 'project'))
+    }
+    applyRetriesToTests(
+      fileSuites,
+      test => efdTests.has(test),
+      [
+        test => test._ddIsModified && '_ddIsModified',
+        test => test._ddIsNew && '_ddIsNew',
+        test => test._ddIsQuarantined && '_ddIsQuarantined',
+      ],
+      earlyFlakeDetectionRetryPolicy.schedulingRetryCount,
+      (copiedTest, originalTest, retryIndex) => {
+        markEfdRetryTest(copiedTest, retryIndex, originalTest)
+        markEfdManagedTest(copiedTest)
+      },
+      getEfdRetryRepeatEachIndex
+    )
   }
 
   return createRootSuiteReturnValue
@@ -3027,7 +3123,7 @@ function finishProcessHostStartRunner (processHost) {
     }
     // These messages are [code, payload]. The payload is test data
     if (Array.isArray(message) && message[0] === PLAYWRIGHT_WORKER_TRACE_PAYLOAD_CODE) {
-      workerReportCh.publish({ traces: message[1], takeFailureMedia })
+      workerReportCh.publish({ traces: message[1], takeFailureMedia, resolveSerialEfdFinality })
     } else if (Array.isArray(message) && message[0] === PLAYWRIGHT_WORKER_TELEMETRY_PAYLOAD_CODE) {
       workerReportTelemetryCh.publish(message[1])
     }
@@ -3229,13 +3325,7 @@ function instrumentWorkerMainMethods (workerMain) {
     steps = []
     activeRumPages.clear()
 
-    const {
-      _requireFile: testSuiteAbsolutePath,
-      location: {
-        file: testSourceFileAbsolutePath,
-        line: testSourceLine,
-      },
-    } = test
+    const { _requireFile: testSuiteAbsolutePath, location } = test
     let res
 
     let testInfo
@@ -3249,8 +3339,10 @@ function instrumentWorkerMainMethods (workerMain) {
       extraTags: getExclusionTags(test),
       testName,
       testSuiteAbsolutePath,
-      testSourceFileAbsolutePath,
-      testSourceLine,
+      testSourceFileAbsolutePath: location?.file,
+      testSourceLine: location?.line,
+      testSourceColumn: location?.column,
+      testTitle: test.title,
       browserName,
     }
     testToCtx.set(test, testCtx)
@@ -3307,7 +3399,7 @@ function instrumentWorkerMainMethods (workerMain) {
             type: 'afterEach',
             fn: cleanupRumPages,
             title: 'afterEach hook',
-            location: test.location,
+            location: location || test.parent.location,
             _ddHook: true,
           })
         }
@@ -3454,6 +3546,8 @@ addHook({
 function generateSummaryWrapper (generateSummary) {
   return function (...args) {
     for (const test of this.suite.allTests()) {
+      // Fail-fast can leave surplus clones in the suite without ever reaching the worker budget guard.
+      if (shouldSkipEfdRetryTest(test)) continue
       // https://github.com/microsoft/playwright/blob/bf92ffecff6f30a292b53430dbaee0207e0c61ad/packages/playwright/src/reporters/base.ts#L279
       const shouldReportAsSkipped = test.outcome() === 'skipped' &&
         (disabledTestIds.has(test.id) || !test.results.length || test.expectedStatus !== 'skipped')
@@ -3461,10 +3555,7 @@ function generateSummaryWrapper (generateSummary) {
         testsReportedInGenerateSummary.add(test)
         const {
           _requireFile: testSuiteAbsolutePath,
-          location: {
-            file: testSourceFileAbsolutePath,
-            line: testSourceLine,
-          },
+          location,
           _ddIsNew: isNew,
           _ddIsAttemptToFix: isAttemptToFix,
           _ddIsDisabled: isDisabled,
@@ -3476,10 +3567,14 @@ function generateSummaryWrapper (generateSummary) {
         recordSkippedTestOptimizationExecution(test, testSuiteAbsolutePath)
         testSkipCh.publish({
           extraTags: getExclusionTags(test),
+          finalStatus: getSkippedFinalStatus(test),
+          isEfdRetry: test._ddIsEfdRetry,
           testName: getTestFullname(test),
           testSuiteAbsolutePath,
-          testSourceFileAbsolutePath,
-          testSourceLine,
+          testSourceFileAbsolutePath: location?.file,
+          testSourceLine: location?.line,
+          testSourceColumn: location?.column,
+          testTitle: test.title,
           browserName,
           isNew,
           isAttemptToFix,

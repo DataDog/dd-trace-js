@@ -45,7 +45,9 @@ const {
   TEST_NAME,
   TEST_RETRY_REASON,
   TEST_RETRY_REASON_TYPES,
+  TEST_SOURCE_END,
   TEST_SOURCE_FILE,
+  TEST_SOURCE_START,
   TEST_STATUS,
   TEST_SUITE,
 } = require('../../packages/dd-trace/src/plugins/util/test')
@@ -272,7 +274,14 @@ for (const version of versions) {
         path.join(cwd, 'subdirectory', 'nested-impacted.e2e.js'),
         '\n// modified by the integration test\n'
       )
-      execFileSync('git', ['add', 'impacted.e2e.js', 'subdirectory/nested-impacted.e2e.js'], { cwd })
+      const file = path.join(cwd, 'impacted-retries.e2e.mjs')
+      fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('1 + 2, 3', '1 + 3, 4'))
+      const transformed = path.join(cwd, 'transformed.e2e.js')
+      fs.writeFileSync(transformed, fs.readFileSync(transformed, 'utf8').replaceAll('1 + 2', '2 + 1'))
+      execFileSync('git', [
+        'add', 'impacted.e2e.js', 'subdirectory/nested-impacted.e2e.js',
+        'impacted-retries.e2e.mjs', 'transformed.e2e.js',
+      ], { cwd })
       execFileSync('git', ['commit', '-m', 'modify impacted test'], { cwd })
     })
 
@@ -1702,6 +1711,73 @@ for (const version of versions) {
           }, {
             WEBDRIVERIO_SUITE_HOOK: 'afterAll',
           }, framework === 'jasmine' ? jasmineSuiteHookFailureExitCode : 1)
+        })
+
+        it('resolves transformed declarations before reporting ranges and scheduling retries', async () => {
+          const variants = ['default', 'Preact', 'React']
+          const declarations = [['selected option', 6, 9], ['changed option', 10, 13]]
+          const names = variants.flatMap(variant => declarations.map(([title]) => `${variant} ${title}`))
+          const siblings = ['first sibling', 'second sibling', 'unrelated declaration'].map(name => `mouse use ${name}`)
+          receiver.setKnownTests({ webdriverio: { 'transformed.e2e.js': [...names, ...siblings] } })
+          receiver.setSettings({
+            early_flake_detection: { enabled: true, faulty_session_threshold: 100, slow_test_retries: { '5s': 2 } },
+            impacted_tests_enabled: true,
+            known_tests_enabled: true,
+          })
+          await runScenario('transformed', 1, payloads => {
+            const tests = getEvents(payloads).filter(event => event.type === 'test').map(event => event.content)
+            for (const variant of variants) {
+              for (const [title, start, end] of declarations) {
+                const name = `${variant} ${title}`
+                const attempts = tests.filter(test => test.meta[TEST_NAME] === name)
+                assert.ok(attempts.length, name)
+                for (const { metrics, meta } of attempts) {
+                  assert.deepStrictEqual([metrics[TEST_SOURCE_START], metrics[TEST_SOURCE_END]], [start, end], name)
+                  assert.strictEqual(meta[TEST_IS_MODIFIED], 'true', name)
+                  assert.strictEqual(meta[TEST_IS_NEW], undefined, name)
+                }
+                assert.strictEqual(attempts.length, 3, name)
+              }
+            }
+            for (const name of siblings) {
+              const attempts = tests.filter(test => test.meta[TEST_NAME] === name)
+              assert.strictEqual(attempts.length, 1, name)
+              assert.strictEqual(attempts[0].meta[TEST_IS_MODIFIED], undefined, name)
+            }
+          })
+        })
+
+        it('retries only the changed known test in a modified file', async () => {
+          const changed = 'WebdriverIO impacted tests changes'
+          const unchanged = 'WebdriverIO impacted tests stays unchanged'
+          receiver.setKnownTests({ webdriverio: { 'impacted-retries.e2e.mjs': [changed, unchanged] } })
+          receiver.setSettings({
+            early_flake_detection: {
+              enabled: true,
+              faulty_session_threshold: 100,
+              slow_test_retries: { '5s': 2 },
+            },
+            impacted_tests_enabled: true,
+            known_tests_enabled: true,
+          })
+
+          await runScenario('impactedRetries', 1, payloads => {
+            const tests = getEvents(payloads).filter(event => event.type === 'test').map(event => event.content.meta)
+            assert.strictEqual(tests.length, 4)
+            assert.ok(tests.every(meta => !meta[TEST_IS_NEW]))
+            const attempts = tests.filter(meta => meta[TEST_NAME] === changed)
+            assert.strictEqual(attempts.length, 3)
+            assert.ok(attempts.every(meta => meta[TEST_IS_MODIFIED] === 'true'))
+            assert.strictEqual(attempts[0][TEST_IS_RETRY], undefined)
+            for (const retry of attempts.slice(1)) {
+              assert.strictEqual(retry[TEST_IS_RETRY], 'true')
+              assert.strictEqual(retry[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.efd)
+            }
+            const sibling = tests.find(meta => meta[TEST_NAME] === unchanged)
+            assert.strictEqual(sibling[TEST_STATUS], 'pass')
+            assert.strictEqual(sibling[TEST_IS_MODIFIED], undefined)
+            assert.strictEqual(sibling[TEST_IS_RETRY], undefined)
+          })
         })
 
         {

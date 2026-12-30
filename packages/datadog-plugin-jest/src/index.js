@@ -19,6 +19,7 @@ const {
   TEST_PARAMETERS,
   TEST_FRAMEWORK_VERSION,
   TEST_SOURCE_START,
+  TEST_SOURCE_END,
   TEST_ITR_UNSKIPPABLE,
   TEST_ITR_FORCED_RUN,
   TEST_ITR_SKIPPING_ENABLED,
@@ -441,6 +442,7 @@ class JestPlugin extends CiPlugin {
       span,
       status,
       testStartLine,
+      testEndLine,
       attemptToFixPassed,
       failedAllTests,
       attemptToFixFailed,
@@ -457,6 +459,7 @@ class JestPlugin extends CiPlugin {
       if (testStartLine) {
         span.setTag(TEST_SOURCE_START, testStartLine)
       }
+      if (testEndLine) span.setTag(TEST_SOURCE_END, testEndLine)
       if (attemptToFixPassed) {
         span.setTag(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED, 'true')
       } else if (attemptToFixFailed) {
@@ -577,6 +580,7 @@ class JestPlugin extends CiPlugin {
       testParameters,
       frameworkVersion,
       testStartLine,
+      testEndLine,
       testSourceFile,
       isNew,
       isEfdRetry,
@@ -603,6 +607,7 @@ class JestPlugin extends CiPlugin {
     if (testStartLine) {
       extraTags[TEST_SOURCE_START] = testStartLine
     }
+    if (testEndLine) extraTags[TEST_SOURCE_END] = testEndLine
     // If for whatever we don't have the source file, we'll fall back to the suite name
     extraTags[TEST_SOURCE_FILE] = testSourceFile || suite
 

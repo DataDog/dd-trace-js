@@ -19,6 +19,7 @@ const {
   EMPTY_EFD_RETRY_POLICY,
 } = require('../../dd-trace/src/ci-visibility/efd-retry-policy')
 const { getDynamicAtrRetryCount } = require('../../dd-trace/src/ci-visibility/dynamic-atr-retries')
+const { clearTestSourceCache } = require('../../dd-trace/src/ci-visibility/test-source')
 const {
   DYNAMIC_NAME_RE,
   getTestSuitePath,
@@ -60,13 +61,16 @@ function getAnnotations (task) {
 /** @param {object} task */
 function getReportedProperties (task) {
   const properties = taskToTestProperties.get(task) || getVitestTestProperties(
-    getProvidedContext(), task.file.filepath, getTestName(task)
+    getProvidedContext(), task.file.filepath, getTestName(task), task
   )
   return {
     isAttemptToFix: properties.isAttemptToFix,
     isDisabled: properties.isDisabled,
     isQuarantined: properties.isQuarantined,
     annotations: getAnnotations(task),
+    testStartLine: task.location?.line,
+    testStartColumn: task.location?.column,
+    testTitle: task.name,
   }
 }
 
@@ -414,7 +418,7 @@ function hasRunnableNewTest (file, providedContext) {
   for (const task of getTypeTasks(file.tasks)) {
     if (task.mode === 'skip' || task.mode === 'todo' || getAnnotations(task).noAutoRetry) continue
 
-    const testProperties = getVitestTestProperties(providedContext, file.filepath, getTestName(task))
+    const testProperties = getVitestTestProperties(providedContext, file.filepath, getTestName(task), task)
     if (testProperties.isNew && !testProperties.isAttemptToFix &&
       (!testProperties.isDisabled || getAnnotations(task).mustFail)) {
       return true
@@ -589,7 +593,7 @@ function wrapVitestTestRunner (VitestTestRunner) {
       testManagementAttemptToFixRetries,
       isImpactedTestsEnabled,
     } = providedContext
-    const testProperties = getVitestTestProperties(providedContext, task.file.filepath, testName)
+    const testProperties = getVitestTestProperties(providedContext, task.file.filepath, testName, task)
     taskToTestProperties.set(task, testProperties)
     const annotations = getAnnotations(task)
     if (annotations.noAutoRetry && !annotations.hasFrameworkRetry &&
@@ -1135,7 +1139,10 @@ function getStartTestsWrapper (frameworkVersion) {
     if (!testSuiteFinishCh.hasSubscribers) {
       return startTests.apply(this, arguments)
     }
+    // Vitest calls startTests once per file. Reused workers cannot see the main process's watch invalidation.
+    clearTestSourceCache()
     const runner = arguments[1]
+    if (runner?.config) runner.config.includeTaskLocation = true
     // Vitest 3+ exposes the only awaited worker-shutdown boundary; older versions keep timer/before-exit behavior.
     if (logSubmissionFlushCh.hasSubscribers &&
         typeof runner?.onCleanupWorkerContext === 'function' &&

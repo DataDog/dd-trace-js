@@ -130,6 +130,30 @@ describe('Playwright IPC safety guards', () => {
       return new WorkerMain()
     }
 
+    it('runs a test without a declaration location and only uses the suite location for the cleanup hook', async () => {
+      originalSend = process.send || null
+      delete process.send
+      const test = createTestFixture({ location: undefined })
+      test.parent.location = { file: test._requireFile, line: 1, column: 1 }
+      const worker = setupWorkerMain(async function () {
+        this._currentTest = { status: 'passed', annotations: [], retry: 0, testId: test.id }
+        return 'ran'
+      })
+      const start = realInstrument.channel('ci:playwright:test:start')
+      const onStart = sinon.spy()
+      start.subscribe(onStart)
+      try {
+        assert.strictEqual(await worker._runTest(test), 'ran')
+        sinon.assert.calledOnce(onStart)
+        const [ctx] = onStart.firstCall.args
+        assert.strictEqual(ctx.testSuiteAbsolutePath, test._requireFile)
+        assert.strictEqual(ctx.testSourceLine, undefined)
+        assert.strictEqual(test.parent._hooks[0].location, test.parent.location)
+      } finally {
+        start.unsubscribe(onStart)
+      }
+    })
+
     it('waits for slow original EFD budgets and settles on disconnect, closed channel, or send error', async () => {
       clock = sinon.useFakeTimers()
       originalSend = process.send || null

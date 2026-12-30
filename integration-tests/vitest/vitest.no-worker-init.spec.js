@@ -28,9 +28,11 @@ const {
   testSuiteFinishCh,
   testSuiteStartCh,
 } = require('../../packages/datadog-instrumentations/src/vitest-util')
+const VitestPlugin = require('../../packages/datadog-plugin-vitest/src')
 const {
   ERROR_MESSAGE,
 } = require('../../packages/dd-trace/src/constants')
+const Tracer = require('../../packages/dd-trace/src/opentracing/tracer')
 const {
   DD_CAPABILITIES_AUTO_TEST_RETRIES,
   DD_CAPABILITIES_EARLY_FLAKE_DETECTION,
@@ -62,10 +64,13 @@ const {
   TEST_RETRY_REASON,
   TEST_RETRY_REASON_TYPES,
   TEST_SKIPPED_BY_ITR,
+  TEST_SOURCE_END,
   TEST_SOURCE_FILE,
+  TEST_SOURCE_START,
   TEST_STATUS,
   TEST_SUITE,
 } = require('../../packages/dd-trace/src/plugins/util/test')
+const { getConfigFresh } = require('../../packages/dd-trace/test/helpers/config')
 const { NODE_MAJOR } = require('../../version')
 const { describeDynamicAtr } = require('./dynamic-atr')
 
@@ -963,6 +968,58 @@ describe('vitest no-worker init instrumentation selection', () => {
       }
 
       assert.deepStrictEqual(testSuiteStarts, ['/repo/first.test.mjs'])
+    })
+
+    it('refreshes browser test source ranges after a watch rerun', () => {
+      const ctx = getNoWorkerReporterContext()
+      configureNoWorkerReporter(ctx)
+      const [reporter] = ctx.reporters
+      const config = getConfigFresh({ experimental: { exporter: 'log' } })
+      const tracer = new Tracer(config)
+      const spans = []
+      tracer._exporter.export = trace => spans.push(...trace)
+      const plugin = new VitestPlugin(tracer, config)
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-vitest-watch-'))
+      const filepath = path.join(dir, 'watch.test.mjs')
+
+      /** @param {number} movedLine */
+      function reportRun (movedLine) {
+        const { file, task } = createReporterTestFile()
+        file.filepath = filepath
+        file.pool = 'browser'
+        task.name = 'moves'
+        task.location = { line: movedLine, column: 1 }
+        file.tasks.unshift({
+          ...task,
+          id: 'skipped',
+          name: 'grows',
+          location: { line: 1, column: 1 },
+          result: { state: 'skip' },
+        })
+        const testModule = { id: file.id, moduleId: filepath, task: file }
+        reporter.onTestRunStart()
+        reporter.onTestModuleStart(testModule)
+        reporter.onTestModuleEnd(testModule)
+        reporter.onTestRunEnd()
+      }
+
+      try {
+        plugin.configure({ enabled: true, tracing: config.tracing })
+        fs.writeFileSync(filepath, "test.skip('grows', () => {})\ntest('moves', () => {})\n")
+        reportRun(2)
+
+        fs.writeFileSync(filepath, "test.skip('grows', () => {\n  return 1\n})\ntest('moves', () => {})\n")
+        reporter.onWatcherRerun([filepath])
+        reportRun(4)
+      } finally {
+        plugin.configure({ enabled: false }, false)
+        fs.rmSync(dir, { recursive: true, force: true })
+      }
+
+      const tests = spans.filter(span => span.name === 'vitest.test')
+      assert.deepStrictEqual(tests.map(({ meta, metrics }) => [
+        meta[TEST_NAME], metrics[TEST_SOURCE_START], metrics[TEST_SOURCE_END],
+      ]), [['grows', 1, 1], ['moves', 2, 2], ['grows', 1, 3], ['moves', 4, 4]])
     })
 
     it('clears completed modules and retry state before a watch rerun', () => {

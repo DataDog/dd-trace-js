@@ -31,6 +31,7 @@ const {
   TEST_RETRY_REASON_TYPES,
   TEST_RETRY_REASON,
   TEST_SKIP_REASON,
+  TEST_SOURCE_END,
   TEST_SOURCE_FILE,
   TEST_SOURCE_START,
   TEST_STATUS,
@@ -52,6 +53,46 @@ const {
 } = require('../../dd-trace/src/ci-visibility/telemetry')
 
 const isCucumberWorker = !!getEnvironmentVariable('CUCUMBER_WORKER_ID')
+const scenariosByFeature = new WeakMap()
+
+/**
+ * @typedef {{ location: { line: number } }} Located
+ * @typedef {Located & {
+ *   steps: (Located & { dataTable?: { rows: Located[] }, docString?: Located & { content: string } })[]
+ * }} Steps
+ * @typedef {Steps & { id: string, examples?: (Located & { tableHeader?: Located, tableBody: Located[] })[] }} Scenario
+ */
+
+/** @param {Steps} node */
+function getLastStepLine (node) {
+  const lastStep = node.steps.at(-1)
+  if (lastStep?.dataTable?.rows.length) return lastStep.dataTable.rows.at(-1).location.line
+  if (lastStep?.docString) {
+    const { content, location } = lastStep.docString
+    return location.line + (content ? content.split('\n').length + 1 : 1)
+  }
+  return lastStep?.location.line ?? node.location.line
+}
+
+/**
+ * @param {{ children: { scenario?: Scenario, rule?: { children: { scenario?: Scenario }[] } }[] }} [feature]
+ * @param {string} [id]
+ * @returns {Scenario | undefined}
+ */
+function getScenario (feature, id) {
+  if (!feature?.children || !id) return
+  let scenarios = scenariosByFeature.get(feature)
+  if (!scenarios) {
+    scenarios = new Map()
+    for (const child of feature.children) {
+      for (const { scenario } of child.rule?.children ?? [child]) {
+        if (scenario) scenarios.set(scenario.id, scenario)
+      }
+    }
+    scenariosByFeature.set(feature, scenarios)
+  }
+  return scenarios.get(id)
+}
 
 class CucumberPlugin extends CiPlugin {
   static id = 'cucumber'
@@ -252,14 +293,22 @@ class CucumberPlugin extends CiPlugin {
     })
 
     this.addBind('ci:cucumber:test:start', (ctx) => {
-      const { testName, testFileAbsolutePath, testSourceLine, isParallel, promises } = ctx
+      const { testName, testFileAbsolutePath, feature, scenarioId, isParallel, promises } = ctx
       const store = storage('legacy').getStore()
       const testSuite = getTestSuitePath(testFileAbsolutePath, this.sourceRoot)
       const testSourceFile = getTestSuitePath(testFileAbsolutePath, this.repositoryRoot)
 
+      const scenario = getScenario(feature, scenarioId)
       const extraTags = {
-        [TEST_SOURCE_START]: testSourceLine,
+        [TEST_SOURCE_START]: scenario?.location.line ?? feature?.location?.line,
         [TEST_SOURCE_FILE]: testSourceFile,
+      }
+      if (scenario) {
+        // All rows of an outline share one declaration, including its Examples blocks.
+        const examples = scenario.examples?.at(-1)
+        extraTags[TEST_SOURCE_END] = examples
+          ? (examples.tableBody.at(-1) ?? examples.tableHeader ?? examples).location.line
+          : getLastStepLine(scenario)
       }
       if (ctx.testAnnotations?.mustFail) extraTags['test.test_management.prevent_failure_suppression'] = 'true'
       if (ctx.testAnnotations?.noAutoRetry) extraTags['test.test_management.no_auto_retry'] = 'true'
@@ -484,18 +533,10 @@ class CucumberPlugin extends CiPlugin {
         }
       }
       for (const gherkinNode of gherkinNodes) {
-        const lastStep = gherkinNode.steps.at(-1)
-        let endLine = lastStep?.location.line ?? gherkinNode.location.line
-        if (lastStep?.dataTable?.rows.length) {
-          endLine = lastStep.dataTable.rows.at(-1).location.line
-        } else if (lastStep?.docString) {
-          const { content, location } = lastStep.docString
-          endLine = location.line + (content ? content.split('\n').length + 1 : 1)
-        }
         const isModified = isModifiedTest(
           testScenarioPath,
           gherkinNode.location.line,
-          endLine,
+          getLastStepLine(gherkinNode),
           modifiedFiles,
           'cucumber'
         )

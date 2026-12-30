@@ -5478,6 +5478,7 @@ describe('webdriverio instrumentation', () => {
     }
     function onModifiedFilesRequest (request) {
       advancedFeatureRequests++
+      assert.deepStrictEqual(request.candidateFiles, ['first.spec.js', 'second.spec.js'])
       request.onDone({
         modifiedFiles: {
           'first.spec.js': [1],
