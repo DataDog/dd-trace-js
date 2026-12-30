@@ -380,7 +380,7 @@ describe('Standalone ASM', () => {
       await agent.stop()
     })
 
-    it('should not add standalone related tags in iast events', () => {
+    it('should set _dd.p.ts without standalone-only tags in iast events', () => {
       const url = proc.url + '/vulnerableHash'
       return curlAndAssertMessage(agent, url, ({ headers, payload }) => {
         assert.ok(!('datadog-client-computed-stats' in headers))
@@ -397,12 +397,12 @@ describe('Standalone ASM', () => {
           `Available keys: ${inspect(Object.keys(meta))}`
         ) // WEAK_HASH and XCONTENTTYPE_HEADER_MISSING reported
 
-        assert.ok(!('_dd.p.ts' in meta))
+        assert.strictEqual(meta['_dd.p.ts'], '02')
         assert.ok(!('_dd.apm.enabled' in metrics))
       })
     })
 
-    it('should not add standalone related tags in appsec events', () => {
+    it('should set _dd.p.ts without standalone-only tags in appsec events', () => {
       const urlAttack = proc.url + '?query=1 or 1=1'
 
       return curlAndAssertMessage(agent, urlAttack, ({ headers, payload }) => {
@@ -420,7 +420,7 @@ describe('Standalone ASM', () => {
           `Available keys: ${inspect(Object.keys(meta))}`
         ) // crs-942-100 triggered
 
-        assert.ok(!('_dd.p.ts' in meta))
+        assert.strictEqual(meta['_dd.p.ts'], '02')
         assert.ok(!('_dd.apm.enabled' in metrics))
       })
     })

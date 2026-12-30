@@ -19,6 +19,7 @@ const RateLimiter = require('./rate_limiter')
 const Sampler = require('./sampler')
 const { setSamplingRules } = require('./startup-log')
 const SamplingRule = require('./sampling_rule')
+const { addTraceSourceTag } = require('./standalone/tracesource')
 const { formatKnuthRate } = require('./util')
 
 const {
@@ -218,7 +219,11 @@ class PrioritySampler {
 
     log.trace(span, samplingPriority, mechanism)
 
-    this.#addDecisionMaker(root, product === undefined)
+    this.#addDecisionMaker(root, true)
+
+    if (samplingPriority >= AUTO_KEEP) {
+      addTraceSourceTag(context._trace.tags, product)
+    }
   }
 
   /**
