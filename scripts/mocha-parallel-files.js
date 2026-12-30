@@ -9,6 +9,7 @@ const { stripVTControlCharacters: stripAnsi } = require('node:util')
 const { globSync } = require('glob')
 
 const multiMochaRc = require('../.mochamultireporterrc')
+const ANSI_ESCAPE = '\u001B'
 
 // V8's top-level `--maglev`/`--no-maglev` toggle landed in V8 11 (Node 20). On
 // V8 10 (Node 18) the flag does not exist, so passing it aborts the child with
@@ -722,7 +723,7 @@ async function main () {
 
           const hasNewline = out.endsWith('\n')
           const base = hasNewline ? out.slice(0, -1) : out
-          const reset = '\u001B[0m'
+          const reset = `${ANSI_ESCAPE}[0m`
           out = (base.endsWith(reset) ? base : base + reset) + ' in ' + entry.file + (hasNewline ? '\n' : '')
         }
 

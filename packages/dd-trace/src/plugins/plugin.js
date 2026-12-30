@@ -69,6 +69,10 @@ class StoreBinding {
 }
 
 module.exports = class Plugin {
+  _subscriptions = []
+  _bindings = []
+  _enabled = false
+
   /**
    * Create a new plugin instance.
    *
@@ -76,9 +80,6 @@ module.exports = class Plugin {
    * @param {import('../config/config-base')} tracerConfig Global tracer configuration object.
    */
   constructor (tracer, tracerConfig) {
-    this._subscriptions = []
-    this._bindings = []
-    this._enabled = false
     this._tracer = tracer
     this.config = {} // plugin-specific configuration, unset until .configure() is called
 

@@ -20,11 +20,9 @@ function resolveDefault (defaultValue) {
  * https://openfeature.dev/docs/reference/concepts/provider/
  */
 class NoopFlaggingProvider {
-  constructor () {
-    this.metadata = { name: 'NoopFlaggingProvider' }
-    this.status = 'NOT_READY'
-    this.runsOn = 'server'
-  }
+  metadata = { name: 'NoopFlaggingProvider' }
+  status = 'NOT_READY'
+  runsOn = 'server'
 
   /**
    * @template T

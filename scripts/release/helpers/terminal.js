@@ -6,14 +6,16 @@ const { params, flags } = parse()
 
 const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
 
-const BOLD = '\x1B[1m'
-const CYAN = '\x1B[36m'
-const ERASE = '\x1B[0K'
-const GRAY = '\x1B[90m'
-const GREEN = '\x1B[32m'
-const PREVIOUS = '\x1B[1A'
-const RED = '\x1B[31m'
-const RESET = '\x1B[0m'
+const ANSI_ESCAPE = '\x1B'
+
+const BOLD = `${ANSI_ESCAPE}[1m`
+const CYAN = `${ANSI_ESCAPE}[36m`
+const ERASE = `${ANSI_ESCAPE}[0K`
+const GRAY = `${ANSI_ESCAPE}[90m`
+const GREEN = `${ANSI_ESCAPE}[32m`
+const PREVIOUS = `${ANSI_ESCAPE}[1A`
+const RED = `${ANSI_ESCAPE}[31m`
+const RESET = `${ANSI_ESCAPE}[0m`
 
 const print = (...msgs) => {
   for (const msg of msgs) {
