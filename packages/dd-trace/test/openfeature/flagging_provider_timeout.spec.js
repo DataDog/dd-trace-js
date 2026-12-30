@@ -29,6 +29,7 @@ describe('FlaggingProvider Initialization Timeout', () => {
     }
 
     mockConfig = {
+      getOrigin: sinon.stub().returns('default'),
       resource: { DD_SERVICE: 'test-service', DD_VERSION: '1.0.0', DD_ENV: 'test' },
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       logging: {},
@@ -61,6 +62,8 @@ describe('FlaggingProvider Initialization Timeout', () => {
         create: sinon.stub(),
       },
       './writers/flag-eval-evp-hook': sinon.stub().returns({ destroy: sinon.spy() }),
+      // sdk-telemetry.spec.js covers diagnostics; its writer timers would skew the hold timer counts here.
+      './sdk-telemetry': { create: () => undefined },
       '../../../../vendor/dist/@datadog/openfeature-node-server': { DatadogNodeServerProvider },
     })
   })
@@ -152,16 +155,13 @@ describe('FlaggingProvider Initialization Timeout', () => {
     })
   })
 
-  it('returns the upstream initialization promise without adding a settlement handler', async () => {
-    const promise = Promise.resolve()
-    const then = sinon.spy(promise, 'then')
-    const initialize = sinon.stub(DatadogNodeServerProvider.prototype, 'initialize').returns(promise)
+  it('preserves the upstream initialization rejection', async () => {
+    const error = new Error('initialization failed')
+    const initialize = sinon.stub(DatadogNodeServerProvider.prototype, 'initialize').rejects(error)
     try {
       const provider = new FlaggingProvider(mockTracer, mockConfig)
-
-      assert.strictEqual(provider.initialize(), promise)
-      sinon.assert.notCalled(then)
-      await promise
+      await assert.rejects(provider.initialize(), actual => actual === error)
+      provider.onClose()
     } finally {
       initialize.restore()
     }
@@ -647,6 +647,7 @@ describe('FlaggingProvider Initialization Timeout', () => {
           create: sinon.stub().throws(sourceError),
         },
         './writers/flag-eval-evp-hook': sinon.stub().returns({ destroy: sinon.spy() }),
+        './sdk-telemetry': { create: () => undefined },
         '../../../../vendor/dist/@datadog/openfeature-node-server': { DatadogNodeServerProvider },
       })
     })
