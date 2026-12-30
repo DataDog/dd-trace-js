@@ -393,7 +393,9 @@ function handleUnwrappedAPIPromise (apiProm, state) {
     .then(([{ response, options }, body]) => {
       if (streamKey) {
         return Promise.resolve(interceptCtx?.onResult ? interceptCtx.onResult(body) : body).then(streamBody => {
-          if (!tracing) return streamBody
+          // Every await of the same APIPromise resolves the same stream.
+          if (!tracing || state.streamWrapped) return streamBody
+          state.streamWrapped = true
 
           const wrapIterator = wrapStreamIterator(response, options, ctx)
           if (streamBody[streamKey]) {

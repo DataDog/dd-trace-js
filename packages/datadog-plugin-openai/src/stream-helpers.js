@@ -3,7 +3,7 @@
 /**
  * @typedef {Record<string, unknown>} JsonObject
  *
- * @typedef {{ function: { arguments: string } }} ToolCall
+ * @typedef {{ index?: number, function: { name?: string, arguments?: string } }} ToolCall
  * @typedef {{ content?: string, tool_calls?: ToolCall[] }} ChatDelta
  *
  * @typedef {{
@@ -14,7 +14,7 @@
  * }} StreamChoice
  *
  * @typedef {JsonObject & { choices: StreamChoice[], usage?: unknown }} StreamChunk
- * @typedef {JsonObject & { choices: Array<StreamChoice | undefined>, usage?: unknown }} StreamResponseBody
+ * @typedef {JsonObject & { choices: StreamChoice[], usage?: unknown }} StreamResponseBody
  *
  * @typedef {JsonObject & { status?: string }} ResponsesApiResponse
  * @typedef {JsonObject & {
@@ -43,26 +43,32 @@ function convertBuffersToObjects (chunks) {
 }
 
 /**
- * Common function for combining chunks with n choices into a single response body.
- * The shared logic will add a new choice index entry if it doesn't exist, and otherwise
- * hand off to a onChoice handler to add that choice to the previously stored choice.
+ * Common function for combining chunks into a single response body.
+ * The first chunk of each choice index is copied through copyChoice, as the application may still hold the original.
+ * Later chunks of that index are handed off to onChoice, which merges them into the copy.
  *
  * @param {StreamChunk[]} chunks
- * @param {number} n
+ * @param {(choice: StreamChoice) => StreamChoice} copyChoice
  * @param {(newChoice: StreamChoice, existingChoice: StreamChoice) => void} onChoice
- * @returns {StreamResponseBody}
+ * @returns {StreamResponseBody | undefined}
  */
-function constructResponseFromStreamedChunks (chunks, n, onChoice) {
-  const body = { ...chunks[0], choices: Array.from({ length: n }) }
+function constructResponseFromStreamedChunks (chunks, copyChoice, onChoice) {
+  let body
+  // The provider controls the indexes. A huge one would make a sparse array slow to walk.
+  /** @type {Map<number, StreamChoice>} */
+  const choices = new Map()
 
   for (const chunk of chunks) {
+    // The SDK passes through provider records that are not completion chunks.
+    if (!Array.isArray(chunk.choices)) continue
+
+    body ??= { ...chunk }
     body.usage = chunk.usage
     for (const choice of chunk.choices) {
-      const choiceIdx = choice.index
-      const oldChoice = body.choices.find(choice => choice?.index === choiceIdx)
+      const oldChoice = choices.get(choice.index)
 
       if (!oldChoice) {
-        body.choices[choiceIdx] = choice
+        choices.set(choice.index, copyChoice(choice))
         continue
       }
 
@@ -74,6 +80,9 @@ function constructResponseFromStreamedChunks (chunks, n, onChoice) {
     }
   }
 
+  if (!body) return
+
+  body.choices = [...choices.values()].sort((a, b) => a.index - b.index)
   return body
 }
 
@@ -81,11 +90,10 @@ function constructResponseFromStreamedChunks (chunks, n, onChoice) {
  * Constructs the entire response from a stream of OpenAI completion chunks,
  * mainly combining the text choices of each chunk into a single string per choice.
  * @param {StreamChunk[]} chunks
- * @param {number} n the number of choices to expect in the response
- * @returns {StreamResponseBody}
+ * @returns {StreamResponseBody | undefined}
  */
-function constructCompletionResponseFromStreamedChunks (chunks, n) {
-  return constructResponseFromStreamedChunks(chunks, n, (choice, oldChoice) => {
+function constructCompletionResponseFromStreamedChunks (chunks) {
+  return constructResponseFromStreamedChunks(chunks, choice => ({ ...choice }), (choice, oldChoice) => {
     const text = choice.text
     if (text) {
       if (oldChoice.text) {
@@ -101,11 +109,13 @@ function constructCompletionResponseFromStreamedChunks (chunks, n) {
  * Constructs the entire response from a stream of OpenAI chat completion chunks,
  * mainly combining the text choices of each chunk into a single string per choice.
  * @param {StreamChunk[]} chunks
- * @param {number} n the number of choices to expect in the response
- * @returns {StreamResponseBody}
+ * @returns {StreamResponseBody | undefined}
  */
-function constructChatCompletionResponseFromStreamedChunks (chunks, n) {
-  return constructResponseFromStreamedChunks(chunks, n, (choice, oldChoice) => {
+function constructChatCompletionResponseFromStreamedChunks (chunks) {
+  /** @type {Map<StreamChoice, Map<number, ToolCall>>} */
+  const toolCallsByChoice = new Map()
+
+  return constructResponseFromStreamedChunks(chunks, copyChatChoice, (choice, oldChoice) => {
     const delta = choice.delta
     if (!delta) return
 
@@ -121,16 +131,44 @@ function constructChatCompletionResponseFromStreamedChunks (chunks, n) {
     const tools = delta.tool_calls
     if (!tools) return
 
-    oldChoice.delta.tool_calls = tools.map((newTool, toolIdx) => {
-      const oldTool = oldChoice.delta.tool_calls?.[toolIdx]
-      if (oldTool) {
-        oldTool.function.arguments += newTool.function.arguments
-        return oldTool
-      }
+    const oldTools = oldChoice.delta.tool_calls ??= []
+    let toolCallsByIndex = toolCallsByChoice.get(oldChoice)
+    if (!toolCallsByIndex) {
+      toolCallsByIndex = new Map(oldTools.map((tool, position) => [tool.index ?? position, tool]))
+      toolCallsByChoice.set(oldChoice, toolCallsByIndex)
+    }
 
-      return newTool
-    })
+    for (const [position, newTool] of tools.entries()) {
+      // Some OpenAI-compatible providers omit the index.
+      const index = newTool.index ?? position
+      const oldTool = toolCallsByIndex.get(index)
+      if (!oldTool) {
+        const tool = copyToolCall(newTool)
+        oldTools.push(tool)
+        toolCallsByIndex.set(index, tool)
+      } else if (newTool.function?.arguments) {
+        oldTool.function.arguments = (oldTool.function.arguments ?? '') + newTool.function.arguments
+      }
+    }
   })
+}
+
+/**
+ * @param {StreamChoice} choice
+ * @returns {StreamChoice}
+ */
+function copyChatChoice (choice) {
+  const delta = { ...choice.delta }
+  if (delta.tool_calls) delta.tool_calls = delta.tool_calls.map(copyToolCall)
+  return { ...choice, delta }
+}
+
+/**
+ * @param {ToolCall} tool
+ * @returns {ToolCall}
+ */
+function copyToolCall (tool) {
+  return { ...tool, function: { ...tool.function } }
 }
 
 /**

@@ -311,6 +311,34 @@ describe('openai interception', () => {
       }
     })
 
+    for (const version of ['7.79.0', '7.80.0']) {
+      it(`publishes each chunk once when a ${version} stream is awaited twice`, async () => {
+        class VersionedCompletions extends FakeChatCompletions {}
+        VersionedCompletions.prototype._client = Completions.prototype._client
+        applyShim(hookCallbacks, 'resources/chat/completions', 'Completions', VersionedCompletions, version)
+        const chunks = [{ choices: [{ index: 0, delta: { content: 'Hello' } }] }]
+        const completions = new VersionedCompletions()
+        completions._nextApiPromise = new FakeAPIPromise(new FakeStream(chunks))
+        const apm = tracingChannel('apm:openai:request')
+        const chunkChannel = channel('apm:openai:request:chunk')
+        const received = []
+        const handlers = { start () {} }
+        const onChunk = ({ chunk, done }) => received.push({ chunk, done })
+        apm.subscribe(handlers)
+        chunkChannel.subscribe(onChunk)
+        try {
+          const request = completions.create({ stream: true })
+          const stream = await request
+          assert.strictEqual(await request, stream)
+          assert.deepStrictEqual(await readAll(stream), chunks)
+          assert.deepStrictEqual(received, [{ chunk: chunks[0], done: false }, { chunk: undefined, done: true }])
+        } finally {
+          chunkChannel.unsubscribe(onChunk)
+          apm.unsubscribe(handlers)
+        }
+      })
+    }
+
     it('finishes the trace and preserves a normalized chat stream error', async () => {
       const error = new Error('stream failed')
       const stream = new FakeStream([])
