@@ -511,6 +511,17 @@ If running locally without an internet connection, set `OFFLINE=true` to make th
 pass `--prefer-offline` to `bun add`, which serves matching versions from bun's local cache instead
 of fetching from npm.
 
+The `bun-runtime` job in `.github/workflows/platform.yml` pins the runtime separately from the
+Bun version used to install dependencies. To run the same integration tests locally, set
+`DD_TEST_BUN` to the absolute path of that runtime:
+
+```sh
+DD_TEST_BUN=/path/to/bun npm run test:integration:bun
+```
+
+Without `DD_TEST_BUN`, tests use the local `devDependencies.bun` binary. Sandbox installs and
+the older-runtime fallback test always use that binary.
+
 ### Adding a Plugin Test to CI
 
 The plugin tests run on pull requests in Github Actions. Each plugin test suite has its own Github job, so adding a new suite to CI

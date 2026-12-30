@@ -98,11 +98,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/node/active-lts
       - uses: ./.github/actions/install
+      - name: Set up Bun test runtime
+        run: |
+          # Pin the runtime independently of the installer in devDependencies.bun.
+          image=oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8
+          container=$(docker create "$image")
+          trap 'docker rm "$container"' EXIT
+          docker cp "$container:/usr/local/bin/bun" "$RUNNER_TEMP/bun"
+          "$RUNNER_TEMP/bun" --revision
+          version=$("$RUNNER_TEMP/bun" --version)
+          test "oven/bun:$version" = "${image%@*}"
+          echo "DD_TEST_BUN=$RUNNER_TEMP/bun" >> "$GITHUB_ENV"
       - run: npm run test:integration:bun
       - name: Run existing unit tests with Bun
         run: |
-          ./node_modules/.bin/bun run --bun test:core
-          ./node_modules/.bin/bun run --bun test:shimmer
+          "$DD_TEST_BUN" run --bun test:core
+          "$DD_TEST_BUN" run --bun test:shimmer
       - uses: ./.github/actions/upload-junit-artifacts
         if: always()
         with:
