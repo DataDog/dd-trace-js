@@ -892,7 +892,8 @@
         "configurationNames": [
           "codeOriginForSpans.enabled"
         ],
-        "default": "true"
+        "default": "true",
+        "remote": "integration-tests/code-origin-remote-config.spec.js::should disable code origin tags at runtime via remote config"
       }
     ],
     "DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED": [
@@ -935,7 +936,8 @@
         "default": "false",
         "configurationNames": [
           "dsmEnabled"
-        ]
+        ],
+        "remote": "packages/dd-trace/test/datastreams/runtime_toggle.spec.js::toggles the processor from a delivered APM_TRACING sdk_config payload"
       }
     ],
     "DD_DATA_STREAMS_HTTP_ENABLED": [
@@ -1014,7 +1016,8 @@
         "configurationNames": [
           "dynamicInstrumentation.enabled"
         ],
-        "default": "false"
+        "default": "false",
+        "remote": "integration-tests/debugger/remote-config-enable.spec.js::should apply and revert DD_DYNAMIC_INSTRUMENTATION_ENABLED from remote config"
       }
     ],
     "DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS": [
@@ -1735,7 +1738,8 @@
         "configurationNames": [
           "logInjection"
         ],
-        "default": "true"
+        "default": "true",
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_LOGS_INJECTION from remote config"
       }
     ],
     "DD_LOGS_OTEL_ENABLED": [
@@ -1893,6 +1897,7 @@
         "allowed": "false|true|auto|ready|1|0",
         "transform": "normalizeProfilingEnabled",
         "default": "false",
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_PROFILING_ENABLED from remote config",
         "__TODO__": "The alias is deprecated and should log. This needs an re-implementation.",
         "aliases": [
           "DD_EXPERIMENTAL_PROFILING_ENABLED"
@@ -1989,7 +1994,8 @@
       {
         "implementation": "B",
         "type": "int",
-        "default": "65"
+        "default": "65",
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_PROFILING_UPLOAD_PERIOD from remote config"
       }
     ],
     "DD_PROFILING_UPLOAD_TIMEOUT": [
@@ -2171,6 +2177,7 @@
         "type": "map",
         "namespace": "resource",
         "default": "",
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_TAGS from remote config",
         "configurationNames": [
           "tags"
         ]
@@ -3082,7 +3089,8 @@
       {
         "implementation": "A",
         "type": "boolean",
-        "default": "true"
+        "default": "true",
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_TRACE_ENABLED from remote config"
       }
     ],
     "DD_TRACE_ENCODING_DEBUG": [
@@ -3363,6 +3371,7 @@
         "type": "array",
         "namespace": "tracing",
         "default": "",
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_TRACE_HEADER_TAGS from remote config",
         "configurationNames": [
           "headerTags"
         ],
@@ -4280,6 +4289,7 @@
           "sampleRate"
         ],
         "default": null,
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_TRACE_SAMPLE_RATE from remote config",
         "transform": "sampleRate"
       }
     ],
@@ -4292,6 +4302,7 @@
           "samplingRules"
         ],
         "default": "[]",
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_TRACE_SAMPLING_RULES from remote config",
         "transform": "toCamelCase"
       }
     ],
