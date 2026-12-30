@@ -7,7 +7,7 @@ description: |
   Client/Server/Consumer/Producer/Composite), "addHook", "shimmer.wrap",
   "orchestrion", "bindStart"/"bindFinish", "diagnostic channel", "runStores",
   "subscriber cardinality", "channel.publish gate", "read upstream source",
-  "reference plugin".
+  "reference plugin", "integration manifest", "manifest.yaml".
 ---
 
 # APM Integrations
@@ -167,8 +167,12 @@ Follow these steps when creating or modifying an integration:
 3. **Implement plugin** — Create the plugin in `packages/datadog-plugin-<name>/src/`. Extend the correct base class.
 4. **Register** — Add entries in `packages/dd-trace/src/plugins/index.js`, every supported public TypeScript surface,
     `docs/test.ts`, `docs/API.md`, and `.github/workflows/apm-integrations.yml`.
-5. **Write tests** — Add unit tests and ESM integration tests. See [Testing](references/testing.md) for templates.
-6. **Run tests** — Validate with:
+5. **Add or update the manifest** — Follow [Integration manifests](../../../devdocs/integration-manifests.md) for
+    `packages/datadog-plugin-<name>/<name>.manifest.yaml`. Fetch the public v1 JSON Schema it links to, choose values
+    from it, and validate the file against it. For an existing integration, update the manifest only when the change
+    affects one of its fields.
+6. **Write tests** — Add unit tests and ESM integration tests. See [Testing](references/testing.md) for templates.
+7. **Run tests** — Validate with:
 
     ```bash
     # Run plugin tests (preferred CI command — handles `npm run services` automatically)
@@ -180,7 +184,7 @@ Follow these steps when creating or modifying an integration:
     SERVICES="<service>" PLUGINS="<name>" npm run test:plugins:ci
     ```
 
-7. **Verify** — Confirm all tests pass before marking work as complete.
+8. **Verify** — Confirm all tests pass before marking work as complete.
 
 ## Reference Files
 

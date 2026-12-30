@@ -356,6 +356,9 @@ To create a new plugin for a third-party package, follow these steps:
   - `docs/test.ts`
   - `docs/API.md`
   - `.github/workflows/apm-integrations.yml` (see [Adding a Plugin Test to CI](#adding-a-plugin-test-to-ci))
+8. Add `packages/datadog-plugin-<plugin-name>/<plugin-name>.manifest.yaml` and validate it against the public JSON Schema (see [Integration manifests](devdocs/integration-manifests.md))
+
+When you change what an existing plugin instruments, check whether its manifest, if it has one, [needs an update](devdocs/integration-manifests.md#keep-a-manifest-up-to-date).
 
 ## Testing
 

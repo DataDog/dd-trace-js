@@ -273,7 +273,13 @@ Add to `.github/workflows/apm-integrations.yml`:
 
 Check the existing workflow for the current step format.
 
-## Step 8: Write Tests
+## Step 8: Add the Integration Manifest
+
+Create `packages/datadog-plugin-<name>/<name>.manifest.yaml` by following
+[Integration manifests](../../../../devdocs/integration-manifests.md). Fetch the public v1 JSON Schema before choosing
+`category` and `systems` values, then validate the file against it.
+
+## Step 9: Write Tests
 
 See [Testing](testing.md) for complete templates.
 
@@ -296,5 +302,6 @@ PLUGINS="<name>" npm run test:plugins:ci
 - [ ] Type check added to `docs/test.ts`
 - [ ] Documentation added to `docs/API.md`
 - [ ] CI job added to `.github/workflows/apm-integrations.yml`
+- [ ] Integration manifest added and validated against the public v1 JSON Schema
 - [ ] Unit tests written and passing
 - [ ] ESM integration tests written and passing
