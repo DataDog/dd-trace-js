@@ -24,6 +24,12 @@ if (!global._ddtrace) {
     }
   })
 
+  // Record sandbox initialization time without subscribing until a Lambda lifecycle requests capture.
+  const { getEnvironmentVariable } = require('./config/helper')
+  if (getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') !== undefined) {
+    require('./lambda/cold-start')
+  }
+
   const TracerProxy = require('.')
 
   Object.defineProperty(global, '_ddtrace', {

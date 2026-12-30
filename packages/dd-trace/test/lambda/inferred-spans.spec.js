@@ -41,7 +41,7 @@ describe('Lambda inferred span lifecycle', () => {
       'DD_TRACE_AWS_SERVICE_REPRESENTATION_ENABLED', 'DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED',
       'DD_ENCODE_AUTHORIZER_CONTEXT', 'DD_DECODE_AUTHORIZER_CONTEXT', 'DD_MERGE_XRAY_TRACES',
     ]) delete process.env[key]
-    tracer = await agent.load('aws-lambda', {}, { experimental: { exporter: 'agent' } })
+    tracer = await agent.load('aws-lambda', { coldStartTracing: false }, { experimental: { exporter: 'agent' } })
     delete require.cache[require.resolve('../../src/lambda/facade')]
     facade = require('../../src/lambda/facade')
     traces = []
@@ -303,7 +303,9 @@ describe('Lambda inferred span lifecycle', () => {
     it(`resolves inferred services through ${name}`, async () => {
       await agent.close({ ritmReset: false })
       Object.assign(process.env, env)
-      tracer = await agent.load('aws-lambda', pluginConfig, { experimental: { exporter: 'agent' }, ...coreConfig })
+      tracer = await agent.load('aws-lambda', { coldStartTracing: false, ...pluginConfig }, {
+        experimental: { exporter: 'agent' }, ...coreConfig,
+      })
       delete require.cache[require.resolve('../../src/lambda/facade')]
       facade = require('../../src/lambda/facade')
       sinon.stub(tracer._tracer._exporter, 'export').callsFake(trace => traces.push(trace))

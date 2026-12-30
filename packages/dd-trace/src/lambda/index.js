@@ -10,7 +10,7 @@ let initialized = false
 // Called during tracer configuration so importing the facade early does not freeze Lambda detection.
 module.exports = function initialize () {
   if (initialized || getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') === undefined ||
-    isDisabled(getValueFromEnvSources('DD_TRACE_DISABLED_INSTRUMENTATIONS'))) return
+    isInstrumentationDisabled()) return
 
   registerHooks()
   initialized = true
@@ -20,6 +20,12 @@ module.exports = function initialize () {
   if (!isDisabled(getValueFromEnvSources('DD_TRACE_DISABLED_PLUGINS'))) {
     loadChannel.publish({ name: 'aws-lambda' })
   }
+}
+
+module.exports.isInstrumentationDisabled = isInstrumentationDisabled
+
+function isInstrumentationDisabled () {
+  return isDisabled(getValueFromEnvSources('DD_TRACE_DISABLED_INSTRUMENTATIONS'))
 }
 
 /** @param {string | undefined} value Disabled integration names. */

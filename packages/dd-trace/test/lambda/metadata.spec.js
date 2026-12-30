@@ -36,7 +36,7 @@ describe('Lambda invocation metadata', () => {
     process.env = { ...oldEnv, AWS_LAMBDA_FUNCTION_NAME: defaultContext.functionName, DD_TRACE_ENABLED: 'true' }
     for (const key of ['_X_AMZN_TRACE_ID', 'DD_SERVICE', 'DD_SERVICE_MAPPING', 'DD_CAPTURE_LAMBDA_PAYLOAD',
       'DD_CAPTURE_LAMBDA_PAYLOAD_MAX_DEPTH', 'DD_LOGS_INJECTION', 'DD_TRACE_MANAGED_SERVICES']) delete process.env[key]
-    tracer = await agent.load('aws-lambda', {}, { experimental: { exporter: 'agent' } })
+    tracer = await agent.load('aws-lambda', { coldStartTracing: false }, { experimental: { exporter: 'agent' } })
     delete require.cache[require.resolve('../../src/lambda/facade')]
     facade = require('../../src/lambda/facade')
     traces = []
@@ -74,7 +74,7 @@ describe('Lambda invocation metadata', () => {
       assert.strictEqual(span.meta.request_id, 'request-id')
       assert.strictEqual(span.meta.dd_trace, VERSION)
       assert.strictEqual(span.meta.datadog_lambda, shimVersion)
-      assert.strictEqual(span.meta.cold_start, undefined)
+      assert.match(span.meta.cold_start, /^(?:true|false)$/)
       assert.strictEqual(span.meta.proactive_initialization, undefined)
     })
   }
