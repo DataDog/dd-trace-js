@@ -803,8 +803,7 @@ class CustomMetrics {
 
     const flush = this.flush.bind(this)
 
-    // TODO(bengl) this magic number should be configurable
-    setInterval(flush, 10 * 1000).unref?.()
+    setInterval(flush, config.dogstatsd.DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS).unref?.()
 
     globalThis[Symbol.for('dd-trace')].beforeExitHandlers.add(() => this.#client.flush(true))
     registerTelemetryFlusher(done => this.flush(done))

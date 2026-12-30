@@ -2436,6 +2436,7 @@ describe('Config', () => {
       dogstatsd: {
         DD_DOGSTATSD_HOST: '127.0.0.1',
         DD_DOGSTATSD_PORT: 8125,
+        DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS: 10000,
       },
       dynamicInstrumentation: {
         DD_DYNAMIC_INSTRUMENTATION_ENABLED: false,
@@ -2600,6 +2601,7 @@ describe('Config', () => {
       { name: 'DD_DBM_PROPAGATION_MODE', value: 'disabled', origin: 'default' },
       { name: 'DD_DOGSTATSD_HOST', value: 'localhost', origin: 'default' },
       { name: 'DD_DOGSTATSD_PORT', value: 8125, origin: 'default' },
+      { name: 'DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS', value: 10000, origin: 'default' },
       { name: 'DD_DATA_STREAMS_ENABLED', value: false, origin: 'default' },
       { name: 'DD_DYNAMIC_INSTRUMENTATION_ENABLED', value: false, origin: 'default' },
       { name: 'DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS', value: 50, origin: 'default' },
@@ -2823,6 +2825,7 @@ describe('Config', () => {
     process.env.DD_CRASHTRACKING_ENABLED = 'false'
     process.env.DD_DOGSTATSD_HOSTNAME = 'dsd-agent'
     process.env.DD_DOGSTATSD_PORT = '5218'
+    process.env.DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS = '1000'
     process.env.DD_DYNAMIC_INSTRUMENTATION_ENABLED = 'true'
     process.env.DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS = '20'
     process.env.DD_DYNAMIC_INSTRUMENTATION_PROBE_FILE = 'probes.json'
@@ -2946,6 +2949,7 @@ describe('Config', () => {
       dogstatsd: {
         DD_DOGSTATSD_HOST: 'dsd-agent',
         DD_DOGSTATSD_PORT: 5218,
+        DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS: 1000,
       },
       dynamicInstrumentation: {
         DD_DYNAMIC_INSTRUMENTATION_ENABLED: true,
@@ -3100,6 +3104,7 @@ describe('Config', () => {
       { name: 'DD_CRASHTRACKING_ENABLED', value: false, origin: 'env_var' },
       { name: 'DD_DOGSTATSD_HOST', value: 'dsd-agent', origin: 'env_var' },
       { name: 'DD_DOGSTATSD_PORT', value: 5218, origin: 'env_var' },
+      { name: 'DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS', value: 1000, origin: 'env_var' },
       { name: 'DD_DYNAMIC_INSTRUMENTATION_ENABLED', value: true, origin: 'env_var' },
       { name: 'DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS', value: 20, origin: 'env_var' },
       { name: 'DD_DYNAMIC_INSTRUMENTATION_PROBE_FILE', value: 'probes.json', origin: 'env_var' },
@@ -3638,6 +3643,7 @@ describe('Config', () => {
       dogstatsd: {
         hostname: 'agent-dsd',
         port: '5218',
+        flushIntervalMs: 2000,
       },
       dynamicInstrumentation: {
         enabled: true,
@@ -3743,6 +3749,7 @@ describe('Config', () => {
       dogstatsd: {
         DD_DOGSTATSD_HOST: 'agent-dsd',
         DD_DOGSTATSD_PORT: 5218,
+        DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS: 2000,
       },
       dynamicInstrumentation: {
         DD_DYNAMIC_INSTRUMENTATION_ENABLED: true,
@@ -3926,6 +3933,7 @@ describe('Config', () => {
       { name: 'DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED', value: true, origin: 'code' },
       { name: 'DD_DOGSTATSD_HOST', value: 'agent-dsd', origin: 'code' },
       { name: 'DD_DOGSTATSD_PORT', value: '5218', origin: 'code' },
+      { name: 'DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS', value: 2000, origin: 'code' },
       { name: 'DD_DYNAMIC_INSTRUMENTATION_ENABLED', value: true, origin: 'code' },
       { name: 'DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS', value: 30, origin: 'code' },
       { name: 'DD_DYNAMIC_INSTRUMENTATION_PROBE_FILE', value: 'probes.json', origin: 'code' },
@@ -4172,6 +4180,59 @@ describe('Config', () => {
     assert.strictEqual(config.agent.DD_TRACE_AGENT_PORT, 8126)
   })
 
+  it('should accept DogStatsD flush interval boundaries', () => {
+    process.env.DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS = '1'
+
+    assert.strictEqual(getConfig().dogstatsd.DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS, 1)
+
+    process.env.DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS = '999999999'
+
+    assert.strictEqual(getConfig().dogstatsd.DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS, 999_999_999)
+
+    delete process.env.DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS
+
+    const config = getConfig({ dogstatsd: { flushIntervalMs: 1 } })
+
+    assert.strictEqual(config.dogstatsd.DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS, 1)
+    sinon.assert.notCalled(log.warn)
+  })
+
+  for (const [value, warning] of [
+    ['0', 'Invalid value: 0'],
+    ['-1', 'Invalid value: -1'],
+    ['1000000000', 'Invalid value: 1000000000'],
+    ['abc', "Invalid INT input: 'abc'"],
+  ]) {
+    it(`should reject a DogStatsD flush interval of ${value} from the environment`, () => {
+      process.env.DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS = value
+
+      const config = getConfig()
+
+      assert.strictEqual(config.dogstatsd.DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS, 10_000)
+      sinon.assert.calledOnceWithExactly(
+        log.warn,
+        `${warning} for DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS (source: env_var), picked default`
+      )
+    })
+  }
+
+  for (const [value, warning] of [
+    [0, 'Invalid value: 0'],
+    [-1, 'Invalid value: -1'],
+    [1_000_000_000, 'Invalid value: 1000000000'],
+    ['abc', "Invalid INT input: 'abc'"],
+  ]) {
+    it(`should reject a programmatic DogStatsD flush interval of ${value}`, () => {
+      const config = getConfig({ dogstatsd: { flushIntervalMs: value } })
+
+      assert.strictEqual(config.dogstatsd.DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS, 10_000)
+      sinon.assert.calledOnceWithExactly(
+        log.warn,
+        `${warning} for dogstatsd.flushIntervalMs (source: code), picked default`
+      )
+    })
+  }
+
   it('should parse integer range sets', () => {
     process.env.DD_GRPC_CLIENT_ERROR_STATUSES = '3,13,400-403'
     process.env.DD_GRPC_SERVER_ERROR_STATUSES = '3,13,400-403'
@@ -4304,6 +4365,7 @@ describe('Config', () => {
     process.env.DD_CODE_ORIGIN_FOR_SPANS_ENABLED = 'false'
     process.env.DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED = 'true'
     process.env.DD_DOGSTATSD_PORT = '5218'
+    process.env.DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS = '1000'
     process.env.DD_DYNAMIC_INSTRUMENTATION_ENABLED = 'true'
     process.env.DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS = '20'
     process.env.DD_DYNAMIC_INSTRUMENTATION_PROBE_FILE = 'probes.json'
@@ -4397,6 +4459,7 @@ describe('Config', () => {
       },
       dogstatsd: {
         port: 8888,
+        flushIntervalMs: 2000,
       },
       dynamicInstrumentation: {
         enabled: false,
@@ -4495,6 +4558,7 @@ describe('Config', () => {
       dogstatsd: {
         DD_DOGSTATSD_HOST: 'server',
         DD_DOGSTATSD_PORT: 8888,
+        DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS: 2000,
       },
       dynamicInstrumentation: {
         DD_DYNAMIC_INSTRUMENTATION_ENABLED: false,

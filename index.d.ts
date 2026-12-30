@@ -688,6 +688,15 @@ declare namespace tracer {
        * Programmatic configuration takes precedence over the environment variables listed above.
        */
       port?: number
+
+      /**
+       * Interval in milliseconds between flushes of custom metrics submitted through `tracer.dogstatsd`.
+       * Must be an integer from 1 to 999999999. Invalid values fall back to the default.
+       * @default 10000
+       * @env DD_TRACE_DOGSTATSD_FLUSH_INTERVAL_MS
+       * Programmatic configuration takes precedence over the environment variables listed above.
+       */
+      flushIntervalMs?: number
     };
 
     /**
