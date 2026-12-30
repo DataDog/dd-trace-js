@@ -65,10 +65,12 @@ function buildOutputMessages (chunks, llmStartIdx, llmEndIdx) {
   let thinking = ''
   let text = ''
   const toolCalls = []
+  // other agents' chunks can arrive between the chunks of this message
+  const messageId = chunks[llmStartIdx]?.message?.id
 
   for (let i = llmStartIdx; i < llmEndIdx; i++) {
     const c = chunks[i]
-    if (c.type !== 'assistant') continue
+    if (c.type !== 'assistant' || c.message?.id !== messageId) continue
     const block = c.message?.content?.[0]
     if (block?.type === 'thinking') thinking += block.thinking ?? ''
     else if (block?.type === 'text') text += block.text ?? ''
@@ -242,7 +244,9 @@ class LlmLlmObsPlugin extends LLMObsPlugin {
         const toolCalls = []
         for (let j = i; j < llmStartIdx; j++) {
           const cc = chunks[j]
-          if (cc.type !== 'assistant' || cc.message?.id !== msgId) break
+          // task events, tool_results and other agents' chunks can arrive between the chunks of one message
+          if (cc.type !== 'assistant' || cc.parent_tool_use_id !== parentToolUseId) continue
+          if (cc.message?.id !== msgId) break
           const block = cc.message?.content?.[0]
           if (block?.type === 'thinking') thinking += block.thinking ?? ''
           else if (block?.type === 'text') text += block.text ?? ''
