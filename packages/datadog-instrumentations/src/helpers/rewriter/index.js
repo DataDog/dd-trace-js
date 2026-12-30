@@ -214,9 +214,11 @@ function createMatcher (dcModule) {
     postgresQueryPreparation,
   } = require('./transforms/postgres')
   const { captureRouterLayerMatch, carryRouterLayerMatch } = require('./transforms/router')
+  const { traceTediousRequest } = require('./transforms/tedious')
 
   const matcher = create(instrumentations, dcModule)
 
+  matcher.addTransform('traceTediousRequest', traceTediousRequest)
   matcher.addTransform('awaitContextCallback', awaitContextCallback)
   matcher.addTransform('waitForAsyncEnd', waitForAsyncEnd)
   matcher.addTransform('configureGraphqlFastPath', configureGraphqlFastPath)

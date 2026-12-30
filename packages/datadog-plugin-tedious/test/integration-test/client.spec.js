@@ -12,13 +12,7 @@ const {
   varySandbox,
   stopProc,
 } = require('../../../../integration-tests/helpers')
-const version = require('../../../../version.js')
 const { withVersions } = require('../../../dd-trace/test/setup/mocha')
-
-// tedious does not support node 20
-const describe = version.NODE_MAJOR >= 20
-  ? global.describe.skip
-  : global.describe
 
 describe('esm', () => {
   let agent

@@ -67,6 +67,7 @@ const registry = [
     instrumentations: require('./instrumentations/react-router'),
   },
   { instrumentations: require('./instrumentations/router') },
+  { instrumentations: require('./instrumentations/tedious') },
   { instrumentations: require('./instrumentations/vitest') },
   {
     activate: {
