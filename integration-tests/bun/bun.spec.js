@@ -63,6 +63,12 @@ describe('Bun runtime smoke tests', function () {
   })
 
   describe('init order compatibility', () => {
+    it('should load OpenFeature only on first access after importing dd-trace/init.js', async () => {
+      assertBunSuccess(await runBun('bun/init-esm-openfeature.mjs', {
+        DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL: `http://127.0.0.1:${agent.port}`,
+      }))
+    })
+
     it('should init tracer via CJS require', async function () {
       assertBunSuccess(await runBun('bun/init-cjs.js'))
     })
