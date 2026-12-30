@@ -53,6 +53,8 @@ versions.forEach((version) => {
     let cwd, receiver, childProcess, testOutput
     const legacyVitestIt = version === '1.6.0' ? it : it.skip
     const newerVitestIt = version === '1.6.0' ? it.skip : it
+    // VM pools are supported on Vitest >=4.0.0.
+    const vmPoolIt = version === 'latest' ? it : it.skip
 
     useSandbox([
       `vitest@${version}`,
@@ -1015,6 +1017,204 @@ versions.forEach((version) => {
 
         assert.strictEqual(childProcess.exitCode, 0, testOutput)
       })
+
+      for (const [nodePool, vmPool] of [['forks', 'vmForks'], ['threads', 'vmThreads']]) {
+        vmPoolIt(`reports covered files per test suite and advertises TIA in ${vmPool}`, async () => {
+          await runTiaTests((payloads) => {
+            const { events, coverages, coverageBySuite } = getTiaPayloads(payloads)
+            const metadataEntries = payloads
+              .filter(({ url }) => url === '/api/v2/citestcycle')
+              .flatMap(({ payload }) => payload.metadata || [])
+            const testSession = events.find(event => event.type === 'test_session_end').content
+
+            assert.strictEqual(coverages.length, 2, testOutput)
+            assert.deepStrictEqual(
+              coverageBySuite.get(firstSuite),
+              [firstSuite, 'ci-visibility/vitest-tests/sum.mjs'].sort()
+            )
+            assert.deepStrictEqual(
+              coverageBySuite.get(secondSuite),
+              ['ci-visibility/vitest-tests/bad-sum.mjs', secondSuite].sort()
+            )
+            assert.ok(metadataEntries.length > 0, testOutput)
+            for (const metadata of metadataEntries) {
+              assert.strictEqual(metadata.test?.[DD_CAPABILITIES_TEST_IMPACT_ANALYSIS], '1')
+            }
+            assert.strictEqual(testSession.meta[TEST_ITR_SKIPPING_ENABLED], 'true')
+            assert.strictEqual(testSession.meta[TEST_CODE_COVERAGE_ENABLED], 'true')
+            assert.strictEqual(testSession.metrics[TEST_ITR_SKIPPING_COUNT], 0)
+          }, {
+            env: { POOL_CONFIG: vmPool },
+          })
+
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
+        })
+
+        vmPoolIt(`skips suites returned by TIA in ${vmPool}`, async () => {
+          receiver.setSuitesToSkip([{
+            type: 'suite',
+            attributes: { suite: secondSuite },
+          }])
+
+          await runTiaTests((payloads) => {
+            const { events, testSuiteEvents, coverageBySuite } = getTiaPayloads(payloads)
+            const skippedSuite = testSuiteEvents.find(({ content }) => content.meta[TEST_SUITE] === secondSuite).content
+            const runningSuite = testSuiteEvents.find(({ content }) => content.meta[TEST_SUITE] === firstSuite).content
+            const testSession = events.find(event => event.type === 'test_session_end').content
+
+            assert.strictEqual(testSuiteEvents.length, 2, testOutput)
+            assert.strictEqual(events.filter(event => event.type === 'test').length, 1)
+            assert.strictEqual(skippedSuite.meta[TEST_STATUS], 'skip')
+            assert.strictEqual(skippedSuite.meta[TEST_SKIPPED_BY_ITR], 'true')
+            assert.strictEqual(skippedSuite[ITR_CORRELATION_ID], '1234')
+            assert.strictEqual(runningSuite[ITR_CORRELATION_ID], '1234')
+            assert.deepStrictEqual(
+              coverageBySuite.get(firstSuite),
+              [firstSuite, 'ci-visibility/vitest-tests/sum.mjs'].sort()
+            )
+            assert.strictEqual(coverageBySuite.has(secondSuite), false)
+            assert.strictEqual(testSession.meta[TEST_ITR_TESTS_SKIPPED], 'true')
+            assert.strictEqual(testSession.metrics[TEST_ITR_SKIPPING_COUNT], 1)
+          }, {
+            env: { POOL_CONFIG: vmPool },
+          })
+
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
+        })
+
+        vmPoolIt(`forces an unskippable suite to run in ${vmPool}`, async () => {
+          const suitePrefix = 'ci-visibility/vitest-tests/tia-unskippable-'
+          const suiteToSkip = `${suitePrefix}to-skip.mjs`
+          const unskippableSuite = `${suitePrefix}marked.mjs`
+          receiver.setSuitesToSkip([suiteToSkip, unskippableSuite].map(suite => ({
+            type: 'suite',
+            attributes: { suite },
+          })))
+
+          await runTiaTests((payloads) => {
+            const { testSuiteEvents, coverageBySuite } = getTiaPayloads(payloads)
+            const suites = new Map(testSuiteEvents.map(({ content }) => [content.meta[TEST_SUITE], content]))
+
+            assert.strictEqual(suites.get(suiteToSkip).meta[TEST_SKIPPED_BY_ITR], 'true')
+            assert.strictEqual(suites.get(unskippableSuite).meta[TEST_STATUS], 'pass')
+            assert.strictEqual(suites.get(unskippableSuite).meta[TEST_ITR_UNSKIPPABLE], 'true')
+            assert.strictEqual(suites.get(unskippableSuite).meta[TEST_ITR_FORCED_RUN], 'true')
+            assert.strictEqual(coverageBySuite.has(suiteToSkip), false)
+            assert.strictEqual(coverageBySuite.has(unskippableSuite), true)
+          }, {
+            env: {
+              POOL_CONFIG: vmPool,
+              TEST_DIR: 'ci-visibility/vitest-tests/tia-unskippable-*.mjs',
+            },
+          })
+
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
+        })
+
+        vmPoolIt(`reports per-suite covered files in ${vmPool} when the user enables v8 coverage`, async () => {
+          await runTiaTests((payloads) => {
+            const { coverageBySuite } = getTiaPayloads(payloads)
+
+            assert.deepStrictEqual(
+              coverageBySuite.get(firstSuite),
+              [firstSuite, 'ci-visibility/vitest-tests/sum.mjs'].sort()
+            )
+            assert.deepStrictEqual(
+              coverageBySuite.get(secondSuite),
+              ['ci-visibility/vitest-tests/bad-sum.mjs', secondSuite].sort()
+            )
+          }, {
+            coverageProvider: 'v8',
+            env: {
+              POOL_CONFIG: vmPool,
+              TEST_DIR: 'ci-visibility/vitest-tests/tia-{first,second,v8-detail}.mjs',
+            },
+          })
+
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
+          // A second profiler session resets Vitest's call counts unless TIA only reads them.
+          assert.match(fs.readFileSync(path.join(cwd, 'coverage', 'lcov.info'), 'utf8'), /FNDA:3,pick/)
+        })
+
+        vmPoolIt(`reports files that ${vmPool} suites only load during teardown`, async () => {
+          const teardownSuite = 'ci-visibility/vitest-tests/tia-teardown.mjs'
+
+          await runTiaTests((payloads) => {
+            const { coverageBySuite } = getTiaPayloads(payloads)
+
+            assert.deepStrictEqual(coverageBySuite.get(teardownSuite), [
+              'ci-visibility/vitest-tests/tia-teardown-after-all-source.mjs',
+              'ci-visibility/vitest-tests/tia-teardown-around-all-source.mjs',
+              teardownSuite,
+            ])
+          }, {
+            // With the list order, hooks registered by setup files run before the test file's own hooks.
+            env: { POOL_CONFIG: vmPool, TEST_DIR: teardownSuite, VITEST_HOOKS_SEQUENCE: 'list' },
+          })
+
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
+        })
+
+        vmPoolIt(`reports no coverage in ${vmPool} when setup files run in parallel`, async () => {
+          await runTiaTests((payloads) => {
+            const { coverages } = getTiaPayloads(payloads)
+
+            // Another setup file can run before coverage starts, so a partial file list must not be reported.
+            assert.strictEqual(coverages.length, 0, testOutput)
+          }, {
+            env: { POOL_CONFIG: vmPool, VITEST_SETUP_FILES_SEQUENCE: 'parallel' },
+          })
+
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
+        })
+
+        vmPoolIt(`reports each suite's own coverage when suites reuse one ${vmPool} worker`, async () => {
+          const sharedFirstSuite = 'ci-visibility/vitest-tests/tia-shared-first.mjs'
+          const sharedSecondSuite = 'ci-visibility/vitest-tests/tia-shared-second.mjs'
+          const sharedSource = 'ci-visibility/vitest-tests/sum.mjs'
+
+          await runTiaTests((payloads) => {
+            const { coverageBySuite } = getTiaPayloads(payloads)
+
+            // Each VM context evaluates its modules again, so the shared source is covered by both suites.
+            assert.deepStrictEqual(coverageBySuite.get(sharedFirstSuite), [sharedFirstSuite, sharedSource].sort())
+            assert.deepStrictEqual(coverageBySuite.get(sharedSecondSuite), [sharedSecondSuite, sharedSource].sort())
+          }, {
+            command: './node_modules/.bin/vitest run --maxWorkers=1 --no-file-parallelism',
+            env: {
+              POOL_CONFIG: vmPool,
+              TEST_DIR: 'ci-visibility/vitest-tests/tia-shared-{first,second}.mjs',
+            },
+          })
+
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
+        })
+
+        vmPoolIt(`reports coverage for ${nodePool} and ${vmPool} projects in the same run`, async () => {
+          await runTiaTests((payloads) => {
+            const { coverages, coverageBySuite } = getTiaPayloads(payloads)
+
+            assert.strictEqual(coverages.length, 2, testOutput)
+            assert.deepStrictEqual(
+              coverageBySuite.get(firstSuite),
+              [firstSuite, 'ci-visibility/vitest-tests/sum.mjs'].sort()
+            )
+            assert.deepStrictEqual(
+              coverageBySuite.get(secondSuite),
+              ['ci-visibility/vitest-tests/bad-sum.mjs', secondSuite].sort()
+            )
+          }, {
+            env: {
+              PROJECT_POOL_CONFIG: nodePool,
+              TEST_DIR: firstSuite,
+              SECOND_PROJECT_POOL_CONFIG: vmPool,
+              SECOND_PROJECT_TEST_DIR: secondSuite,
+            },
+          })
+
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
+        })
+      }
 
       newerVitestIt('skips duplicate suite paths independently across projects', async () => {
         receiver.setSuitesToSkip([{
