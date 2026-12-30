@@ -1,7 +1,10 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { join } = require('node:path')
 const { inspect } = require('node:util')
+
+const { before } = require('mocha')
 
 const {
   FakeAgent,
@@ -19,9 +22,14 @@ describe('esm', () => {
   let proc
 
   // test against later versions because server.mjs uses newer package syntax
-  withVersions('couchbase', 'couchbase', '>=4.0.0', version => {
-    useSandbox([`'couchbase@${version}'`], false, [
+  withVersions('couchbase', 'couchbase', '>=4.0.0', (_versionKey, _moduleName, resolvedVersion) => {
+    useSandbox([`couchbase@${resolvedVersion}`], false, [
       './packages/datadog-plugin-couchbase/test/integration-test/*'])
+
+    before(() => {
+      const { version } = require(join(sandboxCwd(), 'node_modules', 'couchbase', 'package.json'))
+      assert.strictEqual(version, resolvedVersion)
+    })
 
     beforeEach(async () => {
       agent = await new FakeAgent().start()

@@ -294,6 +294,8 @@ describe('generate supported integrations', () => {
   })
 
   it('reports Couchbase versions only on the Node.js lines that test them', async () => {
+    const { dependencies } = require('../packages/dd-trace/test/plugins/versions/package.json')
+    const latestCouchbase = dependencies.couchbase
     const nodeVersions = [
       '18.20.8',
       '22.24.0',
@@ -304,7 +306,7 @@ describe('generate supported integrations', () => {
       nodeVersions,
       plugins: new Map([['couchbase', 'couchbase']]),
       instrumentations: testInstrumentations(nodeVersions, { couchbase: [{ versions: ['>=4.2.0'] }] }),
-      getPackageVersions: () => Promise.resolve(['4.2.0', '4.7.2', '4.8.0']),
+      getPackageVersions: () => Promise.resolve(['4.2.0', '4.7.2', '4.8.0', latestCouchbase]),
     })
 
     assert.deepStrictEqual(rows, [{
@@ -314,7 +316,7 @@ describe('generate supported integrations', () => {
       versions: [{
         testedRuntimes: { node: ['26.14.0', '24.24.0'] },
         supportedRange: '>=4.2.0',
-        tested: ['4.8.0'],
+        tested: ['4.8.0', latestCouchbase],
       }, {
         testedRuntimes: { node: ['18.20.8'] },
         supportedRange: '>=4.2.0',

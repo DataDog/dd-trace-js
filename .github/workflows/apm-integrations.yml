@@ -358,17 +358,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [eol]
+        node-version: [active, latest]
+        # The 4.8.x native addons can crash when loaded into the same Node.js process.
+        # Keep the newer entry in sync with the Couchbase test dependency pin.
         range:
-          - "^3.0.7"
-          - ">=4.0.0 <4.2.0"
+          - "4.8.0"
+          - "4.8.1"
         include:
+          - node-version: eol
+            range: "^3.0.7"
+          - node-version: eol
+            range: ">=4.0.0 <4.2.0"
           - node-version: oldest
             range: ">=4.2.0 <4.8.0"
-          - node-version: active
-            range: ">=4.8.0"
-          - node-version: latest
-            range: ">=4.8.0"
     runs-on: ubuntu-latest
     permissions:
       id-token: write
