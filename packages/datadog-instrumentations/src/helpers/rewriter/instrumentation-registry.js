@@ -26,6 +26,7 @@ const registry = [
     activate: { setup: () => require('../../ai') },
     instrumentations: require('./instrumentations/ai'),
   },
+  { instrumentations: require('./instrumentations/anthropic') },
   { activate: true, instrumentations: require('./instrumentations/async-mutex') },
   { activate: true, instrumentations: require('./instrumentations/azure-cosmos') },
   { instrumentations: require('./instrumentations/azure-durable-functions') },
