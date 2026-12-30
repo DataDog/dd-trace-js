@@ -220,6 +220,35 @@ versions.forEach((version) => {
       })
     }
 
+    it('reports the suite when a test event subscriber releases the file result', async () => {
+      receiver.setSettings({ itr_enabled: false })
+      childProcess = exec('./node_modules/.bin/vitest run', {
+        cwd,
+        env: {
+          ...getCiVisAgentlessConfig(receiver.port),
+          NODE_OPTIONS:
+            '--import dd-trace/register.js -r dd-trace/ci/init -r ./ci-visibility/vitest-tests/release-file-result.js',
+          TEST_DIR: 'ci-visibility/vitest-tests/test-visibility-passed-suite.mjs',
+        },
+      })
+      childProcess.stdout.on('data', chunk => { testOutput += chunk.toString() })
+      childProcess.stderr.on('data', chunk => { testOutput += chunk.toString() })
+
+      const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+        childProcess,
+        ({ url }) => url.endsWith('/api/v2/citestcycle'),
+        payloads => {
+          const events = payloads.flatMap(({ payload }) => payload.events)
+          const testSuite = events.find(event => event.type === 'test_suite_end')
+          assert.ok(testSuite, testOutput)
+          assert.strictEqual(testSuite.content.meta[TEST_STATUS], 'pass', testOutput)
+        }
+      )
+      const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), eventsPromise])
+      assert.strictEqual(exitCode, 0, testOutput)
+      assert.doesNotMatch(testOutput, /TypeError/)
+    })
+
     if (version === 'latest') {
       for (const pool of poolConfig) {
         describeDynamicAtr({
