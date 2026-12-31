@@ -692,6 +692,8 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
 
   return class DatadogEnvironment extends BaseEnvironment {
     #activeDetachedEfdRetries
+    /** @type {WeakMap<object, { mustFail: boolean, noAutoRetry: boolean }>} */
+    #annotationsByTest = new WeakMap()
     #attemptToFixRetryGatesByName
     #boundTestEach = new WeakSet()
     #describeRetryAttempts
@@ -2253,6 +2255,8 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         copyTestAnnotations(concurrentTestState?.testFn, event.test.fn)
         const { isAttemptToFix, isDisabled, isQuarantined, mustFail, noAutoRetry, assignedManagementProperties } =
           this.getTestPolicy(testName, event.test.fn)
+        // Newer Jest versions clear `test.fn` before `run_finish`, which still needs the annotations.
+        this.#annotationsByTest.set(event.test, { mustFail, noAutoRetry })
         if (!isAttemptToFix && isDisabled) {
           event.test.mode = 'skip'
         }
@@ -2725,10 +2729,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         // Mirror Circus result ordering, including skipped tests and generated retry entries.
         const entries = [state.rootDescribeBlock]
         this.testResultAnnotations = []
-        const appendAnnotations = test => {
-          const { mustFail, noAutoRetry } = getTestAnnotations(test.fn)
-          this.testResultAnnotations.push({ mustFail, noAutoRetry })
-        }
+        const appendAnnotations = test => this.testResultAnnotations.push(this.#annotationsByTest.get(test))
         while (entries.length) {
           const entry = entries.pop()
           if (hasTestsInChildren && entry.type === 'test') {
