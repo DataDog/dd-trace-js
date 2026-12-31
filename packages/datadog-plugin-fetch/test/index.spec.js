@@ -384,6 +384,32 @@ describe('Plugin', function () {
         })
       }
 
+      it('should record a deadline timeout as an error, not a cancellation', async () => {
+        const app = express()
+
+        app.get('/user', (req, res) => {
+          // Never respond so the deadline expires before headers arrive.
+        })
+
+        const port = await new Promise(resolve => {
+          appListener = server(app, resolve)
+        })
+
+        const traceReceived = agent.assertFirstTraceSpan(span => {
+          assert.strictEqual(span.error, 1)
+          assert.ok(span.meta[ERROR_TYPE], 'should tag the error type')
+          assert.ok(span.meta[ERROR_MESSAGE], 'should tag the error message')
+        })
+        const request = fetch(`http://localhost:${port}/user`, {
+          signal: AbortSignal.timeout(100),
+        }).then(() => {
+          throw new Error('expected fetch to reject')
+        }, (error) => error)
+
+        const [error] = await Promise.all([request, traceReceived])
+        assert.strictEqual(error.name, 'TimeoutError')
+      })
+
       it('should record when the request was aborted', done => {
         const app = express()
 
@@ -787,6 +813,11 @@ describe('Plugin', function () {
 
         return agent.load('fetch', {
           hooks: {
+            /**
+             * @param {import('../../..').Span} span
+             * @param {import('node:http').IncomingMessage} req
+             * @param {import('node:http').ServerResponse} res
+             */
             request (span, req, res) {
               finished = true
               finishResponse = res

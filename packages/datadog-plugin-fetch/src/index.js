@@ -235,7 +235,14 @@ function isCancellation (ctx, error) {
   }
 
   const signal = ctx.signal
-  if (signal?.aborted && signal.reason === error) return true
+  if (signal?.aborted && signal.reason === error) {
+    // A deadline timeout (AbortSignal.timeout) is a failed request, not a cancellation.
+    const isDeadlineTimeout =
+      error !== null && typeof error === 'object' && /** @type {{ name?: string }} */ (error).name === 'TimeoutError'
+    if (!isDeadlineTimeout) {
+      return true
+    }
+  }
 
   const body = ctx.responseRef?.deref()?.body
   if (!body) return false
