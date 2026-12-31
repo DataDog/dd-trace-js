@@ -358,6 +358,10 @@ function start (aConfig, thePluginManager, logOptions) {
   pluginManager = thePluginManager
   application = createAppObject(config)
   integrations = getIntegrations()
+  // The opt-in loader runs before the plugin manager and its activation is fixed at startup.
+  if (process.versions.bun && require('../../../datadog-instrumentations/src/helpers/bun/state').isActive()) {
+    integrations.push({ name: 'bun-onload', enabled: true, auto_enabled: false })
+  }
 
   dependencies.start(config, application, host, getRetryData, updateRetryData)
   telemetryLogger.start(config, logOptions)
