@@ -153,6 +153,11 @@ export async function getFailedJobIds (api, run) {
   return ids
 }
 
+// @octokit/request returns an empty or unreadable HTTP 200 JSON body as a string, such as `data: ''`, instead of
+// throwing, and @octokit/plugin-retry does not retry an HTTP 200. Retry only that unparsed body; parsed JSON with the
+// wrong shape fails immediately.
+const UNPARSED_PAGE_RETRIES = 2
+
 /**
  * @param {Pick<import('octokit').Octokit, 'rest'>} api
  * @param {WorkflowRun} run
@@ -165,24 +170,43 @@ export async function getRestJobs (api, run) {
   let expectedTotal
 
   for (let page = 1; ; page++) {
-    // eslint-disable-next-line no-await-in-loop -- the response determines whether another page is needed
-    const response = await api.rest.actions.listJobsForWorkflowRunAttempt({
-      owner: 'DataDog',
-      repo: 'dd-trace-js',
-      run_id: run.id,
-      attempt_number: attempt,
-      per_page: perPage,
-      page,
-    })
+    let batch
+    let total
 
-    const batch = response?.data?.jobs
-    const total = response?.data?.total_count
-    if (!Array.isArray(batch) || !Number.isSafeInteger(total) || total < 0 ||
-        (expectedTotal !== undefined && total !== expectedTotal)) {
-      throw new TypeError(
-        `Unexpected jobs response for workflow run ${run.id}, attempt ${attempt}, ` +
-        `page ${page}, per_page ${perPage} (HTTP ${response?.status}).`
-      )
+    for (let retry = 1; ; retry++) {
+      // eslint-disable-next-line no-await-in-loop -- each page and retry depends on the preceding response
+      const response = await api.rest.actions.listJobsForWorkflowRunAttempt({
+        owner: 'DataDog',
+        repo: 'dd-trace-js',
+        run_id: run.id,
+        attempt_number: attempt,
+        per_page: perPage,
+        page,
+      })
+
+      const data = response?.data
+      batch = data?.jobs
+      total = data?.total_count
+      if (Array.isArray(batch) && Number.isSafeInteger(total) && total >= 0 &&
+          (expectedTotal === undefined || total === expectedTotal)) {
+        break
+      }
+
+      const request = `workflow run ${run.id}, attempt ${attempt}, page ${page}, per_page ${perPage}`
+      if (typeof data !== 'string' || retry > UNPARSED_PAGE_RETRIES) {
+        throw new TypeError(`Unexpected jobs response for ${request} (HTTP ${response?.status}).`)
+      }
+
+      // Same quadratic delays as the first two retries of @octokit/plugin-retry.
+      const delayMs = retry ** 2 * 1000
+      const requestId = response.headers?.['x-github-request-id']
+      let details = `HTTP ${response.status}, body length ${data.length}`
+      if (requestId) details += `, request ID ${requestId}`
+      // eslint-disable-next-line no-console
+      console.warn(`Retrying unparsed jobs response for ${request} (${details}) in ${delayMs} ms ` +
+        `(retry ${retry} of ${UNPARSED_PAGE_RETRIES}).`)
+      // eslint-disable-next-line no-await-in-loop -- retries are sequential
+      await new Promise(resolve => setTimeout(resolve, delayMs))
     }
     expectedTotal ??= total
 
