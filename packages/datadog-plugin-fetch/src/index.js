@@ -1,5 +1,9 @@
 'use strict'
 
+/* eslint n/no-unsupported-features/node-builtins: ['error', { ignores: ['stream.isErrored', 'stream.isReadable'] }] */
+
+const { isErrored, isReadable } = require('node:stream')
+
 const HttpClientPlugin = require('../../datadog-plugin-http/src/client')
 const { storage } = require('../../datadog-core')
 const { dsmBase64Name, readDsmBase64 } = require('../../dd-trace/src/carrier')
@@ -27,6 +31,7 @@ const legacyStorage = storage('legacy')
  * @property {unknown} [res]
  * @property {WeakRef<Response>} [responseRef]
  * @property {unknown} [result]
+ * @property {AbortSignal | null} [signal]
  * @property {import('../../..').Span} span
  * @property {FetchCall} [waitingForCall]
  *
@@ -83,6 +88,7 @@ class FetchPlugin extends HttpClientPlugin {
     options.method = req.method
 
     ctx.args = { options }
+    ctx.signal = ctx.init?.signal ?? req.signal
 
     const store = super.bindStart(ctx)
 
@@ -107,7 +113,7 @@ class FetchPlugin extends HttpClientPlugin {
 
   error (ctx) {
     this.#callsByStore.delete(ctx.currentStore)
-    if (ctx.error.name === 'AbortError') return
+    if (isCancellation(ctx, ctx.error)) return
     return super.error(ctx)
   }
 
@@ -206,7 +212,7 @@ class FetchPlugin extends HttpClientPlugin {
     legacyStorage.run(ctx.currentStore, () => {
       // Cancelling a response body is user-initiated, like aborting fetch, so it is not recorded as an error.
       // Undici also takes this path when it cancels an abandoned response after garbage collection.
-      if (error && !isCancellation(error)) {
+      if (error && !isCancellation(ctx, error)) {
         ctx.span.setTag('error', error)
       }
 
@@ -219,11 +225,25 @@ class FetchPlugin extends HttpClientPlugin {
 }
 
 /**
+ * @param {FetchContext} ctx
  * @param {unknown} error
  */
-function isCancellation (error) {
-  return error === ABANDONED_RESPONSE_ERROR ||
-    (error !== null && typeof error === 'object' && /** @type {{ name?: string }} */ (error).name === 'AbortError')
+function isCancellation (ctx, error) {
+  if (error === ABANDONED_RESPONSE_ERROR) return true
+  if (error !== null && typeof error === 'object' && /** @type {{ name?: string }} */ (error).name === 'AbortError') {
+    return true
+  }
+
+  const signal = ctx.signal
+  if (signal?.aborted && signal.reason === error) return true
+
+  const body = ctx.responseRef?.deref()?.body
+  if (!body) return false
+
+  // A caller-cancelled response stream is already closed when undici aborts its request. A network failure leaves the
+  // stream readable until undici forwards the error to it, so this distinguishes explicit cancellation from failure.
+  const stream = /** @type {import('node:stream').Readable} */ (/** @type {unknown} */ (body))
+  return !isReadable(stream) && !isErrored(stream)
 }
 
 /**

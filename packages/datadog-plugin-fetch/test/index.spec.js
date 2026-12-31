@@ -350,6 +350,40 @@ describe('Plugin', function () {
         })
       })
 
+      for (const [label, reason] of [
+        ['a string reason', 'not needed'],
+        ['an error reason', new Error('not needed')],
+      ]) {
+        it(`should not record requests aborted with ${label} as errors`, async function () {
+          // Undici 5 replaces string abort reasons with TypeError, so fetch itself loses the reason.
+          if (undiciMajor < 6 && typeof reason === 'string') this.skip()
+
+          const app = express()
+
+          app.get('/user', (req, res) => {})
+
+          const port = await new Promise(resolve => {
+            appListener = server(app, resolve)
+          })
+
+          const controller = new AbortController()
+          const traceReceived = agent.assertFirstTraceSpan(span => {
+            assert.strictEqual(span.error, 0)
+            assert.ok(!('http.status_code' in span.meta))
+          })
+          const request = fetch(`http://localhost:${port}/user`, {
+            signal: controller.signal,
+          }).then(() => {
+            throw new Error('expected fetch to reject')
+          }, (error) => error)
+
+          controller.abort(reason)
+
+          const [error] = await Promise.all([request, traceReceived])
+          assert.strictEqual(error, reason)
+        })
+      }
+
       it('should record when the request was aborted', done => {
         const app = express()
 
@@ -832,8 +866,8 @@ describe('Plugin', function () {
 
         endResponse()
 
-        assert.strictEqual(await body, 'firstlast')
-        await Promise.all([spanFinished, traceReceived])
+        const [text] = await Promise.all([body, spanFinished, traceReceived])
+        assert.strictEqual(text, 'firstlast')
       })
 
       it('should record an error when the response body fails', async () => {
@@ -862,11 +896,44 @@ describe('Plugin', function () {
 
         breakResponse()
 
-        await assert.rejects(body, { name: 'TypeError' })
-        await Promise.all([spanFinished, traceReceived])
+        await Promise.all([
+          assert.rejects(body, { name: 'TypeError' }),
+          spanFinished,
+          traceReceived,
+        ])
       })
 
-      it('should finish the span without an error when the response body is cancelled', async () => {
+      for (const [label, createReason] of /** @type {Array<[string, () => unknown]>} */ ([
+        ['without a reason', () => undefined],
+        ['with a string reason', () => 'not needed'],
+        ['with an error reason', () => new Error('not needed')],
+      ])) {
+        it(`should finish the span without an error when the response body is cancelled ${label}`, async () => {
+          const app = express()
+
+          app.get('/stream', (req, res) => {
+            res.write('first')
+          })
+
+          const url = await listen(app)
+          const res = await fetch(`${url}/stream`)
+
+          assert.strictEqual(finished, false, 'should keep the span open after headers')
+
+          const traceReceived = agent.assertFirstTraceSpan({
+            error: 0,
+            meta: {
+              component: 'fetch',
+              'http.status_code': '200',
+            },
+          })
+          const spanFinished = waitForFinish()
+
+          await Promise.all([res.body.cancel(createReason()), spanFinished, traceReceived])
+        })
+      }
+
+      it('should finish the span without an error when a reader cancels with a custom reason', async () => {
         const app = express()
 
         app.get('/stream', (req, res) => {
@@ -878,6 +945,9 @@ describe('Plugin', function () {
 
         assert.strictEqual(finished, false, 'should keep the span open after headers')
 
+        const reader = res.body.getReader()
+        await reader.read()
+
         const traceReceived = agent.assertFirstTraceSpan({
           error: 0,
           meta: {
@@ -887,8 +957,7 @@ describe('Plugin', function () {
         })
         const spanFinished = waitForFinish()
 
-        await res.body.cancel()
-        await Promise.all([spanFinished, traceReceived])
+        await Promise.all([reader.cancel('not needed'), spanFinished, traceReceived])
       })
 
       it('should finish the span without an error when an in-flight body read is aborted', async () => {
@@ -904,6 +973,9 @@ describe('Plugin', function () {
 
         assert.strictEqual(finished, false, 'should keep the span open after headers')
 
+        const reader = res.body.getReader()
+        await reader.read()
+
         const traceReceived = agent.assertFirstTraceSpan({
           error: 0,
           meta: {
@@ -912,15 +984,53 @@ describe('Plugin', function () {
           },
         })
         const spanFinished = waitForFinish()
-        const reader = res.body.getReader()
-
-        await reader.read()
         const read = reader.read()
         controller.abort()
 
-        await assert.rejects(read, { name: 'AbortError' })
-        await Promise.all([spanFinished, traceReceived])
+        await Promise.all([assert.rejects(read, { name: 'AbortError' }), spanFinished, traceReceived])
       })
+
+      for (const [label, reason] of [
+        ['a string reason', 'not needed'],
+        ['an error reason', new Error('not needed')],
+      ]) {
+        it(`should finish the span without an error when an in-flight body read is aborted with ${label}`, async () => {
+          const app = express()
+
+          app.get('/stream', (req, res) => {
+            res.write('first')
+          })
+
+          const url = await listen(app)
+          const controller = new AbortController()
+          const res = await fetch(`${url}/stream`, { signal: controller.signal })
+
+          assert.strictEqual(finished, false, 'should keep the span open after headers')
+
+          const reader = res.body.getReader()
+          await reader.read()
+
+          const traceReceived = agent.assertFirstTraceSpan({
+            error: 0,
+            meta: {
+              component: 'fetch',
+              'http.status_code': '200',
+            },
+          })
+          const spanFinished = waitForFinish()
+          const read = reader.read()
+          controller.abort(reason)
+
+          const [error] = await Promise.all([
+            read.then(() => {
+              throw new Error('expected the body read to reject')
+            }, (error) => error),
+            spanFinished,
+            traceReceived,
+          ])
+          assert.strictEqual(error, reason)
+        })
+      }
 
       it('should wait for the final response body when following a redirect', async () => {
         let endResponse
@@ -952,8 +1062,8 @@ describe('Plugin', function () {
 
         endResponse()
 
-        assert.strictEqual(await body, 'firstlast')
-        await Promise.all([spanFinished, traceReceived])
+        const [text] = await Promise.all([body, spanFinished, traceReceived])
+        assert.strictEqual(text, 'firstlast')
       })
 
       it('should ignore proxy CONNECT requests while waiting for the response body', async () => {
@@ -1000,9 +1110,9 @@ describe('Plugin', function () {
 
           endResponse()
 
-          assert.strictEqual(await body, 'firstlast')
+          const [text] = await Promise.all([body, traceReceived])
+          assert.strictEqual(text, 'firstlast')
           assert.strictEqual(finished, true, 'should finish the span when the response body completes')
-          await traceReceived
         } finally {
           traceReceived.cancel()
         }
@@ -1041,12 +1151,11 @@ describe('Plugin', function () {
           },
         })
         const spanFinished = waitForFinish()
-        try {
-          await forceGarbageCollection()
-
+        const collected = forceGarbageCollection().then(() => {
           assert.strictEqual(responseRef.deref(), undefined, 'should not retain the abandoned response')
-          await socketClosed
-          await Promise.all([spanFinished, traceReceived])
+        })
+        try {
+          await Promise.all([collected, socketClosed, spanFinished, traceReceived])
           assert.strictEqual(finished, true, 'should finish the span when the response is collected')
           assert.strictEqual(finishResponse.status, 200)
           assert.strictEqual(finishResponse.headers.get('x-stream'), 'abandoned')
