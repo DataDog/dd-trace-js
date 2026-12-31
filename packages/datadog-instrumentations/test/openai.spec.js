@@ -122,10 +122,10 @@ function applyApiPromiseShim (hookCallbacks) {
   applyShim(hookCallbacks, 'core/api-promise', 'APIPromise', FakeAPIPromise)
 }
 
-function applyShim (hookCallbacks, filePath, targetClass, TargetClass) {
+function applyShim (hookCallbacks, filePath, targetClass, TargetClass, version = '7.80.0') {
   for (const { spec, hook } of hookCallbacks) {
     if (spec.file === `${filePath}.js`) {
-      hook({ [targetClass]: TargetClass })
+      hook({ [targetClass]: TargetClass }, version)
       return
     }
   }
@@ -259,6 +259,75 @@ describe('openai interception', () => {
           apmChannel.unsubscribe(apmHandlers)
           unsubscribe()
         })
+    })
+
+    it('finishes the trace when older SDKs tee a stream through the private iterator', async () => {
+      class LegacyCompletions extends FakeChatCompletions {}
+      applyShim(hookCallbacks, 'resources/chat/completions', 'Completions', LegacyCompletions, '7.79.0')
+      const completions = new LegacyCompletions()
+      completions._client = Completions.prototype._client
+      const stream = new FakeStream([])
+      stream.tee = () => {
+        const iterator = stream.iterator()
+        return [{ [Symbol.asyncIterator]: () => iterator }]
+      }
+      completions._nextApiPromise = new FakeAPIPromise(stream)
+      const apm = tracingChannel('apm:openai:request')
+      const ends = []
+      const handlers = { start () {}, asyncEnd (ctx) { ends.push(ctx) } }
+      apm.subscribe(handlers)
+      try {
+        const result = await completions.create({ stream: true })
+        await readAll(result.tee()[0])
+        assert.strictEqual(ends.length, 1)
+      } finally {
+        apm.unsubscribe(handlers)
+      }
+    })
+
+    it('traces normalized chat chunks when the SDK bypasses the private iterator', async () => {
+      const chunks = [{ choices: [{ index: 0, delta: { content: 'Hello' } }] }]
+      const stream = new FakeStream([])
+      stream[Symbol.asyncIterator] = new FakeStream(chunks).iterator
+      const completions = new Completions()
+      completions._nextApiPromise = new FakeAPIPromise(stream)
+      const apm = tracingChannel('apm:openai:request')
+      const chunkChannel = channel('apm:openai:request:chunk')
+      const received = []
+      const ends = []
+      const handlers = { start () {}, asyncEnd (ctx) { ends.push(ctx) } }
+      const onChunk = ({ chunk, done }) => received.push({ chunk, done })
+      apm.subscribe(handlers)
+      chunkChannel.subscribe(onChunk)
+      try {
+        const result = await completions.create({ stream: true })
+        assert.strictEqual(result, stream)
+        assert.deepStrictEqual(await readAll(result), chunks)
+        assert.deepStrictEqual(received, [{ chunk: chunks[0], done: false }, { chunk: undefined, done: true }])
+        assert.strictEqual(ends.length, 1)
+      } finally {
+        chunkChannel.unsubscribe(onChunk)
+        apm.unsubscribe(handlers)
+      }
+    })
+
+    it('finishes the trace and preserves a normalized chat stream error', async () => {
+      const error = new Error('stream failed')
+      const stream = new FakeStream([])
+      stream[Symbol.asyncIterator] = () => ({ next: () => Promise.reject(error) })
+      const completions = new Completions()
+      completions._nextApiPromise = new FakeAPIPromise(stream)
+      const apm = tracingChannel('apm:openai:request')
+      const errors = []
+      const handlers = { start () {}, asyncEnd (ctx) { errors.push(ctx.error) } }
+      apm.subscribe(handlers)
+      try {
+        const result = await completions.create({ stream: true })
+        await assert.rejects(readAll(result), candidate => candidate === error)
+        assert.deepStrictEqual(errors, [error])
+      } finally {
+        apm.unsubscribe(handlers)
+      }
     })
 
     it('publishes streamed calls to an interceptor without changing the stream', () => {
