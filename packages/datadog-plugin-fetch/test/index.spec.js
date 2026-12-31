@@ -16,6 +16,7 @@ const HTTP_REQUEST_HEADERS = tags.HTTP_REQUEST_HEADERS
 const HTTP_RESPONSE_HEADERS = tags.HTTP_RESPONSE_HEADERS
 
 const SERVICE_NAME = 'test'
+const undiciMajor = Number.parseInt(process.versions.undici ?? '0', 10)
 
 describe('Plugin', function () {
   this.timeout(0)
@@ -742,16 +743,19 @@ describe('Plugin', function () {
 
     describe('response body lifecycle', () => {
       let finished
+      let finishResponse
       let onFinish
 
       beforeEach(() => {
         finished = false
+        finishResponse = undefined
         onFinish = undefined
 
         return agent.load('fetch', {
           hooks: {
-            request () {
+            request (span, req, res) {
               finished = true
+              finishResponse = res
               onFinish?.()
             },
           },
@@ -772,6 +776,15 @@ describe('Plugin', function () {
 
       function waitForFinish () {
         return new Promise(resolve => { onFinish = resolve })
+      }
+
+      async function forceGarbageCollection () {
+        // WeakRef.deref() keeps its target alive for the rest of the current job, so collect without dereferencing
+        // and yield between collections.
+        for (let i = 0; i < 5; i++) {
+          globalThis.gc()
+          await new Promise(resolve => setImmediate(resolve))
+        }
       }
 
       async function startStream (app) {
@@ -990,6 +1003,53 @@ describe('Plugin', function () {
           assert.strictEqual(await body, 'firstlast')
           assert.strictEqual(finished, true, 'should finish the span when the response body completes')
           await traceReceived
+        } finally {
+          traceReceived.cancel()
+        }
+      })
+
+      it('should release an abandoned response and finish its span', async function () {
+        // Undici 5 does not register response streams for finalization, so Node 18 cannot collect them.
+        if (typeof globalThis.gc !== 'function' || undiciMajor < 6) this.skip()
+        this.timeout(5000)
+
+        let resolveSocketClosed
+        const socketClosed = new Promise(resolve => { resolveSocketClosed = resolve })
+
+        const app = express()
+
+        app.get('/stream', (req, res) => {
+          req.socket.once('close', resolveSocketClosed)
+          res.setHeader('x-stream', 'abandoned')
+          res.write('first')
+        })
+
+        const url = await listen(app)
+
+        const responseRef = await (async () => {
+          const res = await fetch(`${url}/stream`)
+          return new WeakRef(res)
+        })()
+
+        assert.strictEqual(finished, false, 'should keep the span open after headers')
+
+        const traceReceived = agent.assertFirstTraceSpan({
+          error: 0,
+          meta: {
+            component: 'fetch',
+            'http.status_code': '200',
+          },
+        })
+        const spanFinished = waitForFinish()
+        try {
+          await forceGarbageCollection()
+
+          assert.strictEqual(responseRef.deref(), undefined, 'should not retain the abandoned response')
+          await socketClosed
+          await Promise.all([spanFinished, traceReceived])
+          assert.strictEqual(finished, true, 'should finish the span when the response is collected')
+          assert.strictEqual(finishResponse.status, 200)
+          assert.strictEqual(finishResponse.headers.get('x-stream'), 'abandoned')
         } finally {
           traceReceived.cancel()
         }

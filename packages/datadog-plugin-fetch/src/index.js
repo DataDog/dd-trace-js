@@ -11,10 +11,21 @@ const legacyStorage = storage('legacy')
  * @property {import('../../..').Span} span
  * @property {boolean} [skipUndici]
  *
+ * @typedef {object} FetchResponseSnapshot
+ * @property {number} status
+ * @property {string} statusText
+ * @property {boolean} ok
+ * @property {string} url
+ * @property {boolean} redirected
+ * @property {string} type
+ * @property {Headers} headers
+ *
  * @typedef {object} FetchContext
  * @property {FetchStore} currentStore
  * @property {unknown} [error]
  * @property {FetchCall} [nativeCall]
+ * @property {unknown} [res]
+ * @property {WeakRef<Response>} [responseRef]
  * @property {unknown} [result]
  * @property {import('../../..').Span} span
  * @property {FetchCall} [waitingForCall]
@@ -23,7 +34,7 @@ const legacyStorage = storage('legacy')
  * @property {FetchContext} ctx
  * @property {boolean} done
  * @property {boolean} finished
- * @property {Error} [error]
+ * @property {Error | string} [error]
  *
  * @typedef {object} FetchRequest
  * @property {string} [method]
@@ -33,8 +44,10 @@ const legacyStorage = storage('legacy')
  *
  * @typedef {object} FetchRequestErrorEvent
  * @property {FetchRequest} [request]
- * @property {Error} [error]
+ * @property {Error | string} [error]
  */
+
+const ABANDONED_RESPONSE_ERROR = 'Response object has been garbage collected'
 
 class FetchPlugin extends HttpClientPlugin {
   static id = 'fetch'
@@ -43,8 +56,12 @@ class FetchPlugin extends HttpClientPlugin {
   #callsByStore
   #callsByRequest
 
-  constructor (...args) {
-    super(...args)
+  /**
+   * @param {object} tracer Tracer instance or wrapper containing it under `_tracer`.
+   * @param {import('../../dd-trace/src/config/config-base')} tracerConfig Global tracer configuration object.
+   */
+  constructor (tracer, tracerConfig) {
+    super(tracer, tracerConfig)
 
     // fetch() resolves when the response headers arrive, before the body has been read. Native undici
     // diagnostics report when the underlying request finishes, so the span can cover the response body.
@@ -95,18 +112,33 @@ class FetchPlugin extends HttpClientPlugin {
   }
 
   asyncEnd (ctx) {
-    ctx.res = ctx.result
+    const res = ctx.result
     // The request is already selected once fetch() settles, so late diagnostic events don't need this lookup.
     this.#callsByStore.delete(ctx.currentStore)
 
     // A rejected fetch ends here. A fulfilled one may still be receiving its response body.
-    if (ctx.error) return this.finish(ctx)
+    if (ctx.error) {
+      ctx.res = res
+      return this.finish(ctx)
+    }
 
     const call = ctx.nativeCall
     // Some fetch implementations and older runtimes do not emit undici diagnostics. Keep ending at the headers there.
-    if (!call) return this.finish(ctx)
+    if (!call) {
+      ctx.res = res
+      return this.finish(ctx)
+    }
 
-    if (call.done) return this.#finishNativeCall(call)
+    if (call.done) {
+      ctx.res = res
+      return this.#finishNativeCall(call)
+    }
+
+    // The caller may drop an unread response while its body is still streaming. Keep only lightweight metadata and
+    // a weak reference so the abandoned response can be collected and undici can cancel its request.
+    ctx.res = snapshotResponse(res)
+    ctx.responseRef = createResponseRef(res)
+    ctx.result = undefined
     ctx.waitingForCall = call
   }
 
@@ -144,7 +176,7 @@ class FetchPlugin extends HttpClientPlugin {
 
   /**
    * @param {FetchRequest} [request]
-   * @param {Error} [error]
+   * @param {Error | string} [error]
    */
   #onNativeRequestFinished (request, error) {
     if (!request) return
@@ -173,13 +205,53 @@ class FetchPlugin extends HttpClientPlugin {
     // processors.
     legacyStorage.run(ctx.currentStore, () => {
       // Cancelling a response body is user-initiated, like aborting fetch, so it is not recorded as an error.
-      if (error && error.name !== 'AbortError') {
+      // Undici also takes this path when it cancels an abandoned response after garbage collection.
+      if (error && !isCancellation(error)) {
         ctx.span.setTag('error', error)
       }
+
+      const res = ctx.responseRef?.deref()
+      if (res) ctx.res = res
 
       this.finish(ctx)
     })
   }
+}
+
+/**
+ * @param {unknown} error
+ */
+function isCancellation (error) {
+  return error === ABANDONED_RESPONSE_ERROR ||
+    (error !== null && typeof error === 'object' && /** @type {{ name?: string }} */ (error).name === 'AbortError')
+}
+
+/**
+ * @param {unknown} res
+ * @returns {unknown}
+ */
+function snapshotResponse (res) {
+  if (!res || typeof res !== 'object') return res
+
+  const response = /** @type {Response} */ (res)
+  return {
+    status: response.status,
+    statusText: response.statusText,
+    ok: response.ok,
+    url: response.url,
+    redirected: response.redirected,
+    type: response.type,
+    headers: response.headers,
+  }
+}
+
+/**
+ * @param {unknown} res
+ */
+function createResponseRef (res) {
+  if (!res || (typeof res !== 'object' && typeof res !== 'function')) return
+
+  return new WeakRef(/** @type {Response} */ (res))
 }
 
 module.exports = FetchPlugin
