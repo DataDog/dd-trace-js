@@ -611,6 +611,14 @@
         "default": null
       }
     ],
+    "_DD_APPSEC_SCA_CVE_FILE": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null,
+        "description": "Internal: Path to a file that replaces the bundled Runtime SCA CVE data."
+      }
+    ],
     "DD_APPSEC_SCA_ENABLED": [
       {
         "implementation": "B",
