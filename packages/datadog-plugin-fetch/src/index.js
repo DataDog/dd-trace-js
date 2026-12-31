@@ -244,6 +244,13 @@ function isCancellation (ctx, error) {
     }
   }
 
+  // A SocketError (server disconnect / network failure) is a failed request, not cancellation, even when one
+  // exposed branch of a teed response body has been closed by the caller. Determine cancellation from the shared
+  // request state rather than the state of one response branch.
+  if (error !== null && typeof error === 'object' && /** @type {{ name?: string }} */ (error).name === 'SocketError') {
+    return false
+  }
+
   const body = ctx.responseRef?.deref()?.body
   if (!body) return false
 
