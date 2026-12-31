@@ -235,6 +235,43 @@ describe('rewriter Runtime SCA targets', () => {
     assert.deepStrictEqual(failures, [])
   })
 
+  it('publishes from every definition of a vulnerable function, not only the first one in the file', () => {
+    const failures = record('dd-trace:sca:rewrite:failed')
+    const names = ['declared', 'variable', 'object.assigned', 'Legacy.read', 'Model.update']
+    const rewriter = createRewriter([advisory(names)])
+    const code = [
+      'const fallback = false',
+      'function scope () {',
+      '  function declared () {}',
+      '  function Model () {}',
+      '}',
+      'function declared (value) { return value }',
+      'let variable',
+      'if (fallback) { variable = () => 0 } else { variable = value => value }',
+      'const object = {}',
+      'object.assigned = () => 0',
+      'object.assigned = value => value',
+      'function Legacy () {}',
+      'if (fallback) { Legacy.prototype.read = () => 0 } else { Legacy.prototype.read = value => value }',
+      'class Model {',
+      '  static update () { return 0 }',
+      '  update (value) { return value }',
+      '}',
+      'module.exports = { declared, variable, object, Legacy, Model }',
+    ].join('\n')
+    const { declared, variable, object, Legacy, Model } = load(rewriter.rewrite(code, filename, 'commonjs'))
+    const entries = names.map(name => record(entryChannel(name)))
+
+    assert.strictEqual(declared(1), 1)
+    assert.strictEqual(variable(2), 2)
+    assert.strictEqual(object.assigned(3), 3)
+    assert.strictEqual(new Legacy().read(4), 4)
+    assert.strictEqual(new Model().update(5), 5)
+
+    assert.deepStrictEqual(entries.map(({ length }) => length), [1, 1, 1, 1, 1])
+    assert.deepStrictEqual(failures, [])
+  })
+
   it('leaves targets untouched when Runtime SCA is disabled', () => {
     process.env.DD_APPSEC_SCA_ENABLED = 'false'
     const rewriter = createRewriter([advisory(['declared'])])

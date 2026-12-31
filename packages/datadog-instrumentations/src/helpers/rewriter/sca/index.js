@@ -101,7 +101,11 @@ function createMatcher (dcModule) {
     if (publishEntry(state, node, parent, ancestry)) instrumentedEntries.add(state.channelName)
   }
 
-  return create(getScaInstrumentations().map(config => ({ ...config, transform })), dcModule)
+  return create(getScaInstrumentations().map(config => ({
+    ...config,
+    functionQuery: { ...config.functionQuery, index: null },
+    transform,
+  })), dcModule)
 }
 
 module.exports = { rewrite }
