@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "nodenext",
+    "lib": ["ES2020"],
+    "outDir": "./",
+    "rootDir": "./",
+    "sourceMap": true,
+    "declaration": false,
+    "strict": false,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "moduleResolution": "nodenext",
+    "types": ["node"],
+    "resolveJsonModule": true
+  },
+  "include": [
+    "*.mts"
+  ],
+  "exclude": [
+    "node_modules"
+  ]
+}
+

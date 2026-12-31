@@ -1,5 +1,5 @@
 import path from 'path'
-import { URL } from 'url'
+import { URL, fileURLToPath } from 'url'
 import { getName } from '../telemetry/verbosity.js'
 import { isDdTrace, isPrivateModule } from './filter.js'
 import constants from './constants.js'
@@ -47,7 +47,9 @@ export async function load (url, context, nextLoad) {
     } else {
       passes = [] // TODO: Re-enable Orchestrion when viable.
     }
-    const rewritten = rewriter.rewrite(result.source.toString(), url, passes)
+    // The rewriter only chains an existing source map when it gets a filesystem path.
+    const filename = url.startsWith('file://') ? fileURLToPath(url) : url
+    const rewritten = rewriter.rewrite(result.source.toString(), filename, passes)
 
     if (rewritten?.content) {
       result.source = rewritten.content || result.source
