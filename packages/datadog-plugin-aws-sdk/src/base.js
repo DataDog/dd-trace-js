@@ -104,7 +104,7 @@ class BaseAwsSdkPlugin extends ClientPlugin {
       }
       if (this.requestTags) this.requestTags.set(request, meta)
 
-      const span = this.startSpan(this.operationFromRequest(request), {
+      const span = this.startSpan(this.operationFromRequest(request, ctx.serviceIdentifier), {
         childOf,
         meta,
         service: this.serviceName(request),
@@ -214,8 +214,8 @@ class BaseAwsSdkPlugin extends ClientPlugin {
     // Optionally implemented by subclasses, for services where we're unable to inject trace context
   }
 
-  operationFromRequest (request) {
-    // can be overriden by subclasses
+  operationFromRequest (request, serviceIdentifier) {
+    // Subclasses can use the request and SDK service identifier to select a naming rule.
     return this.operationName({
       id: 'aws',
       type: 'web',

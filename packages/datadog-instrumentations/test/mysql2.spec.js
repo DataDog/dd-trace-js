@@ -355,6 +355,23 @@ describe('mysql2 instrumentation', () => {
             })
           })
         })
+
+        describe('without callback', () => {
+          it('should abort the query on abortController.abort()', (done) => {
+            startCh.subscribe(abort)
+
+            const commandExecute = connection.execute(sql)
+
+            commandExecute.on('error', (err) => {
+              assert.strictEqual(err.message, 'Test')
+              sinon.assert.notCalled(apmQueryStart)
+
+              if (!shouldEmitEndAfterQueryAbort) done()
+            })
+
+            commandExecute.on('end', () => done())
+          })
+        })
       })
     })
 
@@ -631,6 +648,23 @@ describe('mysql2 instrumentation', () => {
       })
 
       describe('Pool.prototype.execute', () => {
+        it('should release the connection after abortController.abort()', async () => {
+          const limitedPool = mysql2.createPool({ ...config, connectionLimit: 1, waitForConnections: false })
+          const execute = () => new Promise((resolve, reject) => {
+            limitedPool.execute(sql, error => error ? reject(error) : resolve())
+          })
+
+          try {
+            startCh.subscribe(abort)
+            await assert.rejects(execute(), { message: 'Test' })
+            startCh.unsubscribe(abort)
+
+            await execute()
+          } finally {
+            await new Promise(resolve => limitedPool.end(resolve))
+          }
+        })
+
         describe('with object as query', () => {
           describe('with callback', () => {
             it('should abort the query on abortController.abort()', (done) => {
@@ -808,6 +842,24 @@ describe('mysql2 instrumentation', () => {
       })
 
       describe('PoolNamespace.prototype.execute', () => {
+        it('should release the connection after abortController.abort()', async () => {
+          const limitedCluster = mysql2.createPoolCluster({ canRetry: false })
+          limitedCluster.add('clusterA', { ...config, connectionLimit: 1, waitForConnections: false })
+          const execute = () => new Promise((resolve, reject) => {
+            limitedCluster.of().execute(sql, error => error ? reject(error) : resolve())
+          })
+
+          try {
+            startCh.subscribe(abort)
+            await assert.rejects(execute(), { message: 'Test' })
+            startCh.unsubscribe(abort)
+
+            await execute()
+          } finally {
+            await new Promise(resolve => limitedCluster.end(resolve))
+          }
+        })
+
         describe('with string as query', () => {
           it('should abort the query on abortController.abort()', (done) => {
             startCh.subscribe(abort)

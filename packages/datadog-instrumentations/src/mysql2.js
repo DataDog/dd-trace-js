@@ -170,9 +170,18 @@ function wrapConnection (Connection, version) {
         this.addCommand = addCommand
       }
 
-      if (typeof result?.onResult === 'function') {
-        result.onResult(abortController.signal.reason)
-      }
+      // A pool releases the connection on the command's `end` event and listens for it only after this returns.
+      process.nextTick(() => {
+        if (typeof result.onResult === 'function') {
+          result.onResult(abortController.signal.reason)
+        } else {
+          result.emit('error', abortController.signal.reason)
+        }
+
+        if (shouldEmitEndAfterQueryAbort) {
+          result.emit('end')
+        }
+      })
 
       return result
     }

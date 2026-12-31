@@ -113,8 +113,13 @@ class OutboundPlugin extends TracingPlugin {
     this.tagPeerService(span)
 
     if (IS_SERVERLESS) {
-      const peerHostname = storage('peerServerless').getStore()?.peerHostname
-      if (peerHostname) span.setTag('peer.service', peerHostname)
+      const peerStore = storage('peerServerless').getStore()
+      if (peerStore?.peerHostname) {
+        span.setTag(PEER_SERVICE_KEY, peerStore.peerHostname)
+      } else if (peerStore?.peerServiceFallback && span.context().getTag(PEER_SERVICE_KEY) === undefined) {
+        span.setTag(PEER_SERVICE_KEY, peerStore.peerServiceFallback)
+        this.tagPeerService(span)
+      }
     }
 
     super.finish(...arguments)

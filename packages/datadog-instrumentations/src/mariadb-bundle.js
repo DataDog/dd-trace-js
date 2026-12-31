@@ -28,8 +28,7 @@ const emptyConnectionContext = { currentStore: {} }
 const emptyOptions = {}
 const wrappedClients = new WeakSet()
 const wrappedConnections = new WeakSet()
-/** @type {WeakMap<object, { sql: unknown }>} */
-const poolCommandSql = new WeakMap()
+const poolCommandSql = Symbol('mariadbPoolCommandSql')
 const wrappedPoolCommandMethods = new WeakSet()
 const poolSqlMethods = ['prepareExecute', 'batch', 'addCommand']
 const IMPORT_FILE_RESOURCE = 'IMPORT FILE'
@@ -176,11 +175,12 @@ function bindPoolCommandSql (ctx, args) {
   if (typeof ctx.sql !== 'string' || !ctx.sql) return
 
   const options = typeof args[0] === 'string' ? { sql: args[0] } : { ...args[0] }
-  poolCommandSql.set(options, ctx)
+  // Callback pools copy the options before sending SQL in MariaDB 3.5.6+.
+  options[poolCommandSql] = ctx
   args[0] = options
 }
 
-/** @typedef {{ sql: unknown, opts?: object }} PoolCommandParameters */
+/** @typedef {{ sql: unknown, opts?: { [poolCommandSql]?: { sql: unknown } } }} PoolCommandParameters */
 /** @typedef {{ sql: unknown, cmdParam: PoolCommandParameters }} QueuedPoolCommand */
 
 /**
@@ -192,9 +192,9 @@ function wrapPoolCommandSql (command, method) {
   /** @param {PoolCommandParameters | QueuedPoolCommand} parameter */
   function wrappedCommand (parameter) {
     const cmdParam = queued ? parameter.cmdParam : parameter
-    const ctx = poolCommandSql.get(cmdParam?.opts)
+    const ctx = cmdParam?.opts?.[poolCommandSql]
     if (ctx !== undefined) {
-      poolCommandSql.delete(cmdParam.opts)
+      delete cmdParam.opts[poolCommandSql]
       cmdParam.sql = ctx.sql
       if (queued) parameter.sql = ctx.sql
     }
