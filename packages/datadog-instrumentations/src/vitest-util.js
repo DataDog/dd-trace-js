@@ -1,6 +1,7 @@
 'use strict'
 
 const fs = require('node:fs')
+const path = require('node:path')
 
 const log = require('../../dd-trace/src/log')
 const {
@@ -40,6 +41,21 @@ const workerReportCoverageCh = channel('ci:vitest:worker-report:coverage')
 const workerReportLogsCh = channel('ci:vitest:worker-report:logs')
 const workerReportTelemetryCh = channel('ci:vitest:worker-report:telemetry')
 const codeCoverageReportCh = channel('ci:vitest:coverage-report')
+
+/**
+ * Checks whether a file belongs to the repository and is not a dependency.
+ *
+ * @param {string} filename
+ * @param {string} repositoryRoot
+ */
+function isFileInRepository (filename, repositoryRoot) {
+  const relativeFilename = path.relative(repositoryRoot, filename)
+  return relativeFilename !== '..' &&
+    !relativeFilename.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relativeFilename) &&
+    !relativeFilename.startsWith(`node_modules${path.sep}`) &&
+    !relativeFilename.includes(`${path.sep}node_modules${path.sep}`)
+}
 
 /**
  * Resolves a path without failing Test Optimization when the path is unavailable.
@@ -333,6 +349,7 @@ module.exports = {
   workerReportLogsCh,
   workerReportTelemetryCh,
   codeCoverageReportCh,
+  isFileInRepository,
   realpath,
   findExportByName,
   getTestRunnerExport,
