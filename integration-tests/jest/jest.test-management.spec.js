@@ -396,11 +396,12 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
       })
       let output = ''
       childProcess.stderr.on('data', chunk => { output += chunk })
-      const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), eventsPromise]).catch(error => {
+      const [[exitCode]] = await Promise.all([once(childProcess, 'close'), eventsPromise]).catch(error => {
         error.message += `\nJest output:\n${output}`
         throw error
       })
       assert.strictEqual(exitCode, expectedExit, output)
+      return output
     }
 
     for (const annotated of [false, true]) {
@@ -658,6 +659,24 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         assert.strictEqual(sessions[1].content.meta[TEST_STATUS], 'fail')
       }, { RUN_JEST_TWICE: '1' })
     })
+
+    for (const [annotation, expectedExit] of [['preventFailureSuppression', 1], ['noAutoRetry', 0]]) {
+      it(`keeps ${annotation} after Jest releases the test function`, async () => {
+        receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 2 } })
+        // Attempt to Fix overrides quarantine, so only `noAutoRetry` leaves the failure quarantined.
+        setProperties('test-exclusions-released', ['released failure', 'released skipped'],
+          { quarantined: true, attempt_to_fix: annotation === 'noAutoRetry' })
+        const output = await runExclusions('test-exclusions-released', expectedExit, (spans, events) => {
+          assert.deepStrictEqual(spans.map(span => span.meta[TEST_STATUS]).sort(), ['fail', 'skip'])
+          const session = events.find(event => event.type === 'test_session_end')
+          assert.strictEqual(session.content.meta[TEST_STATUS], expectedExit ? 'fail' : 'pass')
+        }, {
+          CUSTOM_TEST_ENVIRONMENT: './ci-visibility/jest-environment-release-test-functions.js',
+          EXCLUSIONS_ANNOTATION: annotation,
+        })
+        assert.doesNotMatch(output, /Attempt to fix/)
+      })
+    }
 
     it('preserves only/skip modifiers and parameterized done callbacks', async () => {
       receiver.setSettings({ flaky_test_retries_enabled: true, test_management: { enabled: true } })
