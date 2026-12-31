@@ -1077,7 +1077,7 @@ describe('encode', () => {
         { name: 'Something went so wrong', time_unix_nano: 1000000 },
         {
           name: 'I can sing!!! acbdefggnmdfsdv k 2e2ev;!|=xxx',
-          time_unix_nano: 1633023102000000,
+          time_unix_nano: 1633023102000000n,
           attributes: {
             emotion: { type: 0, string_value: 'happy' },
             idol: { type: 1, bool_value: false },
@@ -1128,11 +1128,11 @@ describe('encode', () => {
       const formattedTopLevelEvent = [
         {
           name: 'I can sing!!! acbdefggnmdfsdv k 2e2ev;!|=xxx',
-          time_unix_nano: 1633023102000000,
+          time_unix_nano: 1633023102000000n,
         },
         {
           name: 'I can sing!!!',
-          time_unix_nano: 1633023102000000,
+          time_unix_nano: 1633023102000000n,
           attributes: { array: { type: 4, array_value: { values: [{ type: 0, string_value: 'valid_value' }] } } },
         },
       ]
@@ -1234,6 +1234,49 @@ describe('encode', () => {
           attributes: { mood: { type: 0, string_value: 'happy' } },
         },
       ])
+    })
+
+    describe('time_unix_nano msgpack wire encoding', () => {
+      // fixstr(14) + 'time_unix_nano' — unique in the encoded span payload so
+      // the byte immediately following it is the value's msgpack type prefix.
+      const EVENT_TIME_KEY_BYTES = Buffer.concat([
+        Buffer.from([0xA0 | Buffer.byteLength('time_unix_nano')]),
+        Buffer.from('time_unix_nano', 'utf8'),
+      ])
+
+      /**
+       * @param {unknown} startTime
+       */
+      function encodeEventTime (startTime) {
+        data[0].span_events = [{ name: 'span.event', startTime }]
+        encoder.encode(data)
+        const buffer = encoder.makePayload()
+        const keyOffset = buffer.indexOf(EVENT_TIME_KEY_BYTES)
+        assert.notStrictEqual(keyOffset, -1, 'time_unix_nano key not found in payload')
+        const prefix = buffer[keyOffset + EVENT_TIME_KEY_BYTES.length]
+        const decoded = msgpack.decode(buffer, { useBigInt64: true })[0][0].span_events[0].time_unix_nano
+        return { prefix, decoded }
+      }
+
+      const wireCases = [
+        {
+          label: 'epoch ms as uint64',
+          startTime: 1797969181281,
+          prefix: 0xCF,
+          // Nearest float64 to 1797969181281000000.
+          expected: 1797969181280999936n,
+        },
+        { label: 'negative startTime clamped to 0', startTime: -5, prefix: 0x00, expected: 0 },
+        { label: 'NaN startTime as uint64 0', startTime: Number.NaN, prefix: 0xCF, expected: 0n },
+      ]
+
+      for (const testCase of wireCases) {
+        it(`encodes ${testCase.label}`, () => {
+          const { prefix, decoded } = encodeEventTime(testCase.startTime)
+          assert.strictEqual(prefix, testCase.prefix)
+          assert.strictEqual(decoded, testCase.expected)
+        })
+      }
     })
   })
 })
