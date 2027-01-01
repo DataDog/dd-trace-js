@@ -30,7 +30,7 @@ const legacyStorage = storage('legacy')
  * @property {FetchCall} [nativeCall]
  * @property {unknown} [res]
  * @property {WeakRef<Response>} [responseRef]
- * @property {unknown} [responseBody]
+ * @property {WeakRef<import('node:stream').Readable>} [responseBodyRef]
  * @property {unknown} [result]
  * @property {AbortSignal | null} [signal]
  * @property {import('../../..').Span} span
@@ -120,6 +120,7 @@ class FetchPlugin extends HttpClientPlugin {
       // reason whose terminal undici event is delayed behind another response).
       if (ctx.nativeCall) {
         this.#callsByRequest.delete(ctx.nativeCall)
+        ctx.nativeCall.ctx = undefined
         ctx.nativeCall = undefined
       }
       return
@@ -155,9 +156,10 @@ class FetchPlugin extends HttpClientPlugin {
     // a weak reference so the abandoned response can be collected and undici can cancel its request.
     ctx.res = snapshotResponse(res)
     ctx.responseRef = createResponseRef(res)
-    // Keep a strong reference to the response body so cancellation can be detected
-    // even after the public Response is released and its WeakRef clears.
-    ctx.responseBody = res.body
+    // Keep a weak reference to the response body so cancellation can be detected
+    // even after the public Response is released and its WeakRef clears. Using a
+    // WeakRef (not a strong reference) avoids retaining the body beyond the fetch.
+    ctx.responseBodyRef = res.body ? new WeakRef(res.body) : undefined
     ctx.result = undefined
     ctx.waitingForCall = call
   }
@@ -265,10 +267,10 @@ function isCancellation (ctx, error) {
     return false
   }
 
-  // Use the strong body reference first so cancellation can be detected after the public
-  // Response is released and its WeakRef clears. Fall back to the weak reference for
+  // Use the weak body reference first so cancellation can be detected after the public
+  // Response is released and its WeakRef clears. Fall back to the response's WeakRef for
   // responses that are still reachable.
-  const body = ctx.responseBody ?? ctx.responseRef?.deref()?.body
+  const body = ctx.responseBodyRef?.deref() ?? ctx.responseRef?.deref()?.body
   if (!body) return false
 
   // A caller-cancelled response stream is already closed when undici aborts its request. A network failure leaves the
