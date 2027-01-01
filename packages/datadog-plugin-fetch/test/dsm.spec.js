@@ -2,10 +2,12 @@
 
 const assert = require('node:assert/strict')
 
+const { channel } = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const sinon = require('sinon')
 
 const { storage } = require('../../datadog-core')
+const { getDataStreamsContext } = require('../../dd-trace/src/datastreams/context')
 const { DsmPathwayCodec } = require('../../dd-trace/src/datastreams/pathway')
 const { DataStreamsProcessor } = require('../../dd-trace/src/datastreams/processor')
 const agent = require('../../dd-trace/test/plugins/agent')
@@ -128,13 +130,27 @@ describe('Plugin', () => {
             res.end()
           })
 
-          await fetch(port)
+          // The completion hook can run in the caller's scope.
+          const start = channel('tracing:apm:fetch:request:start')
+          let requestPathway
+          function onStart () {
+            requestPathway = getDataStreamsContext()
+          }
+
+          start.subscribe(onStart)
+          try {
+            await fetch(port)
+          } finally {
+            start.unsubscribe(onStart)
+          }
 
           const outs = checkpoints('out', 1)
           const ins = checkpoints('in', 1)
           assert.deepStrictEqual(outs[0].edgeTags, ['direction:out', 'type:http'])
           assert.strictEqual(hashOf(outs[0].parentHash), '0')
           assert.strictEqual(hashOf(outs[0].hash), JAVA.serviceAHttpOutRoot)
+          assert.deepStrictEqual(requestPathway?.hash, outs[0].hash)
+          assert.strictEqual(getDataStreamsContext(), null)
           assert.strictEqual(hashOf(decodedHeader(downstreamHeaders).hash), JAVA.serviceAHttpOutRoot)
           assert.strictEqual(hashOf(ins[0].parentHash), JAVA.serviceAHttpOutRoot)
         })

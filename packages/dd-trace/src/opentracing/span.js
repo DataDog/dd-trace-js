@@ -45,6 +45,8 @@ const startCh = channel('dd-trace:span:start')
 const finishCh = channel('dd-trace:span:finish')
 const tagsUpdateCh = channel('dd-trace:span:tags:update')
 
+const legacyStorage = storage('legacy')
+
 // Module-scope so we don't allocate a fresh recursive closure on every
 // `addLink` / `addEvent`.
 /**
@@ -101,7 +103,7 @@ class DatadogSpan {
     this._debug = debug
     this._processor = processor
     this._prioritySampler = prioritySampler
-    this._store = storage('legacy').getHandle()
+    this._store = legacyStorage.capture()
     this._duration = undefined
 
     this._events = []

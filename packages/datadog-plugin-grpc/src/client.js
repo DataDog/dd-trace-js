@@ -1,9 +1,12 @@
 'use strict'
 
 const { storage } = require('../../datadog-core')
+const { createLegacyScope } = require('../../datadog-core/src/legacy-scope')
 const ClientPlugin = require('../../dd-trace/src/plugins/client')
 const { TEXT_MAP } = require('../../../ext/formats')
 const { addMetadataTags, getFilter, getMethodMetadata } = require('./util')
+
+const legacyStorage = storage('legacy')
 
 class GrpcClientPlugin extends ClientPlugin {
   static id = 'grpc'
@@ -20,7 +23,7 @@ class GrpcClientPlugin extends ClientPlugin {
   }
 
   bindStart (message) {
-    const store = storage('legacy').getStore()
+    const store = legacyStorage.getActivation()
     const { metadata, path, type } = message
     const metadataFilter = this.config.metadataFilter
     const method = getMethodMetadata(path, type)
@@ -53,7 +56,7 @@ class GrpcClientPlugin extends ClientPlugin {
 
     message.span = span
     message.parentStore = store
-    message.currentStore = { ...store, span }
+    message.currentStore = createLegacyScope(store, span)
 
     return message.currentStore
   }

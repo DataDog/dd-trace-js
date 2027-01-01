@@ -2,6 +2,7 @@
 
 const HttpClientPlugin = require('../../datadog-plugin-http/src/client')
 const { storage } = require('../../datadog-core')
+const { getLegacyMetadata } = require('../../datadog-core/src/legacy-scope')
 const tags = require('../../../ext/tags')
 const formats = require('../../../ext/formats')
 const HTTP_HEADERS = formats.HTTP_HEADERS
@@ -52,8 +53,10 @@ class UndiciPlugin extends HttpClientPlugin {
   #onNativeRequestCreate ({ request }) {
     if (!request) return
 
-    const store = storage('legacy').getStore()
-    if (store?.skipUndici) return
+    const store = storage('legacy').getActivation()
+    if (getLegacyMetadata(store)?.skipUndici) {
+      return
+    }
 
     const { origin = '', path = '/' } = request
     const method = request.method?.toUpperCase() ?? 'GET'
@@ -229,10 +232,8 @@ class UndiciPlugin extends HttpClientPlugin {
 
     ctx.args = { options }
 
-    const store = super.bindStart(ctx)
-
-    // Undici 5.0 emits native diagnostics even though its fetch needs the legacy wrapper.
-    store.skipUndici = true
+    // Native Undici diagnostics also fire for fetch requests traced by this wrapper.
+    const store = super.bindStart(ctx, true)
 
     // Inject trace headers back into the request
     for (const name of Object.keys(options.headers)) {

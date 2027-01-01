@@ -53,11 +53,12 @@ class NextPlugin extends ServerPlugin {
 
   constructor (...args) {
     super(...args)
-    this.addBind('apm:next:request:background-revalidation', req => ({
-      ...storage('legacy').getStore(),
-      span: undefined,
-      backgroundRevalidationRequest: req,
-    }))
+    this.addBind('apm:next:request:background-revalidation', req => {
+      const store = storage('legacy').copyStore()
+      store.span = undefined
+      store.backgroundRevalidationRequest = req
+      return store
+    })
     this.addSub('apm:next:page:load', message => this.pageLoad(message))
     for (const operation of ['imageRequest', 'imageRequestWithMiddleware']) {
       const prefix = `tracing:orchestrion:next:${operation}`

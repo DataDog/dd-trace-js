@@ -397,16 +397,8 @@ function missingApiMember (ns) {
 // Install and detach one throwaway context, to establish that this process can
 // actually do it before any span depends on it.
 //
-// @datadog/pprof throws from enter() when it concludes AsyncContextFrame is not
-// active. It reaches that conclusion by its own feature detection, asking the
-// addon what is in the CPED slot during a `run()` — direct evidence about the
-// exact slot the out-of-process reader walks. `isACFActive` above tests the same
-// property through a weaker proxy: whether `run()` delegates to `enterWith()`,
-// which holds today but relies on unspecified dispatch that anything patching
-// `AsyncLocalStorage` can break. So the two can disagree, and pprof's answer is
-// the one that governs whether a record ever gets written. Its enter() can also
-// fail for reasons `isACFActive` says nothing about, such as an addon that
-// loaded but whose TLS block is unusable.
+// isACFActive identifies the tracer's storage backend. The profiler checks the
+// CPED slot the out-of-process reader uses and can also reject an unusable TLS block.
 //
 // Since our subscribers run inline with `storage.enterWith`, letting enter()
 // throw would put the exception in application code on the first span

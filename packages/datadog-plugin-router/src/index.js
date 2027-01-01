@@ -15,11 +15,8 @@ class RouterPlugin extends WebPlugin {
     super(...args)
 
     this.addSub(`apm:${this.constructor.id}:middleware:enter`, ({ req, name, route }) => {
-      // One ALS hop covers both the parent-span fallback (when no
-      // per-request context exists yet) and the `storeStack` push below.
-      // The previous shape paid an ALS read inside `#getStoreSpan` and a
-      // second one here for the saved-store push.
-      const store = storage('legacy').getStore()
+      // Keep the activation on the stack so enter() can copy metadata directly.
+      const store = storage('legacy').getActivation()
       let context = this.#contexts.get(req)
       let childOf
       if (context !== undefined) {
@@ -62,7 +59,12 @@ class RouterPlugin extends WebPlugin {
 
     this.addSub(`apm:${this.constructor.id}:middleware:exit`, ({ req }) => {
       const context = this.#contexts.get(req)
-      const savedStore = context && context.storeStack.pop()
+      // Tracing can start inside a middleware that skipped entry.
+      if (!context?.storeStack.length) {
+        return
+      }
+
+      const savedStore = context.storeStack.pop()
       const span = savedStore && savedStore.span
       this.enter(span, savedStore)
     })

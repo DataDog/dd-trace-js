@@ -120,7 +120,10 @@ class HttpServerPlugin extends ServerPlugin {
       // Without AsyncContextFrame this store stays on the connection's async resource, where the request's body
       // callbacks and the next request of a keep-alive connection run. They keep the request's other fields, such as
       // AppSec's request, but must not inherit its data streams context.
-      legacyStorage.enterWith({ ...legacyStorage.getStore(), span: undefined, dataStreamsContext: undefined })
+      const store = legacyStorage.copyStore()
+      store.span = undefined
+      store.dataStreamsContext = undefined
+      legacyStorage.enterWith(store)
     }
 
     if (context) {

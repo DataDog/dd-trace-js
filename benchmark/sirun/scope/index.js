@@ -11,12 +11,8 @@ const {
 
 const count = Number(OPERATIONS)
 
-// Build a span whose `_store` is a real legacy-storage handle, exactly as a span
-// created under an active parent captures one. activate() resolves the parent
-// store via `getStore(span._store)`; a plain-object handle misses the storage
-// WeakMap, so the per-hop parent-store copy never runs and the bench measures
-// only enterWith. The handle has to resolve to a populated store for the copy to
-// be exercised, so seed an active store first and capture its handle.
+// An async_hooks handle must resolve to a populated parent store so every hop
+// exercises the parent-store copy in addition to the storage transition.
 function makeSpan () {
   const { storage } = require('../../../packages/datadog-core')
   const legacyStorage = storage('legacy')

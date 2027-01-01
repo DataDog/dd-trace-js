@@ -178,7 +178,6 @@ class Span extends BridgeSpanBase {
     }
 
     this._parentTracer = parentTracer
-    this._context = context
     this.#otelName = spanName || this._ddSpan.context()._name
 
     // NOTE: Need to grab the value before setting it on the span because the

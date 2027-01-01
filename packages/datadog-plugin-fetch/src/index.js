@@ -16,10 +16,8 @@ class FetchPlugin extends HttpClientPlugin {
 
     ctx.args = { options }
 
-    const store = super.bindStart(ctx)
-
-    // Native undici diagnostics also fire for requests already traced by this wrapper.
-    store.skipUndici = true
+    // Native Undici diagnostics also fire for fetch requests traced by this wrapper.
+    const store = super.bindStart(ctx, true)
 
     for (const name in options.headers) {
       if (!req.headers.has(name)) {
