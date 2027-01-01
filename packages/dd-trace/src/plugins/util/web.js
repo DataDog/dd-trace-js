@@ -190,7 +190,8 @@ const web = {
 
     if (context) return context
 
-    context = req.stream && contexts.get(req.stream)
+    const owner = req.stream ?? req.cloudflare?.ctx
+    context = owner && contexts.get(owner)
 
     if (context) {
       contexts.set(req, context)
@@ -211,16 +212,19 @@ const web = {
     return context
   },
 
-  // Key an existing context on the underlying `Http2Stream` so a second request
-  // backed by the same stream resolves to it via the `req.stream` lookup in
-  // `patch`. Only a mixed HTTP/2 server (raw-stream + 'request' listeners) needs
-  // this: it creates the span from a throwaway stream adapter, then the
-  // compatibility layer synthesizes the real `Http2ServerRequest` off the same
-  // stream and must reuse the adapter's span rather than open an orphan context.
-  // Confined to that path so the common single-listener request pays no extra
+  // Key an existing context on the object that owns the request, so a second request
+  // with the same owner resolves to it via the owner lookup in `patch`. Two cases
+  // need this:
+  // - A mixed HTTP/2 server (raw-stream + 'request' listeners) creates the span from
+  //   a throwaway stream adapter, then the compatibility layer synthesizes the real
+  //   `Http2ServerRequest` off the same `Http2Stream` and must reuse the adapter's
+  //   span rather than open an orphan context.
+  // - A `node:http` server on Cloudflare Workers runs inside the fetch handler that
+  //   has the span. Both requests share the execution context of the invocation.
+  // Confined to those paths so the common single-listener request pays no extra
   // per-request map write.
-  linkContextToStream (stream, context) {
-    contexts.set(stream, context)
+  linkContext (owner, context) {
+    contexts.set(owner, context)
   },
 
   // Return the request root span.

@@ -5,6 +5,14 @@ const path = require('node:path')
 const { fileURLToPath } = require('node:url')
 
 const instrumentations = require('../datadog-instrumentations/src/helpers/instrumentations')
+const {
+  DIAGNOSTICS_CHANNEL_PATTERN,
+  MODULE_URL,
+  REPLACED_MODULE_PATTERN,
+  UNSUPPORTED_DEPENDENCY_PATTERN,
+  isWorkersBuild,
+  replaceModule,
+} = require('../datadog-instrumentations/src/helpers/bundler-cloudflare-workers')
 const { createEsmResolver, createEsmWrapper } = require('../datadog-instrumentations/src/helpers/bundler-esm-exports')
 const { getGitMetadataBanner, isESMFile } = require('../datadog-instrumentations/src/helpers/bundler-utils')
 const extractPackageAndModulePath = require('../datadog-instrumentations/src/helpers/extract-package-and-module-path')
@@ -71,6 +79,8 @@ for (const builtin of builtinModules) {
   builtins.add(`node:${builtin}`)
 }
 
+const BUILTIN_PATTERN = new RegExp(`^(?:node:.+|${[...builtinModules].join('|')})$`)
+
 // eslint-disable-next-line eslint-rules/eslint-process-env
 const DD_IAST_ENABLED = process.env.DD_IAST_ENABLED?.toLowerCase() === 'true' || process.env.DD_IAST_ENABLED === '1'
 const DD_BUNDLER_INJECT_GIT_METADATA = getValueFromEnvSources('DD_BUNDLER_INJECT_GIT_METADATA') !== false
@@ -86,6 +96,11 @@ function isESMBuild (build) {
 }
 
 module.exports.setup = function (build) {
+  const workersBuild = isWorkersBuild(build.initialOptions.conditions)
+  // As Wrangler does. Integrations tell some objects apart by the name of their class, and esbuild renames classes with
+  // the same name as another, even without minifying.
+  if (workersBuild) build.initialOptions.keepNames ??= true
+
   if (build.initialOptions.minify && !build.initialOptions.keepNames) {
     throw new Error(
       'Using --minify without --keep-names will break some dd-trace behavior. Refusing to bundle.'
@@ -103,6 +118,9 @@ module.exports.setup = function (build) {
   const externalPaths = getExternalPaths(externalModules, build.initialOptions.absWorkingDir)
   const allPackagesExternal = build.initialOptions.packages === 'external'
   const aliases = Object.keys(build.initialOptions.alias || {})
+  // A plugin result bypasses the aliases.
+  const isAliased = (/** @type {string} */ specifier) =>
+    aliases.some(alias => specifier === alias || specifier.startsWith(`${alias}/`))
   build.initialOptions.banner ??= {}
   build.initialOptions.banner.js ??= ''
   if (DD_IAST_ENABLED) {
@@ -112,7 +130,10 @@ module.exports.setup = function (build) {
 ${build.initialOptions.banner.js}`
   }
 
+  if (workersBuild) configureWorkersBuild(build)
+
   const esmBuild = isESMBuild(build)
+  const moduleUrl = workersBuild ? MODULE_URL : 'import.meta.url'
   if (
     esmBuild &&
     !build.initialOptions.banner.js.includes('import { createRequire as $dd_createRequire } from \'module\'')
@@ -120,8 +141,8 @@ ${build.initialOptions.banner.js}`
     build.initialOptions.banner.js = `import { createRequire as $dd_createRequire } from 'module';
 import { fileURLToPath as $dd_fileURLToPath } from 'url';
 import { dirname as $dd_dirname } from 'path';
-globalThis.require ??= $dd_createRequire(import.meta.url);
-globalThis.__filename ??= $dd_fileURLToPath(import.meta.url);
+globalThis.require ??= $dd_createRequire(${moduleUrl});
+globalThis.__filename ??= $dd_fileURLToPath(${moduleUrl});
 globalThis.__dirname ??= $dd_dirname(globalThis.__filename);
 ${build.initialOptions.banner.js}`
   }
@@ -214,7 +235,7 @@ ${build.initialOptions.banner.js}`
       !allPackagesExternal &&
       !isExternalSpecifier(args.path, externalModules) &&
       !isExternalPath(fullPathToModule, externalPaths) &&
-      !aliases.some(alias => args.path === alias || args.path.startsWith(`${alias}/`))
+      !isAliased(args.path)
     ) {
       // A plugin result bypasses esbuild's own resolution, so keep the metadata that lets it drop unused imports.
       return hasNoSideEffects(extracted.pkgJson)
@@ -307,6 +328,14 @@ ${build.initialOptions.banner.js}`
       }
     }
   })
+
+  if (workersBuild) {
+    // The ones left by the handler above, which wraps those the tracer instruments. The `external` option would also
+    // match npm packages imported with a trailing slash, like `punycode/`.
+    build.onResolve({ filter: BUILTIN_PATTERN }, ({ path }) => {
+      if (!isAliased(path)) return { path, external: true, sideEffects: false }
+    })
+  }
 
   build.onLoad({ filter: /.*/ }, async args => {
     if (args.pluginData?.pkgOfInterest) {
@@ -439,6 +468,22 @@ ${fileCode}
       }
     }
   })
+}
+
+/**
+ * @param {import('esbuild').PluginBuild} build
+ */
+function configureWorkersBuild (build) {
+  // Modules of the runtime.
+  build.onResolve({ filter: /^cloudflare:/ }, ({ path }) => ({ path, external: true }))
+  build.onResolve({ filter: UNSUPPORTED_DEPENDENCY_PATTERN }, ({ path }) => ({ path, external: true }))
+  build.onResolve({ filter: DIAGNOSTICS_CHANNEL_PATTERN }, ({ importer }) => {
+    const { pkg } = extractPackageAndModulePath(importer)
+    if (Object.hasOwn(instrumentations, pkg) || isRewriteTargetName(pkg)) return { path: DC_MODULE }
+  })
+  build.onLoad({ filter: REPLACED_MODULE_PATTERN }, ({ path }) => ({
+    contents: replaceModule(path, fs.readFileSync(path, 'utf8')),
+  }))
 }
 
 function hasNoSideEffects (pkgJsonPath) {

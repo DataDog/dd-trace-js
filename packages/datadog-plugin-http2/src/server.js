@@ -49,7 +49,7 @@ class Http2ServerPlugin extends ServerPlugin {
     // A mixed server adopts the real request off this stream later; key the
     // context on the stream now so that lookup resolves. Skipped for the common
     // single-listener request, which never adopts.
-    if (ctx.adoptable) web.linkContextToStream(req.stream, context)
+    if (ctx.adoptable) web.linkContext(req.stream, context)
 
     instrumentWriteHead(context)
 

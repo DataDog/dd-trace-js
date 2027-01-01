@@ -1,7 +1,7 @@
 'use strict'
 
 const shimmer = require('../../datadog-shimmer')
-const { addHook, channel, createErrorPublisher } = require('./helpers/instrument')
+const { addHook, channel, createErrorPublisher, keepEnteredStore } = require('./helpers/instrument')
 
 const enterChannel = channel('apm:connect:middleware:enter')
 const exitChannel = channel('apm:connect:middleware:exit')
@@ -59,6 +59,7 @@ function wrapLayerHandle (layer) {
   if (typeof layer.handle !== 'function') return layer.handle
 
   const original = layer.handle
+  const run = keepEnteredStore(original)
 
   return shimmer.wrapFunction(original, original => function (...args) {
     if (!enterChannel.hasSubscribers) return original.apply(this, args)
@@ -77,7 +78,7 @@ function wrapLayerHandle (layer) {
     enterChannel.publish({ name, req, route })
 
     try {
-      return original.apply(this, args)
+      return run.apply(this, args)
     } catch (error) {
       publishError({ req, error })
       nextChannel.publish({ req })

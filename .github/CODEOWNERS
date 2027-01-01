@@ -65,6 +65,7 @@
 /.agents/skills/serverless-integrations/ @DataDog/apm-serverless
 /.claude/skills/serverless-integrations @DataDog/apm-serverless
 /.cursor/skills/serverless-integrations @DataDog/apm-serverless
+/cloudflare/ @DataDog/apm-serverless
 /packages/dd-trace/src/lambda/ @DataDog/serverless-aws @DataDog/apm-serverless
 /packages/dd-trace/src/azure_metadata.js @DataDog/apm-serverless
 /packages/dd-trace/src/serverless.js @DataDog/apm-serverless

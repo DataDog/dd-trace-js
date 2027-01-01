@@ -1,13 +1,15 @@
 'use strict'
 
 const { setTimeout } = require('node:timers')
+const { pathToFileURL } = require('node:url')
 const path = require('path')
 
+const { IS_CLOUDFLARE_WORKERS } = require('../../../datadog-core/src/cloudflare-workers')
 const iitm = require('../../../dd-trace/src/iitm')
 const ritm = require('../../../dd-trace/src/ritm')
 const log = require('../../../dd-trace/src/log')
 const requirePackageJson = require('../../../dd-trace/src/require-package-json')
-const { isNodeBuiltinModuleName } = require('./shared-utils')
+const { BUNDLED_VERSIONS, isNodeBuiltinModuleName } = require('./shared-utils')
 
 const VERSION_CACHE_IDLE_TIMEOUT_MS = 1000
 // The experimental Bun ESM/CJS instrumentation loads the CommonJS files of instrumented packages itself.
@@ -26,6 +28,15 @@ function getVersion (moduleBaseDir) {
   // moduleBaseDir. Use the Electron version for version checks when available, otherwise fall back
   // to the Node.js version.
   return process.versions?.electron ?? process.version
+}
+
+/**
+ * @param {string|undefined} moduleBaseDir
+ * @returns {string|undefined}
+ */
+function getBundledVersion (moduleBaseDir) {
+  const versions = globalThis[BUNDLED_VERSIONS]
+  if (versions && moduleBaseDir) return versions[pathToFileURL(moduleBaseDir).href]
 }
 
 /**
@@ -162,9 +173,20 @@ function Hook (modules, hookOptions, onrequire) {
     return newExports
   }
 
-  if (isRequireHookEnabled) this._ritmHook = ritm(modules, {}, safeHook)
+  if (IS_CLOUDFLARE_WORKERS) {
+    // There is no `require` to hook. Builtins are part of the runtime and can be hooked right away, while bundled
+    // packages announce themselves to `bundler-register.js` and `iitm`.
+    for (const name of modules) {
+      if (!isNodeBuiltinModuleName(name)) continue
+      // eslint-disable-next-line n/no-unsupported-features/node-builtins -- Workers have it.
+      const builtin = process.getBuiltinModule(name)
+      if (builtin) safeHook(builtin, name)
+    }
+  } else if (isRequireHookEnabled) {
+    this._ritmHook = ritm(modules, {}, safeHook)
+  }
   this._iitmHook = iitm(modules, hookOptions, (moduleExports, moduleName, moduleBaseDir) => {
-    return safeHook(moduleExports, moduleName, moduleBaseDir, null, true)
+    return safeHook(moduleExports, moduleName, moduleBaseDir, getBundledVersion(moduleBaseDir), true)
   })
 }
 

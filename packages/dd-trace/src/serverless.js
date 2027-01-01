@@ -1,5 +1,6 @@
 'use strict'
 
+const { IS_CLOUDFLARE_WORKERS } = require('../../datadog-core/src/cloudflare-workers')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('./config/helper')
 
 const IS_AWS_LAMBDA = getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') !== undefined
@@ -50,7 +51,7 @@ function isInServerlessEnvironment () {
   const isGCPFunction = getIsGCPFunction()
   const isAzureFunction = getIsAzureFunction()
 
-  return IS_AWS_LAMBDA_MICROVM || IS_AWS_LAMBDA || isGCPFunction || isAzureFunction
+  return IS_AWS_LAMBDA_MICROVM || IS_AWS_LAMBDA || isGCPFunction || isAzureFunction || IS_CLOUDFLARE_WORKERS
 }
 
 /**
@@ -86,6 +87,9 @@ function supportsServerlessTelemetryRetention () {
  * Creates delivery tracking for platforms with an invocation retention hook.
  */
 function createServerlessDeliveryTracker () {
+  if (IS_CLOUDFLARE_WORKERS) {
+    return new (require('./serverless/cloudflare-workers').WorkersDeliveryTracker)()
+  }
   if (supportsServerlessTelemetryRetention()) {
     return new (require('./serverless/telemetry-delivery-tracker'))()
   }

@@ -1,9 +1,11 @@
 'use strict'
 
+const { IS_CLOUDFLARE_WORKERS } = require('../../datadog-core/src/cloudflare-workers')
 const shimmer = require('../../datadog-shimmer')
 const {
   addHook,
   channel,
+  keepEnteredStore,
 } = require('./helpers/instrument')
 
 const routeChannel = channel('apm:hono:request:route')
@@ -13,17 +15,19 @@ const nextChannel = channel('apm:hono:middleware:next')
 const enterChannel = channel('apm:hono:middleware:enter')
 const exitChannel = channel('apm:hono:middleware:exit')
 const finishChannel = channel('apm:hono:middleware:finish')
-const bunRequests = process.versions.bun ? require('./helpers/bun-requests') : undefined
+const fetchRequests = process.versions.bun || IS_CLOUDFLARE_WORKERS
+  ? require('./helpers/fetch-requests')
+  : undefined
 
 // Tracks handlers registered via `app.use()` so route-publishing wrappers
 // installed by `wrapRouterAdd` can skip middleware-only matches (a request
 // matching only middleware should keep the bare HTTP-method resource name).
 const middlewareHandlers = new WeakSet()
 
-// Non-Node adapters only have a web context when they were dispatched by Bun.serve.
+// Non-Node adapters only have a web context when Bun.serve or a Cloudflare Worker dispatched them.
 function wrapFetch (fetch) {
   return function (request, env, executionCtx) {
-    const req = env?.incoming || bunRequests?.get(request)
+    const req = env?.incoming || fetchRequests?.get(request)
     if (req) {
       handleChannel.publish({ req })
     }
@@ -59,7 +63,7 @@ function wrapRouterAdd (originalAdd) {
     if (typeof handler === 'function' && !middlewareHandlers.has(handler)) {
       const meta = handlerData[1]
       const wrappedHandler = function (context, next) {
-        const req = context.env?.incoming || bunRequests?.get(context.req.raw)
+        const req = context.env?.incoming || fetchRequests?.get(context.req.raw)
         if (req && routeChannel.hasSubscribers) {
           routeChannel.publish({ req, route: meta?.path })
         }
@@ -88,7 +92,7 @@ function wrapCompose (compose) {
 
     const instrumentedOnError = (...args) => {
       const [error, context] = args
-      const req = context.env?.incoming || bunRequests?.get(context.req.raw)
+      const req = context.env?.incoming || fetchRequests?.get(context.req.raw)
       if (req) {
         errorChannel.publish({ req, error })
       }
@@ -117,11 +121,12 @@ function wrapNext (req, route, next) {
 
 function wrapMiddleware (middleware, route) {
   const name = middleware.name
+  const run = keepEnteredStore(middleware)
   return shimmer.wrapFunction(
     middleware,
     (middleware) =>
       function (context, next) {
-        const req = context.env?.incoming || bunRequests?.get(context.req.raw)
+        const req = context.env?.incoming || fetchRequests?.get(context.req.raw)
         if (!req) {
           return middleware.apply(this, arguments)
         }
@@ -130,7 +135,7 @@ function wrapMiddleware (middleware, route) {
           arguments[1] = wrapNext(req, route, next)
         }
         try {
-          const result = middleware.apply(this, arguments)
+          const result = run.apply(this, arguments)
           if (result && typeof result.then === 'function') {
             return result.then(
               (result) => {

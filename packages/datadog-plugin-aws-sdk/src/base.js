@@ -2,11 +2,15 @@
 
 const ClientPlugin = require('../../dd-trace/src/plugins/client')
 const { storage } = require('../../datadog-core')
+const { IS_CLOUDFLARE_WORKERS } = require('../../datadog-core/src/cloudflare-workers')
 const { tagsFromRequest, tagsFromResponse } = require('../../dd-trace/src/payload-tagging')
 const getConfig = require('../../dd-trace/src/config')
 const { IS_SERVERLESS } = require('../../dd-trace/src/serverless')
 
 const RESPONSE_SKIP_KEYS = new Set(['request', 'requestId', 'error', '$metadata'])
+
+// On Cloudflare Workers, `enterWith()` lasts for the whole request, so unrelated spans would get the hostname too.
+const TAGS_PEER_SERVICE = IS_SERVERLESS && !IS_CLOUDFLARE_WORKERS
 
 class BaseAwsSdkPlugin extends ClientPlugin {
   static id = 'aws'
@@ -125,7 +129,7 @@ class BaseAwsSdkPlugin extends ClientPlugin {
     })
 
     this.addSub(`apm:aws:request:start:${this.serviceIdentifier}`, (ctx) => {
-      if (!IS_SERVERLESS || !ctx.currentStore?.span) return
+      if (!TAGS_PEER_SERVICE || !ctx.currentStore?.span) return
 
       const { awsRegion, awsService, currentStore, request } = ctx
       const peerServerlessStorage = storage('peerServerless')
@@ -156,7 +160,7 @@ class BaseAwsSdkPlugin extends ClientPlugin {
         span.setTag('aws.partition', partition)
       }
 
-      if (!IS_SERVERLESS) return
+      if (!TAGS_PEER_SERVICE) return
 
       const hostname = getHostname(currentStore, region)
       if (!hostname) return
@@ -184,7 +188,7 @@ class BaseAwsSdkPlugin extends ClientPlugin {
 
       this.finish(ctx)
 
-      if (IS_SERVERLESS) {
+      if (TAGS_PEER_SERVICE) {
         const peerStore = storage('peerServerless').getStore()
         if (peerStore) delete peerStore.peerHostname
       }

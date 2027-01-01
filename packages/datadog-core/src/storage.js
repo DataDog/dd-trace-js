@@ -2,6 +2,8 @@
 
 const { AsyncLocalStorage } = require('async_hooks')
 
+const { IS_CLOUDFLARE_WORKERS } = require('./cloudflare-workers')
+
 /**
  * `AsyncLocalStorage` with a `getHandle()` escape hatch: a span stashes the
  * active handle at creation (see opentracing/span.js) so a later context can
@@ -44,7 +46,8 @@ class DatadogStorage extends AsyncLocalStorage {
 // To handle all versions always correct, feature detect AsyncContextFrame and
 // fallback to manual approach if not active. With ACF `run` delegates to
 // `enterWith`, without ACF `run` does not.
-const isACFActive = (() => {
+// Cloudflare Workers always run on ACF, and have no `disable()` to clean up the probe with.
+const isACFActive = IS_CLOUDFLARE_WORKERS || (() => {
   let active = false
   const als = new AsyncLocalStorage()
   als.enterWith = () => { active = true }
@@ -132,6 +135,10 @@ if (!isACFActive) {
  */
 const storages = Object.create(null)
 
+const Storage = /** @type {typeof DatadogStorage} */ (
+  IS_CLOUDFLARE_WORKERS ? require('./cloudflare-workers/storage').WorkersStorage : DatadogStorage
+)
+
 /**
  *
  * @param {string} namespace The namespace to use
@@ -139,7 +146,7 @@ const storages = Object.create(null)
  */
 function storage (namespace) {
   if (!storages[namespace]) {
-    storages[namespace] = new DatadogStorage()
+    storages[namespace] = new Storage()
   }
   return storages[namespace]
 }

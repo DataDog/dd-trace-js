@@ -5,7 +5,7 @@ const log = require('../../dd-trace/src/log')
 const METHODS = [...require('http').METHODS.map(v => v.toLowerCase()), 'all']
 const ROUTE_RESOLUTION_FAILED = Symbol('routeResolutionFailed')
 const shimmer = require('../../datadog-shimmer')
-const { addHook, channel, createErrorPublisher } = require('./helpers/instrument')
+const { addHook, channel, createErrorPublisher, keepEnteredStore } = require('./helpers/instrument')
 const { getCompileToRegexp } = require('./path-to-regexp')
 
 const {
@@ -222,6 +222,7 @@ function createLayerDispatchWrappers (name, matchedRoute) {
    * @returns {Function}
    */
   function wrapLayerRequest (originalRequest) {
+    const run = keepEnteredStore(originalRequest)
     return function (req, res, next) {
       if (!enterChannel.hasSubscribers) return originalRequest.call(this, req, res, next)
 
@@ -239,7 +240,7 @@ function createLayerDispatchWrappers (name, matchedRoute) {
       enterChannel.publish({ name: meta.name, req, route, layer: this })
 
       try {
-        return originalRequest.call(this, req, res, wrappedNext)
+        return run.call(this, req, res, wrappedNext)
       } finally {
         exitChannel.publish({ req })
       }
@@ -251,6 +252,7 @@ function createLayerDispatchWrappers (name, matchedRoute) {
    * @returns {Function}
    */
   function wrapLayerError (originalError) {
+    const run = keepEnteredStore(originalError)
     return function (error, req, res, next) {
       if (!enterChannel.hasSubscribers) return originalError.call(this, error, req, res, next)
 
@@ -268,7 +270,7 @@ function createLayerDispatchWrappers (name, matchedRoute) {
       enterChannel.publish({ name: meta.name, req, route, layer: this })
 
       try {
-        return originalError.call(this, error, req, res, wrappedNext)
+        return run.call(this, error, req, res, wrappedNext)
       } finally {
         exitChannel.publish({ req })
       }
