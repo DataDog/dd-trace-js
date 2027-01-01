@@ -680,22 +680,25 @@ describe('OTel Span', () => {
     const tracer = tracerProvider.getTracer()
 
     const processor = new NoopSpanProcessor()
-    processor.onStart = sinon.stub()
-    processor.onEnd = sinon.stub()
+    const onStart = sinon.stub()
+    const onEnd = sinon.stub()
+    processor.onStart = onStart
+    processor.onEnd = onEnd
     tracerProvider.addSpanProcessor(processor)
 
-    sinon.assert.notCalled(processor.onStart)
-    sinon.assert.notCalled(processor.onEnd)
+    sinon.assert.notCalled(onStart)
+    sinon.assert.notCalled(onEnd)
 
-    const span = tracer.startSpan('name')
+    const parentContext = api.ROOT_CONTEXT.setValue(api.createContextKey('parent'), 'value')
+    const span = tracer.startSpan('name', {}, parentContext)
 
-    sinon.assert.calledWith(processor.onStart, span, span._context)
-    sinon.assert.notCalled(processor.onEnd)
+    sinon.assert.calledOnceWithExactly(onStart, span, sinon.match.same(parentContext))
+    sinon.assert.notCalled(onEnd)
 
     span.end()
 
-    sinon.assert.calledWith(processor.onStart, span, span._context)
-    sinon.assert.calledWith(processor.onEnd, span)
+    sinon.assert.calledOnce(onStart)
+    sinon.assert.calledOnceWithExactly(onEnd, span)
   })
 
   it('should add span events', () => {

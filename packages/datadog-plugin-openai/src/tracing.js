@@ -84,12 +84,6 @@ class OpenAiTracingPlugin extends TracingPlugin {
 
     const store = storage('legacy').getStore() || {}
 
-    // hold onto these to make response extraction matching efficient
-    // the original method name corresponds to the SDK method name (e.g. createChatCompletion, chat.completions.create)
-    // the normalized method name corresponds to the resource name (e.g. createChatCompletion, createCompletion)
-    store.originalMethodName = methodName
-    store.normalizedMethodName = normalizedMethodName
-
     const span = this.startSpan('openai.request', {
       service: this.config.service,
       resource: DD_MAJOR >= 6 ? normalizedMethodName : methodName,
@@ -146,7 +140,7 @@ class OpenAiTracingPlugin extends TracingPlugin {
 
     span.addTags(tags)
 
-    ctx.currentStore = { ...store, span, openai: openaiStore }
+    ctx.currentStore = { ...store, span, openai: openaiStore, originalMethodName: methodName, normalizedMethodName }
 
     return ctx.currentStore
   }

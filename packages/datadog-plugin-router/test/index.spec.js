@@ -10,6 +10,7 @@ const sinon = require('sinon')
 
 const { storage } = require('../../datadog-core')
 const { ERROR_MESSAGE } = require('../../dd-trace/src/constants')
+const { getDataStreamsContext, setDataStreamsContext } = require('../../dd-trace/src/datastreams/context')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { withVersions } = require('../../dd-trace/test/setup/mocha')
 const httpRequest = require('../../dd-trace/test/setup/helpers/http-client')
@@ -57,6 +58,33 @@ describe('Plugin', () => {
 
         beforeEach(() => {
           Router = require(`../../../versions/router@${version}`).get()
+        })
+
+        it('inherits and restores data streams context across nested middleware', async () => {
+          const router = Router()
+          const parentPathway = { hash: 1n }
+          const routePathway = { hash: 2n }
+          let inheritedPathway
+          let restoredPathway
+
+          router.use((req, res, next) => {
+            setDataStreamsContext(parentPathway)
+            next()
+            restoredPathway = getDataStreamsContext()
+            res.end()
+          })
+          router.get('/items', () => {
+            inheritedPathway = getDataStreamsContext()
+            setDataStreamsContext(routePathway)
+          })
+
+          appListener = server(router).listen(0, '127.0.0.1')
+          await once(appListener, 'listening')
+          const response = await httpRequest.get('http://127.0.0.1:' + appListener.address().port + '/items')
+
+          assert.strictEqual(response.status, 200)
+          assert.strictEqual(inheritedPathway, parentPathway)
+          assert.strictEqual(restoredPathway, parentPathway)
         })
 
         for (const { title, method, options, paths, url, nested = true } of [

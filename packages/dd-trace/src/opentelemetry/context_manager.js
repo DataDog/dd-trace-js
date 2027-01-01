@@ -2,10 +2,13 @@
 
 const { trace, ROOT_CONTEXT, propagation } = require('@opentelemetry/api')
 const { storage } = require('../../../datadog-core')
+const { createLegacyScope } = require('../../../datadog-core/src/legacy-scope')
 const { getAllBaggageItems, setAllBaggageItems, removeAllBaggageItems } = require('../baggage')
 
 const ActiveSpanProxy = require('./active-span-proxy')
 const SpanContext = require('./span_context')
+
+const legacyStorage = storage('legacy')
 
 class ContextManager {
   constructor () {
@@ -16,7 +19,7 @@ class ContextManager {
   active () {
     const store = this._store.getStore()
     const baseContext = store || ROOT_CONTEXT
-    const activeSpan = storage('legacy').getStore()?.span
+    const activeSpan = legacyStorage.getActivation()?.span
 
     const storedSpan = store ? trace.getSpan(store) : null
 
@@ -86,8 +89,8 @@ class ContextManager {
     }
     if (span && span._ddSpan) {
       const ddSpan = span._ddSpan
-      const parentStore = storage('legacy').getStore(ddSpan._store) ?? storage('legacy').getStore()
-      return storage('legacy').run({ ...parentStore, span: ddSpan }, run)
+      const parentStore = legacyStorage.getCapturedScope(ddSpan._store) ?? legacyStorage.getActivation()
+      return legacyStorage.run(createLegacyScope(parentStore, ddSpan), run)
     }
     return run()
   }
