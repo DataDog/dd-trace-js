@@ -119,7 +119,7 @@ class FetchPlugin extends HttpClientPlugin {
       // finish an already-cancelled fetch (e.g. a queued fetch aborted with a falsy
       // reason whose terminal undici event is delayed behind another response).
       if (ctx.nativeCall) {
-        this.#callsByRequest.delete(ctx.nativeCall)
+        this.#callsByRequest.delete(ctx.nativeCall.request)
         ctx.nativeCall.ctx = undefined
         ctx.nativeCall = undefined
       }
@@ -177,7 +177,7 @@ class FetchPlugin extends HttpClientPlugin {
     if (!ctx) return
 
     // Redirects create several requests for one fetch call. The last one starts before fetch() resolves.
-    const call = { ctx, done: false, error: undefined, finished: false }
+    const call = { ctx, done: false, error: undefined, finished: false, request }
     this.#callsByRequest.set(request, call)
     ctx.nativeCall = call
   }
@@ -204,7 +204,7 @@ class FetchPlugin extends HttpClientPlugin {
     if (!request) return
 
     const call = this.#callsByRequest.get(request)
-    if (!call) return
+    if (!call || !call.ctx) return
 
     this.#callsByRequest.delete(request)
     call.done = true

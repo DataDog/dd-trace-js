@@ -358,6 +358,8 @@ describe('Plugin', function () {
         it(`should not record requests aborted with ${label} as errors`, async function () {
           // Undici 5 replaces string abort reasons with TypeError, so fetch itself loses the reason.
           if (undiciMajor < 6 && typeof reason === 'string') this.skip()
+          // Undici 5 rejects with AbortError (not the falsy reason itself) for controller.abort(false).
+          if (undiciMajor < 6 && reason === false) this.skip()
 
           const app = express()
 
