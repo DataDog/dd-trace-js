@@ -389,6 +389,8 @@ export default [
       }],
       'jsdoc/no-undefined-types': 'error',
       'jsdoc/reject-function-type': 'off',
+      // Every line of a multi-line JSDoc block must start with ` * `, as in the rest of the codebase.
+      'jsdoc/require-asterisk-prefix': ['error', 'always'],
       'jsdoc/require-jsdoc': 'off',
       'jsdoc/require-param-description': 'off', // Having a description is not crucial for now.
       'jsdoc/require-param': 'error',
@@ -1115,7 +1117,7 @@ export default [
           'CallExpression[arguments.length<=2]' +
           ':matches([callee.name="assert"], [callee.object.name="assert"][callee.property.name="ok"])' +
           ' > BinaryExpression[operator="!=="]:first-child',
-        message: 'Use `assert.notStrictEqual(a, b)` instead of `assert(a !== b)` / `assert.ok(a !== b)`. ' +
+        message: 'Use `assert.notStrictEqual(a, b)` instead of `assert(a !== b)`. ' +
           'The strict variant includes both values in the failure message automatically.',
       }],
       'n/no-missing-require': 'off',
