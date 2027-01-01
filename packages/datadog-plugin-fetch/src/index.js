@@ -114,7 +114,16 @@ class FetchPlugin extends HttpClientPlugin {
 
   error (ctx) {
     this.#callsByStore.delete(ctx.currentStore)
-    if (isCancellation(ctx, ctx.error)) return
+    if (isCancellation(ctx, ctx.error)) {
+      // Drop the native call context so a late terminal diagnostic does not try to
+      // finish an already-cancelled fetch (e.g. a queued fetch aborted with a falsy
+      // reason whose terminal undici event is delayed behind another response).
+      if (ctx.nativeCall) {
+        this.#callsByRequest.delete(ctx.nativeCall)
+        ctx.nativeCall = undefined
+      }
+      return
+    }
     return super.error(ctx)
   }
 

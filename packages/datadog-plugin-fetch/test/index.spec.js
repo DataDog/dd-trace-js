@@ -947,7 +947,7 @@ describe('Plugin', function () {
           })
 
           const url = await listen(app)
-          const response = await fetch(`${url}/stream`)
+          let response = await fetch(`${url}/stream`)
 
           assert.strictEqual(finished, false, 'should keep the span open after headers')
 
@@ -963,6 +963,8 @@ describe('Plugin', function () {
           await reader.read()
 
           // Release the public Response so its WeakRef clears, then cancel the retained reader.
+          // eslint-disable-next-line no-useless-assignment -- releasing the reference allows GC
+          response = null
           await forceGarbageCollection()
 
           await Promise.all([reader.cancel('not needed'), spanFinished, traceReceived])
