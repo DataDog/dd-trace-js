@@ -30,6 +30,7 @@ const legacyStorage = storage('legacy')
  * @property {FetchCall} [nativeCall]
  * @property {unknown} [res]
  * @property {WeakRef<Response>} [responseRef]
+ * @property {unknown} [responseBody]
  * @property {unknown} [result]
  * @property {AbortSignal | null} [signal]
  * @property {import('../../..').Span} span
@@ -123,7 +124,8 @@ class FetchPlugin extends HttpClientPlugin {
     this.#callsByStore.delete(ctx.currentStore)
 
     // A rejected fetch ends here. A fulfilled one may still be receiving its response body.
-    if (ctx.error) {
+    // Use !== undefined because ctx.error can be a falsy value (e.g. controller.abort(false)).
+    if (ctx.error !== undefined) {
       ctx.res = res
       return this.finish(ctx)
     }
@@ -144,6 +146,9 @@ class FetchPlugin extends HttpClientPlugin {
     // a weak reference so the abandoned response can be collected and undici can cancel its request.
     ctx.res = snapshotResponse(res)
     ctx.responseRef = createResponseRef(res)
+    // Keep a strong reference to the response body so cancellation can be detected
+    // even after the public Response is released and its WeakRef clears.
+    ctx.responseBody = res.body
     ctx.result = undefined
     ctx.waitingForCall = call
   }
@@ -251,7 +256,10 @@ function isCancellation (ctx, error) {
     return false
   }
 
-  const body = ctx.responseRef?.deref()?.body
+  // Use the strong body reference first so cancellation can be detected after the public
+  // Response is released and its WeakRef clears. Fall back to the weak reference for
+  // responses that are still reachable.
+  const body = ctx.responseBody ?? ctx.responseRef?.deref()?.body
   if (!body) return false
 
   // A caller-cancelled response stream is already closed when undici aborts its request. A network failure leaves the

@@ -353,6 +353,7 @@ describe('Plugin', function () {
       for (const [label, reason] of [
         ['a string reason', 'not needed'],
         ['an error reason', new Error('not needed')],
+        ['a falsy reason', false],
       ]) {
         it(`should not record requests aborted with ${label} as errors`, async function () {
           // Undici 5 replaces string abort reasons with TypeError, so fetch itself loses the reason.
@@ -934,6 +935,39 @@ describe('Plugin', function () {
         ])
       })
 
+      it('should finish the span without an error when the response is released but the reader is cancelled',
+        async function () {
+          if (typeof globalThis.gc !== 'function') this.skip()
+          this.timeout(5000)
+
+          const app = express()
+
+          app.get('/stream', (req, res) => {
+            res.write('first')
+          })
+
+          const url = await listen(app)
+          const response = await fetch(`${url}/stream`)
+
+          assert.strictEqual(finished, false, 'should keep the span open after headers')
+
+          const traceReceived = agent.assertFirstTraceSpan({
+            error: 0,
+            meta: {
+              component: 'fetch',
+              'http.status_code': '200',
+            },
+          })
+          const spanFinished = waitForFinish()
+          const reader = response.body.getReader()
+          await reader.read()
+
+          // Release the public Response so its WeakRef clears, then cancel the retained reader.
+          await forceGarbageCollection()
+
+          await Promise.all([reader.cancel('not needed'), spanFinished, traceReceived])
+        })
+
       for (const [label, createReason] of /** @type {Array<[string, () => unknown]>} */ ([
         ['without a reason', () => undefined],
         ['with a string reason', () => 'not needed'],
@@ -1025,7 +1059,7 @@ describe('Plugin', function () {
         ['a string reason', 'not needed'],
         ['an error reason', new Error('not needed')],
       ]) {
-        it(`should finish the span without an error when an in-flight body read is aborted with ${label}`, async () => {
+        it(`should finish the span without an error when aborted with ${label}`, async () => {
           const app = express()
 
           app.get('/stream', (req, res) => {
