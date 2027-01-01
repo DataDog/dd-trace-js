@@ -1,5 +1,6 @@
 'use strict'
 
+const assert = require('node:assert/strict')
 const { once } = require('node:events')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
@@ -43,6 +44,21 @@ describe('Plugin', () => {
 
             http.get(`http://localhost:${port}/users/123`, res => res.resume())
           })
+        })
+
+        // Node sends `String(path)` for a non-string path, such as an array from a repeated query parameter.
+        it('strips the query from a non-string path in http.url', async () => {
+          const port = await new Promise(resolve => {
+            appListener = server(resolve)
+          })
+          const trace = agent.assertFirstTraceSpan(span => {
+            assert.strictEqual(span.resource, 'GET')
+            assert.strictEqual(span.meta['http.url'], `http://localhost:${port}/users/123`)
+          })
+          const path = ['/users/123?token=secret']
+          const request = http.get({ hostname: 'localhost', port, path }, res => res.resume())
+
+          await Promise.all([trace, once(request, 'response')])
         })
       })
 
@@ -88,6 +104,20 @@ describe('Plugin', () => {
             port,
             path: 'http://example.test/users/123?view=full',
           }, response => response.resume())
+
+          await Promise.all([trace, once(request, 'response')])
+        })
+
+        // Before the path was coerced, quantization did not complete for this array.
+        it('quantizes a non-string path as the string Node sends', async () => {
+          const port = await new Promise(resolve => {
+            appListener = server(resolve)
+          })
+          const trace = agent.assertFirstTraceSpan(span => {
+            assert.strictEqual(span.resource, 'GET /*/')
+            assert.strictEqual(span.meta['http.url'], `http://localhost:${port}/a,b,/`)
+          })
+          const request = http.get({ hostname: 'localhost', port, path: ['/a', 'b', '/'] }, res => res.resume())
 
           await Promise.all([trace, once(request, 'response')])
         })
