@@ -1,5 +1,23 @@
 'use strict'
 
+const satisfies = require('../../../../../vendor/dist/semifies')
+const state = require('./state')
+
+// Bun 1.5.0 includes the onLoad fixes for CommonJS source and undefined fallthrough (oven-sh/bun#44833).
+const SUPPORTED_BUN_RANGE = '>=1.5.0'
+
+function isSupportedBun () {
+  const version = process.versions.bun
+  return version !== undefined && satisfies(version, SUPPORTED_BUN_RANGE)
+}
+
+// Defer loading builtins until the tracer has registered its hooks.
+function activate () {
+  if (process.versions.bun && !state.isLocked() && !state.isActive()) {
+    state.activate(() => require('./builtins').instrument())
+  }
+}
+
 /** @typedef {{ path: string }} OnLoadArgs */
 /**
  * @typedef {object} PluginBuilder
@@ -23,4 +41,4 @@ function getBun () {
   return /** @type {typeof globalThis & { Bun: BunRuntime }} */ (globalThis).Bun
 }
 
-module.exports = { getBun }
+module.exports = { activate, getBun, isSupportedBun, SUPPORTED_BUN_RANGE }

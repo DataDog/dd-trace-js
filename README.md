@@ -103,6 +103,39 @@ You can also add either entry point to `preload` in `bunfig.toml`. List it befor
   file as text, its contents may differ from the original source.
 
 
+### Bun build plugin
+
+With Bun 1.5.0 or later, use `dd-trace/bun/plugin` to instrument dependencies during `Bun.build()`.
+Import `dd-trace/bun/init` first in the application entry point to start tracing and instrument builtins:
+
+```js
+// app.js
+import 'dd-trace/bun/init'
+import express from 'express'
+```
+
+```js
+// build.js
+import ddTracePlugin from 'dd-trace/bun/plugin'
+
+await Bun.build({
+  entrypoints: ['./app.js'],
+  target: 'bun',
+  plugins: [ddTracePlugin()],
+  compile: { aot: true, outfile: './server' },
+})
+```
+
+Run `bun build.js` to build the executable. Set `aot: false` for a regular executable, or replace `compile` with
+`outdir: './dist'` for a JavaScript bundle. Use the build plugin without the `dd-trace/bun` runtime preload.
+The plugin instruments supported CommonJS and ESM dependencies in `node_modules`, including source rewrites.
+With `minify: true` or `minify.identifiers: true`, it enables `minify.keepNames` by default to preserve
+span names derived from constructors, such as AWS operations and LangChain resources.
+Explicitly setting `minify.keepNames: false` opts out and emits a build warning.
+Dependencies marked `external` are outside the build and won't be automatically instrumented.
+To leave a package to another build plugin, set `DD_TRACE_DISABLED_INSTRUMENTATIONS` at build time
+(for example, `DD_TRACE_DISABLED_INSTRUMENTATIONS=hono bun build.js`).
+
 ## Serverless / Lambda
 
 Note that there is a separate Lambda project, [datadog-lambda-js](https://github.com/DataDog/datadog-lambda-js), that is responsible for enabling metrics and distributed tracing when your application runs on Lambda.
